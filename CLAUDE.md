@@ -145,18 +145,32 @@ src/
 
 ---
 
+## 论文数据源（多样化）
+
+| 数据源 | 状态 | 特点 |
+|--------|------|------|
+| **arXiv** | ✅ 已实现 | AI领域最主流预印本，有官方API |
+| **Semantic Scholar** | ✅ 已实现 | 提供引用分析和影响力数据 |
+| **Papers With Code** | ✅ 已实现 | 关联代码仓库，实用性强 |
+| **HuggingFace Papers** | ✅ 已实现 | 开源模型社区热门论文 |
+| **DBLP** | ✅ 已实现 | 计算机领域权威文献库 |
+| Google Scholar | 🔲 待实现 | 需要反爬处理 |
+| OpenReview | 🔲 待实现 | 顶会投稿论文 |
+
+---
+
 ## 当前进度
 
 - [x] 架构设计文档
 - [x] Git初始化
 - [x] 项目配置 (pyproject.toml)
 - [x] 配置管理 (config.py) - 包含QualityConfig
-- [ ] 数据模型 (models/)
-- [ ] Agent基类 (agents/base.py)
-- [ ] 消息队列
-- [ ] arXiv爬虫
-- [ ] LLM服务
-- [ ] 分析Agents
+- [x] 数据模型 (models/)
+- [x] Agent基类 (agents/base.py)
+- [x] Coordinator协调者
+- [x] 多数据源爬虫 (arXiv, Semantic Scholar, Papers With Code, HuggingFace, DBLP)
+- [ ] LLM服务 (Claude API)
+- [ ] 分析Agents (Reader/Analyst)
 - [ ] 质量检验Agents (Critic/Editor/Evaluator)
 - [ ] PDF分析
 - [ ] 报告输出
