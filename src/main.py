@@ -286,7 +286,7 @@ def report(
 @app.command()
 def web(
     host: str = typer.Option("127.0.0.1", help="Host to bind"),
-    port: int = typer.Option(8000, help="Port to listen on"),
+    port: int = typer.Option(8080, help="Port to listen on"),
 ):
     """Start the web interface"""
     console.print("[bold green]🌐 Starting PaperAgent Web Interface[/bold green]")

@@ -1,5 +1,6 @@
 """LLM Service - Claude API wrapper"""
 import base64
+import os
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,20 @@ class LLMService:
 
     def __init__(self):
         self.settings = get_settings()
-        self.client = anthropic.Anthropic(api_key=self.settings.llm.api_key)
+
+        # 构建客户端参数，支持环境变量配置
+        client_kwargs = {}
+
+        # API Key: 优先使用配置，否则让客户端从环境变量读取
+        if self.settings.llm.api_key:
+            client_kwargs["api_key"] = self.settings.llm.api_key
+
+        # Base URL: 从环境变量读取 (支持本地代理)
+        base_url = os.environ.get("ANTHROPIC_BASE_URL")
+        if base_url:
+            client_kwargs["base_url"] = base_url
+
+        self.client = anthropic.Anthropic(**client_kwargs)
 
     def _get_model(self, tier: ModelTier) -> str:
         """Get model name by tier"""

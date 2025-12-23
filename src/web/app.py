@@ -522,7 +522,7 @@ async def api_scheduler_logs(task_id: Optional[str] = None, limit: int = 50):
 
 # ==================== 启动入口 ====================
 
-def run_server(host: str = "127.0.0.1", port: int = 8000):
+def run_server(host: str = "127.0.0.1", port: int = 8080):
     """运行Web服务器"""
     import uvicorn
     uvicorn.run(app, host=host, port=port)
