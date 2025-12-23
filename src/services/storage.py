@@ -53,7 +53,8 @@ class StorageService:
 
     def __init__(self):
         self.settings = get_settings()
-        self.data_dir = Path("data")
+        # 使用项目根目录下的data文件夹
+        self.data_dir = Path(__file__).parent.parent.parent / "data"
         self.papers_file = self.data_dir / "papers.json"
         self.reports_file = self.data_dir / "reports.json"
         self.stats_file = self.data_dir / "stats.json"
@@ -118,18 +119,23 @@ class StorageService:
             if not paper_id or paper_id in self.papers:
                 continue
 
+            # 获取source，处理枚举类型
+            source = getattr(paper, 'source', 'unknown')
+            if hasattr(source, 'value'):
+                source = source.value
+
             stored = StoredPaper(
                 id=paper_id,
                 title=getattr(paper, 'title', ''),
                 authors=getattr(paper, 'authors', []),
                 abstract=getattr(paper, 'abstract', ''),
-                source=getattr(paper, 'source', 'unknown'),
+                source=str(source),
                 url=getattr(paper, 'url', ''),
-                pdf_url=getattr(paper, 'pdf_url', ''),
-                published_date=str(getattr(paper, 'published_date', '')),
+                pdf_url=getattr(paper, 'pdf_url', '') or '',
+                published_date=str(getattr(paper, 'published_date', '') or ''),
                 topics=getattr(paper, 'categories', [])[:3],
                 has_code=bool(getattr(paper, 'code_url', '')),
-                code_url=getattr(paper, 'code_url', ''),
+                code_url=getattr(paper, 'code_url', '') or '',
             )
             self.papers[paper_id] = stored
             count += 1

@@ -152,8 +152,9 @@ def fetch(
     table.add_column("Score", style="green")
 
     for paper in papers[:20]:
+        source_str = paper.source.value if hasattr(paper.source, 'value') else str(paper.source)
         table.add_row(
-            paper.source.value,
+            source_str,
             paper.title[:60] + ("..." if len(paper.title) > 60 else ""),
             f"{paper.relevance_score:.2f}",
         )
