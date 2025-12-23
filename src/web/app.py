@@ -171,12 +171,18 @@ async def do_analyze_task(task_id: str, paper_id: str):
         from src.main import get_system
         from src.models.paper import Paper
 
+        # 从paper_id提取source_id (例如 "arxiv:2512.19686v1" -> "2512.19686v1")
+        source_id = paper_data.id.split(":", 1)[1] if ":" in paper_data.id else paper_data.id
+
         paper = Paper(
             id=paper_data.id,
             title=paper_data.title,
             authors=paper_data.authors,
             abstract=paper_data.abstract,
             source=paper_data.source,
+            source_id=source_id,
+            url=paper_data.url,
+            pdf_url=paper_data.pdf_url or None,
         )
 
         system = get_system()
@@ -251,12 +257,16 @@ async def do_generate_report(task_id: str, report_type: str = "daily"):
         # 转换为Paper对象
         papers = []
         for pd in papers_data:
+            source_id = pd.id.split(":", 1)[1] if ":" in pd.id else pd.id
             papers.append(Paper(
                 id=pd.id,
                 title=pd.title,
                 authors=pd.authors,
                 abstract=pd.abstract,
                 source=pd.source,
+                source_id=source_id,
+                url=pd.url,
+                pdf_url=pd.pdf_url or None,
             ))
 
         system = get_system()
