@@ -283,6 +283,20 @@ def report(
 
 
 @app.command()
+def web(
+    host: str = typer.Option("127.0.0.1", help="Host to bind"),
+    port: int = typer.Option(8000, help="Port to listen on"),
+):
+    """Start the web interface"""
+    console.print("[bold green]🌐 Starting PaperAgent Web Interface[/bold green]")
+    console.print(f"Server running at: http://{host}:{port}")
+    console.print("Press Ctrl+C to stop\n")
+
+    from src.web.app import run_server
+    run_server(host=host, port=port)
+
+
+@app.command()
 def daily():
     """Run daily paper digest workflow"""
     console.print("[bold green]📚 Daily Paper Digest[/bold green]")

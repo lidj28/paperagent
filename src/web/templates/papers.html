@@ -1,0 +1,170 @@
+{% extends "base.html" %}
+
+{% block title %}论文库 - PaperAgent{% endblock %}
+{% block page_title %}论文库{% endblock %}
+
+{% block content %}
+<!-- 筛选栏 -->
+<div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 mb-6">
+    <div class="flex flex-wrap items-center gap-4">
+        <!-- 筛选按钮组 -->
+        <div class="flex items-center gap-2">
+            <span class="text-sm text-slate-500">筛选:</span>
+            <div class="flex gap-1 bg-slate-100 p-1 rounded-lg">
+                <button class="px-3 py-1.5 text-sm font-medium rounded-md transition-colors {% if filter == 'all' %}bg-white text-slate-800 shadow-sm{% else %}text-slate-600 hover:text-slate-800{% endif %}" onclick="filterPapers('all')">
+                    全部
+                </button>
+                <button class="px-3 py-1.5 text-sm font-medium rounded-md transition-colors {% if filter == 'must_read' %}bg-white text-slate-800 shadow-sm{% else %}text-slate-600 hover:text-slate-800{% endif %}" onclick="filterPapers('must_read')">
+                    必读
+                </button>
+                <button class="px-3 py-1.5 text-sm font-medium rounded-md transition-colors {% if filter == 'recommended' %}bg-white text-slate-800 shadow-sm{% else %}text-slate-600 hover:text-slate-800{% endif %}" onclick="filterPapers('recommended')">
+                    推荐
+                </button>
+                <button class="px-3 py-1.5 text-sm font-medium rounded-md transition-colors {% if filter == 'has_code' %}bg-white text-slate-800 shadow-sm{% else %}text-slate-600 hover:text-slate-800{% endif %}" onclick="filterPapers('has_code')">
+                    有代码
+                </button>
+            </div>
+        </div>
+
+        <!-- 来源筛选 -->
+        <select class="px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500">
+            <option value="">所有来源</option>
+            <option value="arxiv">arXiv</option>
+            <option value="semantic_scholar">Semantic Scholar</option>
+            <option value="papers_with_code">Papers With Code</option>
+            <option value="huggingface">HuggingFace</option>
+        </select>
+
+        <!-- 排序 -->
+        <select class="px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500">
+            <option value="date_desc">最新发布</option>
+            <option value="score_desc">评分最高</option>
+            <option value="citation_desc">引用最多</option>
+        </select>
+
+        <div class="flex-1"></div>
+
+        <!-- 统计 -->
+        <span class="text-sm text-slate-500">共 {{ papers | length }} 篇论文</span>
+    </div>
+</div>
+
+<!-- 论文列表 -->
+<div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    {% for paper in papers %}
+    <div class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden card-hover">
+        <div class="p-6">
+            <!-- 头部 -->
+            <div class="flex items-start justify-between gap-4 mb-3">
+                <div class="flex items-center gap-2 flex-wrap">
+                    {% if paper.recommendation == 'must_read' %}
+                    <span class="badge-must-read text-white text-xs font-medium px-2.5 py-1 rounded-full">🔥 必读</span>
+                    {% elif paper.recommendation == 'recommended' %}
+                    <span class="badge-recommended text-white text-xs font-medium px-2.5 py-1 rounded-full">⭐ 推荐</span>
+                    {% else %}
+                    <span class="badge-optional text-white text-xs font-medium px-2.5 py-1 rounded-full">📄 可选</span>
+                    {% endif %}
+                    <span class="text-xs text-slate-400 bg-slate-100 px-2 py-1 rounded">{{ paper.source }}</span>
+                </div>
+                <div class="flex items-center gap-1 bg-yellow-50 px-2 py-1 rounded-lg">
+                    <svg class="w-4 h-4 text-yellow-400" fill="currentColor" viewBox="0 0 24 24">
+                        <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>
+                    </svg>
+                    <span class="text-sm font-bold text-yellow-700">{{ paper.score }}</span>
+                </div>
+            </div>
+
+            <!-- 标题 -->
+            <a href="/papers/{{ paper.id }}" class="block">
+                <h3 class="text-base font-semibold text-slate-800 hover:text-primary-600 transition-colors line-clamp-2 mb-2">
+                    {{ paper.title }}
+                </h3>
+            </a>
+
+            <!-- 作者 -->
+            <p class="text-sm text-slate-500 mb-3">{{ paper.authors | join(', ') }}</p>
+
+            <!-- 摘要 -->
+            <p class="text-sm text-slate-600 line-clamp-2 mb-4">{{ paper.abstract }}</p>
+
+            <!-- 标签 -->
+            <div class="flex flex-wrap gap-2 mb-4">
+                {% for topic in paper.topics %}
+                <span class="text-xs bg-primary-50 text-primary-700 px-2.5 py-1 rounded-lg font-medium">{{ topic }}</span>
+                {% endfor %}
+            </div>
+
+            <!-- 底部信息 -->
+            <div class="flex items-center justify-between pt-4 border-t border-slate-100">
+                <div class="flex items-center gap-4 text-xs text-slate-500">
+                    <span class="flex items-center gap-1">
+                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                        </svg>
+                        {{ paper.published_date }}
+                    </span>
+                    {% if paper.citation_count > 0 %}
+                    <span class="flex items-center gap-1">
+                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
+                        </svg>
+                        {{ paper.citation_count }} 引用
+                    </span>
+                    {% endif %}
+                    {% if paper.has_code %}
+                    <span class="flex items-center gap-1 text-green-600">
+                        <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
+                            <path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/>
+                        </svg>
+                        代码
+                    </span>
+                    {% endif %}
+                </div>
+                <a href="/papers/{{ paper.id }}" class="text-sm font-medium text-primary-600 hover:text-primary-700 flex items-center gap-1">
+                    查看详情
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+                    </svg>
+                </a>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+
+<!-- 分页 -->
+<div class="flex justify-center mt-8">
+    <nav class="flex items-center gap-2">
+        <button class="px-3 py-2 text-sm text-slate-500 hover:text-slate-700 disabled:opacity-50" disabled>
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
+            </svg>
+        </button>
+        <button class="px-4 py-2 text-sm font-medium text-white bg-primary-500 rounded-lg">1</button>
+        <button class="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg">2</button>
+        <button class="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg">3</button>
+        <span class="px-2 text-slate-400">...</span>
+        <button class="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg">10</button>
+        <button class="px-3 py-2 text-sm text-slate-500 hover:text-slate-700">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+            </svg>
+        </button>
+    </nav>
+</div>
+
+<style>
+.line-clamp-2 {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+</style>
+
+<script>
+function filterPapers(type) {
+    window.location.href = `/papers?filter=${type}`;
+}
+</script>
+{% endblock %}
