@@ -127,23 +127,26 @@ docs:     文档
 src/
 ├── agents/
 │   ├── base.py           # Agent基类 (含记忆系统集成)
-│   ├── coordinator.py    # 协调者
+│   ├── coordinator.py    # 协调者 (增强版：工作流+协作模式)
+│   ├── collaboration.py  # 协作模式 (Discussion/Review/Voting) ⭐新
+│   ├── director.py       # 总监 ⭐新 (全局决策)
 │   ├── crawlers/         # 爬虫Agents
 │   ├── reader.py         # 阅读专家 (知识库集成)
 │   ├── analyst.py        # 技术分析师 (知识库集成)
 │   ├── critic.py         # 评论家 ⭐质量检验 (模式学习)
 │   ├── pdf_specialist.py # PDF全文分析
-│   ├── evaluator.py      # 评估师 ⭐质量检验
-│   ├── editor.py         # 编辑 ⭐质量检验
+│   ├── evaluator.py      # 评估师 ⭐质量检验 ⭐新
+│   ├── synthesizer.py    # 综合分析师 ⭐新 (跨论文分析)
+│   ├── editor.py         # 编辑 ⭐质量检验 ⭐新
 │   ├── reporter.py       # 报告生成
 │   └── publisher.py      # 发布
 ├── models/               # 数据模型
 ├── services/             # 核心服务
 │   ├── llm.py           # Claude API
 │   ├── storage.py       # 存储
-│   ├── knowledge.py     # 知识库系统 ⭐新
-│   ├── memory.py        # 记忆机制 ⭐新
-│   └── quality.py       # 质量检验服务 ⭐
+│   ├── knowledge.py     # 知识库系统
+│   ├── memory.py        # 记忆机制
+│   └── quality.py       # 质量检验服务
 └── tests/               # 测试
 ```
 
@@ -205,6 +208,12 @@ src/
 - [x] Reporter报告生成Agent ⭐新
 - [x] Publisher多渠道发布Agent ⭐新
 - [x] CLI报告命令 (report/daily) ⭐新
+- [x] Director总监Agent ⭐新 (全局决策审批)
+- [x] Evaluator评估师Agent ⭐新 (多维度评分)
+- [x] Synthesizer综合分析师Agent ⭐新 (跨论文分析)
+- [x] Editor编辑Agent ⭐新 (内容质量把控)
+- [x] 协作模式系统 ⭐新 (Discussion/Review/Voting)
+- [x] Coordinator增强 ⭐新 (工作流引擎+协作编排)
 - [ ] Web界面
 - [ ] 定时任务
 - [ ] Windows客户端
