@@ -1,0 +1,162 @@
+# PaperAgent 开发规范
+
+## 敏捷开发流程
+
+### Sprint计划
+
+| Sprint | 目标 | 状态 |
+|--------|------|------|
+| Sprint 1 | 项目骨架 + 配置 + 数据模型 + Agent基类 + arXiv爬虫 | 进行中 |
+| Sprint 2 | LLM服务 + Reader/Analyst/Critic Agent | 待开始 |
+| Sprint 3 | PDF全文分析系统 | 待开始 |
+| Sprint 4 | Reporter + Publisher + 报告输出 | 待开始 |
+| Sprint 5 | Web界面 + 定时任务 + Windows客户端 | 待开始 |
+
+### 开发原则
+
+1. **每个Sprint结束后必须Git提交**
+2. **先实现MVP，再迭代优化**
+3. **每个功能模块都要有测试**
+4. **代码提交前运行质量检查**
+
+---
+
+## 质量检验机制（重要！）
+
+### 代码层面
+
+```bash
+# 提交前必须运行
+ruff check src/          # Linting
+mypy src/                # 类型检查
+pytest tests/ -v         # 单元测试
+```
+
+### Agent系统层面（多层审核）
+
+```
+┌────────────────────────────────────────────────────┐
+│              质量检验流水线                         │
+├────────────────────────────────────────────────────┤
+│                                                    │
+│  Level 1: 数据验证 (Archivist)                     │
+│  ├─→ 数据完整性检查                                │
+│  ├─→ 格式规范检查                                  │
+│  └─→ 重复内容检测                                  │
+│                                                    │
+│  Level 2: 分析评审 (Critic Agent) ⭐关键           │
+│  ├─→ 论文质量评估                                  │
+│  ├─→ 分析合理性检查                                │
+│  ├─→ 标记存疑内容                                  │
+│  └─→ 可复现性检查                                  │
+│                                                    │
+│  Level 3: 内容审核 (Editor Agent)                  │
+│  ├─→ 报告准确性                                    │
+│  ├─→ 表达清晰度                                    │
+│  └─→ 逻辑一致性                                    │
+│                                                    │
+│  Level 4: 最终审批 (Director)                      │
+│  ├─→ 重要报告人工确认                              │
+│  └─→ 用户反馈处理                                  │
+│                                                    │
+└────────────────────────────────────────────────────┘
+```
+
+### 置信度标注
+
+所有分析结果必须包含：
+- `confidence: float` (0.0-1.0)
+- `needs_human_review: bool` (confidence < 0.5 时为 True)
+- `uncertainty_reason: Optional[str]`
+
+### 配置项 (config.py -> QualityConfig)
+
+```python
+enable_critic_review: bool = True      # 启用Critic评审
+critic_strictness: float = 0.7         # 严格程度
+min_confidence_threshold: float = 0.7  # 最低置信度
+enable_discussion_mode: bool = True    # 启用Agent讨论模式
+max_discussion_rounds: int = 5         # 最大讨论轮数
+```
+
+---
+
+## Git提交规范
+
+```bash
+# 功能完成后
+git add .
+git commit -m "feat(模块): 简要描述"
+
+# 类型前缀
+feat:     新功能
+fix:      Bug修复
+refactor: 重构
+test:     测试
+docs:     文档
+```
+
+---
+
+## 关键Agent角色（不可遗漏）
+
+### 质量控制相关Agent
+
+1. **Critic (评论家)** - 批判性评估论文和分析结果
+2. **Editor (编辑)** - 报告内容质量把控
+3. **Evaluator (评估师)** - 多维度评分
+4. **Validator** - 数据验证
+
+### Critic Agent职责
+
+```
+评估维度：
+├── 假设合理性：前提是否站得住脚？
+├── 实验严谨性：基线对比是否公平？
+├── 结论可靠性：是否存在过度声称？
+├── 可复现性：是否提供代码和数据？
+└── 伦理问题：偏见、隐私、安全
+```
+
+---
+
+## 文件结构
+
+```
+src/
+├── agents/
+│   ├── base.py           # Agent基类
+│   ├── coordinator.py    # 协调者
+│   ├── crawlers/         # 爬虫Agents
+│   ├── reader.py         # 阅读专家
+│   ├── analyst.py        # 技术分析师
+│   ├── critic.py         # 评论家 ⭐质量检验
+│   ├── evaluator.py      # 评估师 ⭐质量检验
+│   ├── editor.py         # 编辑 ⭐质量检验
+│   ├── reporter.py       # 报告生成
+│   └── publisher.py      # 发布
+├── models/               # 数据模型
+├── services/             # 核心服务
+│   ├── llm.py           # Claude API
+│   ├── storage.py       # 存储
+│   └── quality.py       # 质量检验服务 ⭐
+└── tests/               # 测试
+```
+
+---
+
+## 当前进度
+
+- [x] 架构设计文档
+- [x] Git初始化
+- [x] 项目配置 (pyproject.toml)
+- [x] 配置管理 (config.py) - 包含QualityConfig
+- [ ] 数据模型 (models/)
+- [ ] Agent基类 (agents/base.py)
+- [ ] 消息队列
+- [ ] arXiv爬虫
+- [ ] LLM服务
+- [ ] 分析Agents
+- [ ] 质量检验Agents (Critic/Editor/Evaluator)
+- [ ] PDF分析
+- [ ] 报告输出
