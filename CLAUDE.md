@@ -169,8 +169,12 @@ src/
 - [x] Agent基类 (agents/base.py)
 - [x] Coordinator协调者
 - [x] 多数据源爬虫 (arXiv, Semantic Scholar, Papers With Code, HuggingFace, DBLP)
-- [ ] LLM服务 (Claude API)
-- [ ] 分析Agents (Reader/Analyst)
-- [ ] 质量检验Agents (Critic/Editor/Evaluator)
-- [ ] PDF分析
-- [ ] 报告输出
+- [x] LLM服务 (Claude API) - 支持文本/PDF/图像
+- [x] 分析Agents (Reader/Analyst)
+- [x] 质量检验Agent (Critic) ⭐
+- [x] PDF全文分析 (PDFSpecialist)
+- [x] CLI主入口 (fetch/analyze/status/demo)
+- [ ] Reporter报告生成
+- [ ] Publisher多渠道发布
+- [ ] Web界面
+- [ ] 定时任务
