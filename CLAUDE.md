@@ -10,7 +10,7 @@
 | Sprint 2 | LLM服务 + Reader/Analyst/Critic Agent | ✅ 完成 |
 | Sprint 3 | PDF全文分析系统 | ✅ 完成 |
 | Sprint 4 | 知识库 + 记忆机制 + Agent学习能力 | ✅ 完成 |
-| Sprint 5 | Reporter + Publisher + 报告输出 | 待开始 |
+| Sprint 5 | Reporter + Publisher + 报告输出 | ✅ 完成 |
 | Sprint 6 | Web界面 + 定时任务 + Windows客户端 | 待开始 |
 
 ### 开发原则
@@ -199,10 +199,12 @@ src/
 - [x] 质量检验Agent (Critic) ⭐ - 支持模式学习
 - [x] PDF全文分析 (PDFSpecialist)
 - [x] CLI主入口 (fetch/analyze/status/demo)
-- [x] 知识库系统 (knowledge.py) ⭐新
-- [x] 记忆机制 (memory.py) ⭐新
-- [x] Agent学习能力集成 ⭐新
-- [ ] Reporter报告生成
-- [ ] Publisher多渠道发布
+- [x] 知识库系统 (knowledge.py) ⭐
+- [x] 记忆机制 (memory.py) ⭐
+- [x] Agent学习能力集成 ⭐
+- [x] Reporter报告生成Agent ⭐新
+- [x] Publisher多渠道发布Agent ⭐新
+- [x] CLI报告命令 (report/daily) ⭐新
 - [ ] Web界面
 - [ ] 定时任务
+- [ ] Windows客户端

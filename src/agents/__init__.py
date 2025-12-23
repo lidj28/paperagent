@@ -5,6 +5,8 @@ from src.agents.reader import ReaderAgent
 from src.agents.analyst import AnalystAgent
 from src.agents.critic import CriticAgent
 from src.agents.pdf_specialist import PDFSpecialist
+from src.agents.reporter import ReporterAgent
+from src.agents.publisher import PublisherAgent
 
 __all__ = [
     "Agent",
@@ -15,4 +17,6 @@ __all__ = [
     "AnalystAgent",
     "CriticAgent",
     "PDFSpecialist",
+    "ReporterAgent",
+    "PublisherAgent",
 ]

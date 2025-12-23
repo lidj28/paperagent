@@ -1,10 +1,12 @@
 """Main entry point for PaperAgent"""
 import asyncio
 from typing import Optional
+from datetime import datetime
 
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.panel import Panel
 
 from src.config import get_settings
 from src.agents.coordinator import Coordinator
@@ -13,6 +15,8 @@ from src.agents.reader import ReaderAgent
 from src.agents.analyst import AnalystAgent
 from src.agents.critic import CriticAgent
 from src.agents.pdf_specialist import PDFSpecialist
+from src.agents.reporter import ReporterAgent
+from src.agents.publisher import PublisherAgent
 
 
 app = typer.Typer(help="PaperAgent - AI论文追踪与分析系统")
@@ -44,6 +48,10 @@ class PaperAgentSystem:
         # Specialized
         self.pdf_specialist = PDFSpecialist()
 
+        # Output agents
+        self.reporter = ReporterAgent()
+        self.publisher = PublisherAgent()
+
         # Register with coordinator
         for agent in [
             self.arxiv_crawler,
@@ -53,6 +61,8 @@ class PaperAgentSystem:
             self.analyst,
             self.critic,
             self.pdf_specialist,
+            self.reporter,
+            self.publisher,
         ]:
             self.coordinator.register_agent(agent)
 
@@ -97,6 +107,21 @@ class PaperAgentSystem:
             "critic": critic_result,
             "approved": critic_result.get("confidence", 0) >= 0.5,
         }
+
+    async def generate_report(self, papers, analysis_results=None, report_type="digest"):
+        """Generate a report from papers"""
+        if report_type == "digest":
+            return await self.reporter.generate_digest(papers)
+        else:
+            return await self.reporter._generate_report(
+                papers=[p.model_dump() for p in papers],
+                analysis_results=analysis_results or [],
+                report_type=report_type,
+            )
+
+    async def publish_report(self, content, title, channels=None):
+        """Publish report to specified channels"""
+        return await self.publisher.publish_report(content, title, channels)
 
 
 # Global system instance
@@ -193,6 +218,116 @@ def demo():
         console.print(f"Reader Summary: {result['reader'].get('summary', 'N/A')[:200]}...")
         console.print(f"Critic Confidence: {result['critic'].get('confidence', 0):.2f}")
         console.print(f"Approved: {'✅' if result['approved'] else '❌'}")
+
+
+@app.command()
+def report(
+    source: str = typer.Option("arxiv", help="Source: arxiv, huggingface, all"),
+    max_papers: int = typer.Option(10, help="Maximum papers to include"),
+    report_type: str = typer.Option("digest", help="Report type: digest, summary, trend"),
+    output: str = typer.Option("file", help="Output: file, email, webhook"),
+):
+    """Generate and publish a paper report"""
+    console.print("[bold]📊 Generating Paper Report[/bold]")
+    console.print("=" * 50)
+
+    system = get_system()
+
+    # Step 1: Fetch papers
+    console.print(f"\n[cyan]Step 1: Fetching papers from {source}...[/cyan]")
+    papers = asyncio.run(system.fetch_papers(source, max_papers))
+    console.print(f"  Found {len(papers)} papers")
+
+    if not papers:
+        console.print("[red]No papers found![/red]")
+        return
+
+    # Step 2: Generate report
+    console.print(f"\n[cyan]Step 2: Generating {report_type} report...[/cyan]")
+
+    async def generate():
+        result = await system.generate_report(papers, report_type=report_type)
+        return result
+
+    report_result = asyncio.run(generate())
+
+    if "error" in report_result:
+        console.print(f"[red]Error: {report_result['error']}[/red]")
+        return
+
+    content = report_result.get("content", "")
+    console.print(f"  Report generated ({len(content)} characters)")
+
+    # Step 3: Publish
+    console.print(f"\n[cyan]Step 3: Publishing to {output}...[/cyan]")
+
+    async def publish():
+        title = f"AI论文日报 - {datetime.now().strftime('%Y-%m-%d')}"
+        result = await system.publish_report(content, title, [output])
+        return result
+
+    publish_result = asyncio.run(publish())
+
+    if publish_result.get("success_count", 0) > 0:
+        console.print("[green]✅ Report published successfully![/green]")
+        for r in publish_result.get("results", []):
+            if r.get("success"):
+                console.print(f"  → {r.get('message', 'Published')}")
+    else:
+        console.print("[red]❌ Publishing failed[/red]")
+
+    # Show report preview
+    console.print("\n[bold]Report Preview:[/bold]")
+    preview = content[:500] + "..." if len(content) > 500 else content
+    console.print(Panel(preview, title="Preview", border_style="blue"))
+
+
+@app.command()
+def daily():
+    """Run daily paper digest workflow"""
+    console.print("[bold green]📚 Daily Paper Digest[/bold green]")
+    console.print("=" * 50)
+    console.print(f"Date: {datetime.now().strftime('%Y-%m-%d')}\n")
+
+    system = get_system()
+
+    async def run_daily():
+        # Fetch from multiple sources
+        console.print("[cyan]Fetching papers from all sources...[/cyan]")
+        papers = await system.fetch_papers("all", 20)
+        console.print(f"  Total: {len(papers)} papers\n")
+
+        if not papers:
+            return None
+
+        # Generate digest
+        console.print("[cyan]Generating daily digest...[/cyan]")
+        report = await system.reporter.generate_digest(papers)
+        console.print("  ✅ Digest generated\n")
+
+        # Publish to file
+        console.print("[cyan]Saving to file...[/cyan]")
+        publish_result = await system.publisher.publish_to_file(
+            report.get("content", ""),
+            title=f"daily_digest_{datetime.now().strftime('%Y%m%d')}",
+        )
+
+        return {
+            "papers": len(papers),
+            "report": report,
+            "publish": publish_result,
+        }
+
+    result = asyncio.run(run_daily())
+
+    if result:
+        console.print("\n[bold green]✅ Daily digest completed![/bold green]")
+        console.print(f"Papers processed: {result['papers']}")
+        if result['publish'].get('result', {}).get('success'):
+            path = result['publish']['result'].get('details', {}).get('path', 'Unknown')
+            console.print(f"Report saved to: {path}")
+    else:
+        console.print("[red]No papers found for today[/red]")
 
 
 if __name__ == "__main__":

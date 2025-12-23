@@ -74,10 +74,35 @@ class PDFConfig(BaseSettings):
 
 class OutputConfig(BaseSettings):
     """Output configuration"""
+    output_dir: Path = Field(default=Path("data/output"))
     markdown_enabled: bool = True
     markdown_path: Path = Field(default=Path("data/reports/markdown"))
     html_enabled: bool = True
     html_path: Path = Field(default=Path("data/reports/html"))
+
+    # Email configuration
+    email: dict = Field(default={
+        "enabled": False,
+        "smtp_server": "",
+        "smtp_port": 587,
+        "username": "",
+        "password": "",
+        "recipients": [],
+    })
+
+    # Webhook configuration (Feishu/DingTalk/Slack/Discord)
+    webhook: dict = Field(default={
+        "enabled": False,
+        "type": "feishu",  # feishu, dingtalk, slack, discord
+        "url": "",
+    })
+
+    # Custom API configuration
+    api: dict = Field(default={
+        "enabled": False,
+        "url": "",
+        "api_key": "",
+    })
 
 
 class Settings(BaseSettings):
@@ -109,7 +134,8 @@ class Settings(BaseSettings):
     def ensure_directories(self) -> None:
         """Create necessary directories"""
         for d in [self.data_dir, self.pdf.storage_path, self.pdf.cache_path,
-                  self.pdf.figures_path, self.output.markdown_path, self.output.html_path]:
+                  self.pdf.figures_path, self.output.output_dir,
+                  self.output.markdown_path, self.output.html_path]:
             d.mkdir(parents=True, exist_ok=True)
 
 
