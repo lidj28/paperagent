@@ -1,5 +1,5 @@
 """Analyst Agent - 技术分析专家"""
-from typing import Any
+from typing import Any, Optional
 
 from src.agents.base import Agent, AgentConfig, AgentRole
 from src.models.message import Task
@@ -79,6 +79,17 @@ class AnalystAgent(Agent):
 
         title = paper_data.get("title", "")
         abstract = paper_data.get("abstract", "")
+        paper_id = paper_data.get("id", "")
+
+        # 获取记忆上下文（经验和模式）
+        memory_context = self.get_memory_context({"type": "analyze_technical", "title": title})
+
+        # 获取相关研究领域的专业度
+        expertise_info = ""
+        if self._memory_system:
+            expertise = self._memory_system.get_expertise_level("technical_analysis")
+            if expertise > 0.7:
+                expertise_info = f"\n[专业水平] 你在技术分析方面有丰富经验 (熟练度: {expertise:.0%})"
 
         prompt = f"""请对以下论文进行深入的技术分析：
 
@@ -88,6 +99,9 @@ class AnalystAgent(Agent):
 
 ## Reader的初步分析
 {reader_result.get('summary', '无')}
+
+{memory_context}
+{expertise_info}
 
 ## 请分析以下方面：
 
@@ -116,12 +130,54 @@ class AnalystAgent(Agent):
             tier=ModelTier.SONNET,
         )
 
+        # 记忆分析洞察
+        if self._memory_system:
+            self._memory_system.remember(
+                type="insight",
+                content={
+                    "paper_id": paper_id,
+                    "title": title,
+                    "insight": f"技术分析完成: {title[:50]}",
+                },
+                importance=0.7,
+                tags=["technical_analysis", paper_id],
+            )
+
+        # 存储到知识库
+        await self._store_analysis_to_knowledge(paper_id, title, response, paper_data)
+
         return {
-            "paper_id": paper_data.get("id"),
+            "paper_id": paper_id,
             "action": "analyze_technical",
             "analysis": response,
             "confidence": 0.8,
         }
+
+    async def _store_analysis_to_knowledge(
+        self,
+        paper_id: str,
+        title: str,
+        analysis: str,
+        paper_data: dict
+    ) -> None:
+        """将分析结果存入知识库"""
+        try:
+            from src.services.knowledge import get_knowledge_base, PaperKnowledge
+            kb = get_knowledge_base()
+
+            # 提取关键信息（简化版）
+            knowledge = PaperKnowledge(
+                paper_id=paper_id,
+                title=title,
+                authors=paper_data.get("authors", []),
+                key_contributions=[analysis[:500]],  # 截取分析摘要作为贡献
+                methods=[],  # 可以从分析中进一步提取
+                results_summary=analysis[:300],
+                research_area=paper_data.get("categories", [""])[0] if paper_data.get("categories") else "",
+            )
+            kb.add_paper_knowledge(knowledge)
+        except Exception:
+            pass  # 知识库操作失败不影响主流程
 
     async def _compare_sota(self, task: Task) -> dict[str, Any]:
         """Compare with SOTA methods"""

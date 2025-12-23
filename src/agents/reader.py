@@ -1,5 +1,5 @@
 """Reader Agent - 论文阅读专家"""
-from typing import Any
+from typing import Any, Optional
 
 from src.agents.base import Agent, AgentConfig, AgentRole
 from src.models.message import Task
@@ -72,9 +72,16 @@ class ReaderAgent(Agent):
 
         title = paper_data.get("title", "")
         abstract = paper_data.get("abstract", "")
+        paper_id = paper_data.get("id", "")
 
         if not abstract:
-            return {"error": "No abstract available", "paper_id": paper_data.get("id")}
+            return {"error": "No abstract available", "paper_id": paper_id}
+
+        # 获取记忆上下文（经验和模式）
+        memory_context = self.get_memory_context({"type": "read_abstract", "title": title})
+
+        # 查找相关论文（从知识库）
+        related_context = await self._get_related_papers_context(paper_id)
 
         prompt = f"""请阅读以下论文摘要并提取关键信息：
 
@@ -82,11 +89,16 @@ class ReaderAgent(Agent):
 
 摘要：{abstract}
 
+{memory_context}
+
+{related_context}
+
 请提取：
 1. 研究问题（一句话）
 2. 解决方法（简要描述）
 3. 主要贡献（列举要点）
-4. 关键词（3-5个）"""
+4. 关键词（3-5个）
+5. 与相关工作的联系（如有上下文）"""
 
         response = await self.llm.generate(
             prompt=prompt,
@@ -94,12 +106,40 @@ class ReaderAgent(Agent):
             tier=ModelTier.HAIKU,  # 摘要阅读用轻量模型
         )
 
+        # 记忆这次阅读（如果有洞察）
+        if self._memory_system:
+            self._memory_system.remember(
+                type="observation",
+                content={"paper_id": paper_id, "title": title, "summary": response[:200]},
+                importance=0.6,
+                tags=["read_abstract", title[:20]],
+            )
+
         return {
-            "paper_id": paper_data.get("id"),
+            "paper_id": paper_id,
             "action": "read_abstract",
             "summary": response,
             "confidence": 0.85,
         }
+
+    async def _get_related_papers_context(self, paper_id: str) -> str:
+        """从知识库获取相关论文上下文"""
+        try:
+            from src.services.knowledge import get_knowledge_base
+            kb = get_knowledge_base()
+            related = kb.search_similar_papers(paper_id, limit=3)
+
+            if not related:
+                return ""
+
+            context_parts = ["[相关论文参考]"]
+            for p in related:
+                contributions = p.key_contributions[0][:100] if p.key_contributions else ""
+                context_parts.append(f"- {p.title}: {contributions}")
+
+            return "\n".join(context_parts)
+        except Exception:
+            return ""
 
     async def _read_full_paper(self, task: Task) -> dict[str, Any]:
         """Read full paper (requires PDF)"""

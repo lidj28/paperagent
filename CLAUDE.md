@@ -6,11 +6,12 @@
 
 | Sprint | 目标 | 状态 |
 |--------|------|------|
-| Sprint 1 | 项目骨架 + 配置 + 数据模型 + Agent基类 + arXiv爬虫 | 进行中 |
-| Sprint 2 | LLM服务 + Reader/Analyst/Critic Agent | 待开始 |
-| Sprint 3 | PDF全文分析系统 | 待开始 |
-| Sprint 4 | Reporter + Publisher + 报告输出 | 待开始 |
-| Sprint 5 | Web界面 + 定时任务 + Windows客户端 | 待开始 |
+| Sprint 1 | 项目骨架 + 配置 + 数据模型 + Agent基类 + arXiv爬虫 | ✅ 完成 |
+| Sprint 2 | LLM服务 + Reader/Analyst/Critic Agent | ✅ 完成 |
+| Sprint 3 | PDF全文分析系统 | ✅ 完成 |
+| Sprint 4 | 知识库 + 记忆机制 + Agent学习能力 | ✅ 完成 |
+| Sprint 5 | Reporter + Publisher + 报告输出 | 待开始 |
+| Sprint 6 | Web界面 + 定时任务 + Windows客户端 | 待开始 |
 
 ### 开发原则
 
@@ -125,12 +126,13 @@ docs:     文档
 ```
 src/
 ├── agents/
-│   ├── base.py           # Agent基类
+│   ├── base.py           # Agent基类 (含记忆系统集成)
 │   ├── coordinator.py    # 协调者
 │   ├── crawlers/         # 爬虫Agents
-│   ├── reader.py         # 阅读专家
-│   ├── analyst.py        # 技术分析师
-│   ├── critic.py         # 评论家 ⭐质量检验
+│   ├── reader.py         # 阅读专家 (知识库集成)
+│   ├── analyst.py        # 技术分析师 (知识库集成)
+│   ├── critic.py         # 评论家 ⭐质量检验 (模式学习)
+│   ├── pdf_specialist.py # PDF全文分析
 │   ├── evaluator.py      # 评估师 ⭐质量检验
 │   ├── editor.py         # 编辑 ⭐质量检验
 │   ├── reporter.py       # 报告生成
@@ -139,9 +141,32 @@ src/
 ├── services/             # 核心服务
 │   ├── llm.py           # Claude API
 │   ├── storage.py       # 存储
+│   ├── knowledge.py     # 知识库系统 ⭐新
+│   ├── memory.py        # 记忆机制 ⭐新
 │   └── quality.py       # 质量检验服务 ⭐
 └── tests/               # 测试
 ```
+
+---
+
+## 知识库与记忆机制
+
+### 知识库 (KnowledgeBase)
+- 论文知识存储 (PaperKnowledge)
+- 研究主题追踪 (ResearchTopic)
+- 用户偏好学习 (UserPreference)
+- 相似论文检索
+
+### 记忆系统 (MemorySystem)
+- 短期记忆：当前会话上下文
+- 工作记忆：当前任务状态
+- 长期记忆：持久化经验和知识
+- 模式学习：分析模式积累
+
+### Agent学习能力
+- 自动记录任务结果和经验
+- 根据历史模式优化分析
+- 从用户反馈中学习偏好
 
 ---
 
@@ -166,14 +191,17 @@ src/
 - [x] 项目配置 (pyproject.toml)
 - [x] 配置管理 (config.py) - 包含QualityConfig
 - [x] 数据模型 (models/)
-- [x] Agent基类 (agents/base.py)
+- [x] Agent基类 (agents/base.py) - 集成记忆系统
 - [x] Coordinator协调者
 - [x] 多数据源爬虫 (arXiv, Semantic Scholar, Papers With Code, HuggingFace, DBLP)
 - [x] LLM服务 (Claude API) - 支持文本/PDF/图像
-- [x] 分析Agents (Reader/Analyst)
-- [x] 质量检验Agent (Critic) ⭐
+- [x] 分析Agents (Reader/Analyst) - 集成知识库
+- [x] 质量检验Agent (Critic) ⭐ - 支持模式学习
 - [x] PDF全文分析 (PDFSpecialist)
 - [x] CLI主入口 (fetch/analyze/status/demo)
+- [x] 知识库系统 (knowledge.py) ⭐新
+- [x] 记忆机制 (memory.py) ⭐新
+- [x] Agent学习能力集成 ⭐新
 - [ ] Reporter报告生成
 - [ ] Publisher多渠道发布
 - [ ] Web界面

@@ -1,5 +1,5 @@
 """Critic Agent - 评论家，负责批判性评估和质量检验"""
-from typing import Any
+from typing import Any, Optional
 
 from src.agents.base import Agent, AgentConfig, AgentRole, QualityControlMixin
 from src.models.message import Task
@@ -100,6 +100,13 @@ class CriticAgent(Agent, QualityControlMixin):
 
         title = paper_data.get("title", "")
         abstract = paper_data.get("abstract", "")
+        paper_id = paper_data.get("id", "")
+
+        # 获取记忆上下文（经验和已学习的评审模式）
+        memory_context = self.get_memory_context({"type": "review_paper", "title": title})
+
+        # 获取过往评审的常见问题模式
+        pitfall_context = self._get_common_pitfalls_context()
 
         prompt = f"""请以审稿人视角对这篇论文进行批判性评审：
 
@@ -112,6 +119,9 @@ class CriticAgent(Agent, QualityControlMixin):
 
 ## Analyst分析
 {analyst_result.get('analysis', '无')}
+
+{memory_context}
+{pitfall_context}
 
 ## 请评估以下方面：
 
@@ -153,14 +163,70 @@ class CriticAgent(Agent, QualityControlMixin):
         # Parse response to create CriticReview
         review = self._parse_review(response)
 
+        # 记忆这次评审的模式（用于未来学习）
+        if self._memory_system:
+            self._memory_system.remember(
+                type="feedback",
+                content={
+                    "paper_id": paper_id,
+                    "title": title,
+                    "weaknesses_count": len(review.weaknesses),
+                    "confidence": review.confidence,
+                },
+                importance=0.75,
+                tags=["review", "critic"],
+            )
+
+            # 如果发现新的常见问题，学习新模式
+            if review.weaknesses and review.confidence >= 0.7:
+                for weakness in review.weaknesses[:2]:  # 只学习前两个主要问题
+                    self._maybe_learn_pattern(weakness, paper_id)
+
         return {
-            "paper_id": paper_data.get("id"),
+            "paper_id": paper_id,
             "action": "review_paper",
             "review": review.model_dump(),
             "raw_response": response,
             "confidence": review.confidence,
             "needs_human_review": review.needs_human_review,
         }
+
+    def _get_common_pitfalls_context(self) -> str:
+        """获取常见陷阱上下文"""
+        if not self._memory_system:
+            return ""
+
+        patterns = self._memory_system.get_applicable_patterns({"type": "review"})
+        if not patterns:
+            return ""
+
+        context_parts = ["[历史评审经验 - 常见问题]"]
+        for p in patterns[:3]:
+            if p.common_pitfalls:
+                context_parts.append(f"- {p.name}: 注意 {', '.join(p.common_pitfalls[:2])}")
+
+        return "\n".join(context_parts) if len(context_parts) > 1 else ""
+
+    def _maybe_learn_pattern(self, weakness: str, paper_id: str) -> None:
+        """可能学习新的评审模式"""
+        if not self._memory_system:
+            return
+
+        # 简单的模式识别（实际可以更复杂）
+        keywords = ["baseline", "基线", "对比", "统计", "显著性", "reproducibility", "复现"]
+        matched = [kw for kw in keywords if kw.lower() in weakness.lower()]
+
+        if matched and len(matched) >= 1:
+            # 检查是否已经学过类似模式
+            existing = self._memory_system.get_applicable_patterns({"weakness": weakness})
+            if len(existing) < 3:  # 避免学习太多重复模式
+                self._memory_system.learn_pattern(
+                    name=f"评审注意: {matched[0]}",
+                    description=f"从论文 {paper_id} 学到的评审要点",
+                    trigger_conditions=["review", "paper"],
+                    recommended_actions=[weakness[:100]],
+                    learned_from=[paper_id],
+                )
 
     async def _review_analysis(self, task: Task) -> dict[str, Any]:
         """Review analysis results from other agents"""

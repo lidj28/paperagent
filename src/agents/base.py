@@ -3,11 +3,14 @@ import asyncio
 from abc import ABC, abstractmethod
 from datetime import datetime
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Optional, TYPE_CHECKING
 from pydantic import BaseModel, Field
 import uuid
 
 from src.models.message import AgentMessage, MessageType, Task, TaskStatus
+
+if TYPE_CHECKING:
+    from src.services.memory import MemorySystem
 
 
 class AgentState(str, Enum):
@@ -82,13 +85,14 @@ class Agent(ABC):
         agent_id: Optional[str] = None,
         role: AgentRole = AgentRole.COORDINATOR,
         config: Optional[AgentConfig] = None,
+        enable_memory: bool = True,
     ):
         self.id = agent_id or f"{role.value}_{uuid.uuid4().hex[:8]}"
         self.role = role
         self.config = config or AgentConfig()
 
         self.state = AgentState.IDLE
-        self.memory = AgentMemory()
+        self.memory = AgentMemory()  # 基础内存（向后兼容）
         self.current_task: Optional[Task] = None
 
         self._message_queue: asyncio.Queue[AgentMessage] = asyncio.Queue()
@@ -96,6 +100,25 @@ class Agent(ABC):
 
         self.created_at = datetime.now()
         self.last_active_at = datetime.now()
+
+        # 高级记忆系统
+        self._memory_system: Optional["MemorySystem"] = None
+        if enable_memory:
+            self._init_memory_system()
+
+    def _init_memory_system(self) -> None:
+        """初始化高级记忆系统"""
+        try:
+            from src.services.memory import get_memory_system
+            self._memory_system = get_memory_system(self.id)
+        except Exception:
+            # 如果记忆系统初始化失败，继续使用基础内存
+            pass
+
+    @property
+    def memory_system(self) -> Optional["MemorySystem"]:
+        """获取高级记忆系统"""
+        return self._memory_system
 
     @property
     def system_prompt(self) -> str:
@@ -155,22 +178,55 @@ class Agent(ABC):
             await self.execute_task(task)
 
     async def execute_task(self, task: Task) -> dict[str, Any]:
-        """Execute a task with state management"""
+        """Execute a task with state management and memory"""
         self.state = AgentState.WORKING
         self.current_task = task
         task.status = TaskStatus.IN_PROGRESS
         task.started_at = datetime.now()
 
+        # 设置工作上下文
+        if self._memory_system:
+            self._memory_system.set_working_context("current_task", task.name)
+            self._memory_system.set_working_context("task_input", task.input_data)
+
+        success = False
         try:
             result = await self.process_task(task)
             task.status = TaskStatus.COMPLETED
             task.output_data = result
+            success = True
+
+            # 记录成功经验
+            if self._memory_system:
+                self._memory_system.record_task_result(
+                    task_type=task.name,
+                    success=True,
+                    details={"confidence": result.get("confidence", 0.8)}
+                )
+                # 记忆重要结果
+                if result.get("confidence", 0) >= 0.8:
+                    self._memory_system.remember(
+                        type="result",
+                        content={"task": task.name, "summary": str(result)[:500]},
+                        importance=result.get("confidence", 0.8),
+                        tags=[task.name, self.role.value],
+                    )
+
             return result
 
         except Exception as e:
             task.status = TaskStatus.FAILED
             task.output_data = {"error": str(e)}
             self.state = AgentState.ERROR
+
+            # 记录失败经验
+            if self._memory_system:
+                self._memory_system.record_task_result(
+                    task_type=task.name,
+                    success=False,
+                    details={"error": str(e)}
+                )
+
             raise
 
         finally:
@@ -178,6 +234,9 @@ class Agent(ABC):
             self.current_task = None
             if self.state != AgentState.ERROR:
                 self.state = AgentState.IDLE
+            # 清理工作上下文
+            if self._memory_system:
+                self._memory_system.clear_working()
 
     def set_coordinator(self, coordinator: "Agent") -> None:
         """Set the coordinator for message routing"""
@@ -185,7 +244,7 @@ class Agent(ABC):
 
     def get_status(self) -> dict[str, Any]:
         """Get agent status"""
-        return {
+        status = {
             "id": self.id,
             "role": self.role.value,
             "state": self.state.value,
@@ -193,6 +252,36 @@ class Agent(ABC):
             "last_active": self.last_active_at.isoformat(),
             "queue_size": self._message_queue.qsize(),
         }
+
+        # 添加记忆系统状态
+        if self._memory_system:
+            status["experience"] = self._memory_system.get_experience_summary()
+
+        return status
+
+    def get_memory_context(self, task_info: dict[str, Any]) -> str:
+        """获取任务相关的记忆上下文"""
+        if self._memory_system:
+            return self._memory_system.get_context_for_task(task_info)
+        return ""
+
+    def learn_from_feedback(
+        self,
+        pattern_name: str,
+        description: str,
+        trigger_conditions: list[str],
+        recommended_actions: list[str],
+    ) -> Optional[str]:
+        """从反馈中学习新模式"""
+        if self._memory_system:
+            return self._memory_system.learn_pattern(
+                name=pattern_name,
+                description=description,
+                trigger_conditions=trigger_conditions,
+                recommended_actions=recommended_actions,
+                learned_from=[self.current_task.id if self.current_task else "direct"],
+            )
+        return None
 
 
 class QualityControlMixin:
