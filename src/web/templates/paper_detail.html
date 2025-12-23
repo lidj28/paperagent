@@ -249,6 +249,12 @@ async function analyzePaper(paperId) {
         const res = await fetch(`/api/analyze/${paperId}`, { method: 'POST' });
         const data = await res.json();
         showToast('分析任务已启动', 'success');
+
+        if (data.task_id) {
+            pollTaskStatus(data.task_id, () => {
+                setTimeout(() => window.location.reload(), 1000);
+            });
+        }
     } catch (e) {
         showToast('分析失败: ' + e.message, 'error');
     }

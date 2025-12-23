@@ -1,10 +1,11 @@
 """FastAPI Web Application - PaperAgent Dashboard"""
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
+import uuid
 
-from fastapi import FastAPI, Request, Query, HTTPException
+from fastapi import FastAPI, Request, Query, HTTPException, BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -27,187 +28,274 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 # 模板引擎
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
+# 任务状态追踪
+running_tasks: dict[str, dict] = {}
 
-# ==================== 模拟数据（后续替换为真实数据） ====================
 
-def get_mock_stats() -> dict:
-    """获取统计数据"""
+# ==================== 数据获取（真实数据 + 备用mock） ====================
+
+def get_storage():
+    """获取存储服务"""
+    try:
+        from src.services.storage import get_storage as _get_storage
+        return _get_storage()
+    except Exception:
+        return None
+
+
+def get_real_stats() -> dict:
+    """获取真实统计数据"""
+    storage = get_storage()
+    if storage:
+        return storage.get_stats()
+
+    # 备用空数据
     return {
-        "total_papers": 1247,
-        "today_papers": 42,
-        "analyzed_papers": 856,
-        "reports_generated": 23,
-        "trending_topics": [
-            {"name": "LLM Agents", "count": 156, "trend": "+23%"},
-            {"name": "Multimodal", "count": 134, "trend": "+18%"},
-            {"name": "RAG", "count": 98, "trend": "+45%"},
-            {"name": "Diffusion Models", "count": 87, "trend": "+12%"},
-            {"name": "Code Generation", "count": 76, "trend": "+31%"},
-        ],
+        "total_papers": 0,
+        "today_papers": 0,
+        "analyzed_papers": 0,
+        "reports_generated": 0,
+        "trending_topics": [],
     }
 
 
-def get_mock_papers(limit: int = 20, filter_type: str = "all") -> list:
-    """获取论文列表"""
-    papers = [
-        {
-            "id": "2312.00001",
-            "title": "GPT-5: Scaling Language Models to New Heights",
-            "authors": ["OpenAI Research Team"],
-            "source": "arXiv",
-            "published_date": "2024-12-20",
-            "abstract": "We present GPT-5, a large language model that achieves state-of-the-art performance across a wide range of NLP benchmarks...",
-            "score": 9.2,
-            "recommendation": "must_read",
-            "topics": ["LLM", "Scaling"],
-            "has_code": True,
-            "citation_count": 0,
-        },
-        {
-            "id": "2312.00002",
-            "title": "Efficient Multimodal Learning with Sparse Attention",
-            "authors": ["Zhang Wei", "Li Ming", "Wang Fei"],
-            "source": "arXiv",
-            "published_date": "2024-12-19",
-            "abstract": "We propose a novel sparse attention mechanism that significantly reduces computational cost in multimodal transformers...",
-            "score": 8.5,
-            "recommendation": "recommended",
-            "topics": ["Multimodal", "Attention"],
-            "has_code": True,
-            "citation_count": 12,
-        },
-        {
-            "id": "2312.00003",
-            "title": "RAG 2.0: Retrieval-Augmented Generation with Knowledge Graphs",
-            "authors": ["Chen Yu", "Liu Xiaoming"],
-            "source": "Semantic Scholar",
-            "published_date": "2024-12-18",
-            "abstract": "We enhance RAG systems by incorporating knowledge graph reasoning, achieving better factual accuracy...",
-            "score": 8.8,
-            "recommendation": "must_read",
-            "topics": ["RAG", "Knowledge Graph"],
-            "has_code": False,
-            "citation_count": 5,
-        },
-        {
-            "id": "2312.00004",
-            "title": "Diffusion Transformers for Video Generation",
-            "authors": ["Google DeepMind"],
-            "source": "Papers With Code",
-            "published_date": "2024-12-17",
-            "abstract": "We introduce DiT-Video, a diffusion transformer architecture specifically designed for high-quality video generation...",
-            "score": 9.0,
-            "recommendation": "must_read",
-            "topics": ["Diffusion", "Video"],
-            "has_code": True,
-            "citation_count": 28,
-        },
-        {
-            "id": "2312.00005",
-            "title": "CodeLlama-70B: A Foundation Model for Code",
-            "authors": ["Meta AI"],
-            "source": "HuggingFace",
-            "published_date": "2024-12-16",
-            "abstract": "We release CodeLlama-70B, a 70 billion parameter model fine-tuned for code generation and understanding...",
-            "score": 8.7,
-            "recommendation": "recommended",
-            "topics": ["Code Generation", "LLM"],
-            "has_code": True,
-            "citation_count": 45,
-        },
-        {
-            "id": "2312.00006",
-            "title": "Constitutional AI: Training Helpful and Harmless Assistants",
-            "authors": ["Anthropic"],
-            "source": "arXiv",
-            "published_date": "2024-12-15",
-            "abstract": "We propose a method for training AI systems that are both helpful and avoid harmful outputs using constitutional principles...",
-            "score": 8.9,
-            "recommendation": "must_read",
-            "topics": ["AI Safety", "RLHF"],
-            "has_code": False,
-            "citation_count": 89,
-        },
-        {
-            "id": "2312.00007",
-            "title": "Mixture of Experts at Scale: Lessons Learned",
-            "authors": ["Nvidia Research"],
-            "source": "arXiv",
-            "published_date": "2024-12-14",
-            "abstract": "We share practical insights from training and deploying large-scale mixture of experts models...",
-            "score": 7.8,
-            "recommendation": "recommended",
-            "topics": ["MoE", "Scaling"],
-            "has_code": True,
-            "citation_count": 23,
-        },
-        {
-            "id": "2312.00008",
-            "title": "Self-Play Fine-Tuning for Language Models",
-            "authors": ["UC Berkeley", "Stanford"],
-            "source": "arXiv",
-            "published_date": "2024-12-13",
-            "abstract": "We introduce SPIN, a self-play mechanism that improves language model performance without additional human annotation...",
-            "score": 8.3,
-            "recommendation": "recommended",
-            "topics": ["Fine-tuning", "Self-play"],
-            "has_code": True,
-            "citation_count": 17,
-        },
-    ]
-    return papers[:limit]
+def get_real_papers(limit: int = 20, filter_type: str = "all") -> list:
+    """获取真实论文列表"""
+    storage = get_storage()
+    if storage:
+        papers = storage.get_papers(limit=limit, filter_type=filter_type)
+        return [p.model_dump() for p in papers]
+    return []
 
 
-def get_mock_reports() -> list:
-    """获取报告列表"""
-    return [
-        {
-            "id": "report_001",
-            "title": "AI论文日报 - 2024年12月20日",
-            "type": "daily",
-            "created_at": "2024-12-20 08:00",
-            "paper_count": 42,
-            "status": "published",
-        },
-        {
-            "id": "report_002",
-            "title": "AI论文日报 - 2024年12月19日",
-            "type": "daily",
-            "created_at": "2024-12-19 08:00",
-            "paper_count": 38,
-            "status": "published",
-        },
-        {
-            "id": "report_003",
-            "title": "LLM Agent专题报告",
-            "type": "topic",
-            "created_at": "2024-12-18 14:30",
-            "paper_count": 15,
-            "status": "published",
-        },
-        {
-            "id": "report_004",
-            "title": "2024年12月第三周周报",
-            "type": "weekly",
-            "created_at": "2024-12-15 10:00",
-            "paper_count": 156,
-            "status": "published",
-        },
-    ]
+def get_real_paper(paper_id: str) -> Optional[dict]:
+    """获取单篇论文"""
+    storage = get_storage()
+    if storage:
+        paper = storage.get_paper(paper_id)
+        if paper:
+            return paper.model_dump()
+    return None
 
 
-def get_mock_agents_status() -> list:
+def get_real_reports() -> list:
+    """获取真实报告列表"""
+    storage = get_storage()
+    if storage:
+        reports = storage.get_reports()
+        return [
+            {
+                "id": r.id,
+                "title": r.title,
+                "type": r.report_type,
+                "created_at": r.created_at[:16].replace("T", " "),
+                "paper_count": r.paper_count,
+                "status": r.status,
+            }
+            for r in reports
+        ]
+    return []
+
+
+def get_agents_status() -> list:
     """获取Agent状态"""
     return [
-        {"name": "Coordinator", "role": "coordinator", "status": "idle", "tasks_completed": 234},
-        {"name": "ArXiv Crawler", "role": "scout", "status": "working", "tasks_completed": 1205},
-        {"name": "Reader", "role": "reader", "status": "idle", "tasks_completed": 856},
-        {"name": "Analyst", "role": "analyst", "status": "idle", "tasks_completed": 742},
-        {"name": "Critic", "role": "critic", "status": "idle", "tasks_completed": 521},
-        {"name": "Evaluator", "role": "evaluator", "status": "idle", "tasks_completed": 698},
-        {"name": "Reporter", "role": "writer", "status": "idle", "tasks_completed": 89},
-        {"name": "Publisher", "role": "publisher", "status": "idle", "tasks_completed": 67},
+        {"name": "Coordinator", "role": "coordinator", "status": "idle", "tasks_completed": 0},
+        {"name": "ArXiv Crawler", "role": "scout", "status": "idle", "tasks_completed": 0},
+        {"name": "HuggingFace Crawler", "role": "scout", "status": "idle", "tasks_completed": 0},
+        {"name": "Reader", "role": "reader", "status": "idle", "tasks_completed": 0},
+        {"name": "Analyst", "role": "analyst", "status": "idle", "tasks_completed": 0},
+        {"name": "Critic", "role": "critic", "status": "idle", "tasks_completed": 0},
+        {"name": "Evaluator", "role": "evaluator", "status": "idle", "tasks_completed": 0},
+        {"name": "Reporter", "role": "writer", "status": "idle", "tasks_completed": 0},
+        {"name": "Publisher", "role": "publisher", "status": "idle", "tasks_completed": 0},
     ]
+
+
+# ==================== 后台任务 ====================
+
+async def do_crawl_task(task_id: str, source: str = "all", max_results: int = 20):
+    """执行爬取任务"""
+    running_tasks[task_id] = {"status": "running", "progress": 0, "message": "正在爬取..."}
+
+    try:
+        from src.main import get_system
+        system = get_system()
+
+        running_tasks[task_id]["message"] = f"正在从 {source} 爬取论文..."
+        papers = await system.fetch_papers(source, max_results)
+
+        # 保存到存储
+        storage = get_storage()
+        if storage and papers:
+            count = storage.add_papers_from_crawl(papers)
+            running_tasks[task_id] = {
+                "status": "completed",
+                "progress": 100,
+                "message": f"成功爬取并保存 {count} 篇论文",
+                "result": {"papers_count": count}
+            }
+        else:
+            running_tasks[task_id] = {
+                "status": "completed",
+                "progress": 100,
+                "message": f"爬取了 {len(papers)} 篇论文",
+                "result": {"papers_count": len(papers)}
+            }
+
+    except Exception as e:
+        running_tasks[task_id] = {
+            "status": "failed",
+            "progress": 0,
+            "message": f"爬取失败: {str(e)}",
+            "error": str(e)
+        }
+
+
+async def do_analyze_task(task_id: str, paper_id: str):
+    """执行分析任务"""
+    running_tasks[task_id] = {"status": "running", "progress": 0, "message": "正在分析..."}
+
+    try:
+        storage = get_storage()
+        paper_data = storage.get_paper(paper_id) if storage else None
+
+        if not paper_data:
+            running_tasks[task_id] = {
+                "status": "failed",
+                "message": f"论文 {paper_id} 不存在"
+            }
+            return
+
+        # 创建Paper对象进行分析
+        from src.main import get_system
+        from src.models.paper import Paper
+
+        paper = Paper(
+            id=paper_data.id,
+            title=paper_data.title,
+            authors=paper_data.authors,
+            abstract=paper_data.abstract,
+            source=paper_data.source,
+        )
+
+        system = get_system()
+
+        running_tasks[task_id]["message"] = "Reader 正在阅读..."
+        running_tasks[task_id]["progress"] = 25
+
+        reader_result = await system.reader.quick_read(paper)
+
+        running_tasks[task_id]["message"] = "Analyst 正在分析..."
+        running_tasks[task_id]["progress"] = 50
+
+        analyst_result = await system.analyst.analyze(paper, reader_result)
+
+        running_tasks[task_id]["message"] = "Critic 正在评审..."
+        running_tasks[task_id]["progress"] = 75
+
+        critic_result = await system.critic.review(paper, analyst_result)
+
+        # 计算分数和推荐
+        score = critic_result.get("score", 7.0)
+        if score >= 8.5:
+            recommendation = "must_read"
+        elif score >= 7.0:
+            recommendation = "recommended"
+        else:
+            recommendation = "optional"
+
+        # 保存分析结果
+        analysis = {
+            "reader": reader_result,
+            "analyst": analyst_result,
+            "critic": critic_result,
+        }
+
+        if storage:
+            storage.update_paper_analysis(paper_id, analysis, score, recommendation)
+
+        running_tasks[task_id] = {
+            "status": "completed",
+            "progress": 100,
+            "message": f"分析完成，评分: {score}",
+            "result": {"score": score, "recommendation": recommendation}
+        }
+
+    except Exception as e:
+        running_tasks[task_id] = {
+            "status": "failed",
+            "message": f"分析失败: {str(e)}",
+            "error": str(e)
+        }
+
+
+async def do_generate_report(task_id: str, report_type: str = "daily"):
+    """生成报告任务"""
+    running_tasks[task_id] = {"status": "running", "progress": 0, "message": "正在生成报告..."}
+
+    try:
+        storage = get_storage()
+        papers_data = storage.get_papers(limit=30) if storage else []
+
+        if not papers_data:
+            running_tasks[task_id] = {
+                "status": "failed",
+                "message": "没有可用的论文数据"
+            }
+            return
+
+        from src.main import get_system
+        from src.models.paper import Paper
+
+        # 转换为Paper对象
+        papers = []
+        for pd in papers_data:
+            papers.append(Paper(
+                id=pd.id,
+                title=pd.title,
+                authors=pd.authors,
+                abstract=pd.abstract,
+                source=pd.source,
+            ))
+
+        system = get_system()
+
+        running_tasks[task_id]["message"] = "Reporter 正在生成报告..."
+        running_tasks[task_id]["progress"] = 50
+
+        if report_type == "daily":
+            report = await system.reporter.generate_digest(papers)
+        else:
+            report = await system.reporter.generate_report(papers, report_type)
+
+        # 保存报告
+        if storage:
+            from src.services.storage import StoredReport
+            stored_report = StoredReport(
+                id=f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+                title=report.get("title", f"{report_type}报告 - {datetime.now().strftime('%Y-%m-%d')}"),
+                report_type=report_type,
+                content=report.get("content", ""),
+                paper_count=len(papers),
+                paper_ids=[p.id for p in papers],
+                status="published",
+            )
+            storage.add_report(stored_report)
+
+        running_tasks[task_id] = {
+            "status": "completed",
+            "progress": 100,
+            "message": "报告生成完成",
+            "result": {"report_type": report_type, "paper_count": len(papers)}
+        }
+
+    except Exception as e:
+        running_tasks[task_id] = {
+            "status": "failed",
+            "message": f"生成失败: {str(e)}",
+            "error": str(e)
+        }
 
 
 # ==================== 页面路由 ====================
@@ -215,10 +303,10 @@ def get_mock_agents_status() -> list:
 @app.get("/", response_class=HTMLResponse)
 async def dashboard(request: Request):
     """首页仪表盘"""
-    stats = get_mock_stats()
-    papers = get_mock_papers(limit=5)
-    reports = get_mock_reports()[:3]
-    agents = get_mock_agents_status()
+    stats = get_real_stats()
+    papers = get_real_papers(limit=5)
+    reports = get_real_reports()[:3]
+    agents = get_agents_status()
 
     return templates.TemplateResponse("dashboard.html", {
         "request": request,
@@ -238,7 +326,12 @@ async def papers_list(
     search: str = Query(""),
 ):
     """论文列表页"""
-    papers = get_mock_papers(limit=20)
+    papers = get_real_papers(limit=20, filter_type=filter)
+
+    # 搜索过滤
+    if search:
+        search_lower = search.lower()
+        papers = [p for p in papers if search_lower in p.get("title", "").lower()]
 
     return templates.TemplateResponse("papers.html", {
         "request": request,
@@ -253,31 +346,18 @@ async def papers_list(
 @app.get("/papers/{paper_id}", response_class=HTMLResponse)
 async def paper_detail(request: Request, paper_id: str):
     """论文详情页"""
-    papers = get_mock_papers()
-    paper = next((p for p in papers if p["id"] == paper_id), None)
+    paper = get_real_paper(paper_id)
 
     if not paper:
         raise HTTPException(status_code=404, detail="Paper not found")
 
-    # 模拟分析结果
-    analysis = {
-        "summary": "这篇论文提出了一种创新的方法...",
-        "key_innovations": [
-            "提出了全新的注意力机制",
-            "实现了更高效的计算方式",
-            "在多个基准测试中取得SOTA",
-        ],
-        "methodology": "采用Transformer架构，结合稀疏注意力...",
-        "experiments": {
-            "datasets": ["ImageNet", "COCO", "WebVid"],
-            "baselines": ["ViT", "CLIP", "BLIP-2"],
-            "results": "在所有测试集上均超过baseline 5-10%",
-        },
-        "critic_review": {
-            "strengths": ["创新性强", "实验充分", "代码开源"],
-            "weaknesses": ["计算资源需求大", "部分细节描述不足"],
-            "score": 8.5,
-        },
+    # 获取分析结果
+    analysis = paper.get("analysis") or {
+        "summary": "该论文尚未分析，请点击下方按钮开始分析。",
+        "key_innovations": [],
+        "methodology": "",
+        "experiments": {},
+        "critic_review": {"strengths": [], "weaknesses": [], "score": 0},
     }
 
     return templates.TemplateResponse("paper_detail.html", {
@@ -291,7 +371,7 @@ async def paper_detail(request: Request, paper_id: str):
 @app.get("/reports", response_class=HTMLResponse)
 async def reports_list(request: Request):
     """报告列表页"""
-    reports = get_mock_reports()
+    reports = get_real_reports()
 
     return templates.TemplateResponse("reports.html", {
         "request": request,
@@ -303,7 +383,7 @@ async def reports_list(request: Request):
 @app.get("/agents", response_class=HTMLResponse)
 async def agents_status(request: Request):
     """Agent状态页"""
-    agents = get_mock_agents_status()
+    agents = get_agents_status()
 
     return templates.TemplateResponse("agents.html", {
         "request": request,
@@ -326,32 +406,48 @@ async def settings_page(request: Request):
 @app.get("/api/stats")
 async def api_stats():
     """获取统计数据API"""
-    return get_mock_stats()
+    return get_real_stats()
 
 
 @app.get("/api/papers")
-async def api_papers(limit: int = 20, offset: int = 0):
+async def api_papers(limit: int = 20, offset: int = 0, filter: str = "all"):
     """获取论文列表API"""
-    papers = get_mock_papers(limit=limit)
-    return {"papers": papers, "total": len(papers)}
+    papers = get_real_papers(limit=limit, filter_type=filter)
+    storage = get_storage()
+    total = storage.get_paper_count() if storage else len(papers)
+    return {"papers": papers, "total": total}
 
 
 @app.post("/api/crawl")
-async def api_start_crawl():
+async def api_start_crawl(background_tasks: BackgroundTasks, source: str = "all", max_results: int = 20):
     """触发爬取API"""
-    return {"status": "started", "message": "开始爬取论文..."}
+    task_id = str(uuid.uuid4())[:8]
+    background_tasks.add_task(do_crawl_task, task_id, source, max_results)
+    return {"status": "started", "task_id": task_id, "message": "开始爬取论文..."}
 
 
 @app.post("/api/analyze/{paper_id}")
-async def api_analyze_paper(paper_id: str):
+async def api_analyze_paper(paper_id: str, background_tasks: BackgroundTasks):
     """触发论文分析API"""
-    return {"status": "started", "paper_id": paper_id, "message": "开始分析论文..."}
+    task_id = str(uuid.uuid4())[:8]
+    background_tasks.add_task(do_analyze_task, task_id, paper_id)
+    return {"status": "started", "task_id": task_id, "paper_id": paper_id, "message": "开始分析论文..."}
 
 
 @app.post("/api/report/generate")
-async def api_generate_report(report_type: str = "daily"):
+async def api_generate_report(background_tasks: BackgroundTasks, report_type: str = "daily"):
     """生成报告API"""
-    return {"status": "started", "type": report_type, "message": "开始生成报告..."}
+    task_id = str(uuid.uuid4())[:8]
+    background_tasks.add_task(do_generate_report, task_id, report_type)
+    return {"status": "started", "task_id": task_id, "type": report_type, "message": "开始生成报告..."}
+
+
+@app.get("/api/task/{task_id}")
+async def api_task_status(task_id: str):
+    """获取任务状态"""
+    if task_id in running_tasks:
+        return running_tasks[task_id]
+    return {"status": "not_found", "message": "任务不存在"}
 
 
 # ==================== 调度器API ====================
@@ -359,17 +455,23 @@ async def api_generate_report(report_type: str = "daily"):
 @app.get("/api/scheduler/status")
 async def api_scheduler_status():
     """获取调度器状态"""
-    from src.services.scheduler import get_scheduler
-    scheduler = get_scheduler()
-    return scheduler.get_status()
+    try:
+        from src.services.scheduler import get_scheduler
+        scheduler = get_scheduler()
+        return scheduler.get_status()
+    except Exception as e:
+        return {"running": False, "error": str(e)}
 
 
 @app.get("/api/scheduler/tasks")
 async def api_scheduler_tasks():
     """获取所有定时任务"""
-    from src.services.scheduler import get_scheduler
-    scheduler = get_scheduler()
-    return {"tasks": [task.model_dump() for task in scheduler.list_tasks()]}
+    try:
+        from src.services.scheduler import get_scheduler
+        scheduler = get_scheduler()
+        return {"tasks": [task.model_dump() for task in scheduler.list_tasks()]}
+    except Exception as e:
+        return {"tasks": [], "error": str(e)}
 
 
 @app.post("/api/scheduler/tasks/{task_id}/run")

@@ -164,6 +164,12 @@ async function confirmGenerateReport() {
         const res = await fetch(`/api/report/generate?report_type=${type}`, { method: 'POST' });
         const data = await res.json();
         showToast('报告生成任务已启动', 'success');
+
+        if (data.task_id) {
+            pollTaskStatus(data.task_id, () => {
+                setTimeout(() => window.location.reload(), 1000);
+            });
+        }
     } catch (e) {
         showToast('生成失败: ' + e.message, 'error');
     }

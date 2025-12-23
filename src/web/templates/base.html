@@ -259,6 +259,39 @@
             }, 4000);
         }
 
+        // 轮询任务状态
+        async function pollTaskStatus(taskId, onComplete, onFail) {
+            const maxAttempts = 60;  // 最多轮询60次
+            let attempts = 0;
+
+            const poll = async () => {
+                try {
+                    const res = await fetch(`/api/task/${taskId}`);
+                    const data = await res.json();
+
+                    if (data.status === 'completed') {
+                        showToast(data.message || '任务完成', 'success');
+                        if (onComplete) onComplete(data);
+                        return;
+                    } else if (data.status === 'failed') {
+                        showToast(data.message || '任务失败', 'error');
+                        if (onFail) onFail(data);
+                        return;
+                    } else if (data.status === 'running') {
+                        // 继续轮询
+                        attempts++;
+                        if (attempts < maxAttempts) {
+                            setTimeout(poll, 2000);
+                        }
+                    }
+                } catch (e) {
+                    console.error('轮询失败:', e);
+                }
+            };
+
+            poll();
+        }
+
         // 开始爬取
         async function startCrawl() {
             showToast('开始爬取论文...', 'info');
@@ -266,10 +299,70 @@
                 const res = await fetch('/api/crawl', { method: 'POST' });
                 const data = await res.json();
                 showToast('爬取任务已启动', 'success');
+
+                // 轮询任务状态
+                if (data.task_id) {
+                    pollTaskStatus(data.task_id, () => {
+                        // 刷新页面显示新数据
+                        setTimeout(() => window.location.reload(), 1000);
+                    });
+                }
             } catch (e) {
                 showToast('爬取失败: ' + e.message, 'error');
             }
         }
+
+        // 分析论文
+        async function analyzePaper(paperId) {
+            showToast('开始分析论文...', 'info');
+            try {
+                const res = await fetch(`/api/analyze/${paperId}`, { method: 'POST' });
+                const data = await res.json();
+                showToast('分析任务已启动', 'success');
+
+                if (data.task_id) {
+                    pollTaskStatus(data.task_id, () => {
+                        setTimeout(() => window.location.reload(), 1000);
+                    });
+                }
+            } catch (e) {
+                showToast('分析失败: ' + e.message, 'error');
+            }
+        }
+
+        // 生成报告
+        async function generateReport(reportType = 'daily') {
+            showToast('开始生成报告...', 'info');
+            try {
+                const res = await fetch(`/api/report/generate?report_type=${reportType}`, { method: 'POST' });
+                const data = await res.json();
+                showToast('报告生成任务已启动', 'success');
+
+                if (data.task_id) {
+                    pollTaskStatus(data.task_id, () => {
+                        setTimeout(() => window.location.reload(), 1000);
+                    });
+                }
+            } catch (e) {
+                showToast('生成失败: ' + e.message, 'error');
+            }
+        }
+
+        // 搜索论文
+        function searchPapers(event) {
+            if (event.key === 'Enter') {
+                const query = event.target.value;
+                window.location.href = `/papers?search=${encodeURIComponent(query)}`;
+            }
+        }
+
+        // 绑定搜索框事件
+        document.addEventListener('DOMContentLoaded', function() {
+            const searchInput = document.querySelector('input[placeholder="搜索论文..."]');
+            if (searchInput) {
+                searchInput.addEventListener('keypress', searchPapers);
+            }
+        });
     </script>
 
     {% block extra_scripts %}{% endblock %}
