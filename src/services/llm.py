@@ -1,6 +1,8 @@
 """LLM Service - Claude API wrapper"""
 import base64
+import json
 import os
+import subprocess
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,45 @@ class ModelTier(str, Enum):
     OPUS = "opus"       # 最高质量，复杂分析
     SONNET = "sonnet"   # 标准任务
     HAIKU = "haiku"     # 轻量任务
+
+
+def _get_api_key_from_helper() -> str | None:
+    """从 Claude Code 的 apiKeyHelper 获取 API 密钥"""
+    # 尝试读取用户目录下的 Claude Code 配置
+    claude_settings_paths = [
+        Path.home() / ".claude" / "settings.json",
+        Path(os.environ.get("USERPROFILE", "")) / ".claude" / "settings.json",
+    ]
+
+    for settings_path in claude_settings_paths:
+        if settings_path.exists():
+            try:
+                with open(settings_path, 'r', encoding='utf-8') as f:
+                    settings = json.load(f)
+
+                # 获取 apiKeyHelper 命令
+                api_key_helper = settings.get("apiKeyHelper")
+                if api_key_helper:
+                    # 执行命令获取 API 密钥
+                    result = subprocess.run(
+                        api_key_helper,
+                        shell=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=10
+                    )
+                    if result.returncode == 0 and result.stdout.strip():
+                        return result.stdout.strip()
+
+                # 获取环境变量配置
+                env_config = settings.get("env", {})
+                if "ANTHROPIC_BASE_URL" in env_config:
+                    os.environ.setdefault("ANTHROPIC_BASE_URL", env_config["ANTHROPIC_BASE_URL"])
+
+            except Exception as e:
+                print(f"Warning: Failed to read Claude settings from {settings_path}: {e}")
+
+    return None
 
 
 class LLMService:
@@ -34,9 +75,13 @@ class LLMService:
         # 构建客户端参数，支持环境变量配置
         client_kwargs = {}
 
-        # API Key: 优先使用配置，否则让客户端从环境变量读取
-        if self.settings.llm.api_key:
-            client_kwargs["api_key"] = self.settings.llm.api_key
+        # API Key: 优先使用配置 -> 环境变量 -> apiKeyHelper
+        api_key = self.settings.llm.api_key or os.environ.get("ANTHROPIC_API_KEY")
+        if not api_key:
+            api_key = _get_api_key_from_helper()
+
+        if api_key:
+            client_kwargs["api_key"] = api_key
 
         # Base URL: 从环境变量读取 (支持本地代理)
         base_url = os.environ.get("ANTHROPIC_BASE_URL")
