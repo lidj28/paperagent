@@ -40,10 +40,10 @@
         <div class="mt-4">
             <div class="flex items-center justify-between text-xs text-slate-500 mb-1">
                 <span>分析进度</span>
-                <span>{{ ((stats.analyzed_papers / stats.total_papers) * 100) | round | int }}%</span>
+                <span>{% if stats.total_papers > 0 %}{{ ((stats.analyzed_papers / stats.total_papers) * 100) | round | int }}{% else %}0{% endif %}%</span>
             </div>
             <div class="h-2 bg-slate-100 rounded-full overflow-hidden">
-                <div class="h-full bg-gradient-to-r from-green-400 to-green-500 rounded-full" style="width: {{ ((stats.analyzed_papers / stats.total_papers) * 100) | round | int }}%"></div>
+                <div class="h-full bg-gradient-to-r from-green-400 to-green-500 rounded-full" style="width: {% if stats.total_papers > 0 %}{{ ((stats.analyzed_papers / stats.total_papers) * 100) | round | int }}{% else %}0{% endif %}%"></div>
             </div>
         </div>
     </div>
