@@ -1,0 +1,38 @@
+# PaperAgent Dependencies
+# Generated from pyproject.toml
+
+# Core
+anthropic>=0.40.0
+aiohttp>=3.9.0
+httpx>=0.27.0
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+
+# Web Scraping
+beautifulsoup4>=4.12.0
+lxml>=5.0.0
+feedparser>=6.0.0
+
+# PDF Processing
+pymupdf>=1.24.0
+
+# Database
+sqlalchemy>=2.0.0
+aiosqlite>=0.19.0
+
+# Web Framework
+fastapi>=0.109.0
+uvicorn>=0.27.0
+jinja2>=3.1.0
+
+# Scheduling
+apscheduler>=3.10.0
+
+# CLI & Utils
+python-dotenv>=1.0.0
+rich>=13.7.0
+typer>=0.9.0
+pyyaml>=6.0.0
+
+# Windows Notifications (Windows only)
+winotify>=1.1.0; sys_platform == 'win32'
