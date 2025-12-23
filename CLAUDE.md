@@ -11,7 +11,7 @@
 | Sprint 3 | PDF全文分析系统 | ✅ 完成 |
 | Sprint 4 | 知识库 + 记忆机制 + Agent学习能力 | ✅ 完成 |
 | Sprint 5 | Reporter + Publisher + 报告输出 | ✅ 完成 |
-| Sprint 6 | Web界面 + 定时任务 + Windows客户端 | 待开始 |
+| Sprint 6 | Web界面 + 定时任务 + Windows客户端 | ✅ 完成 |
 
 ### 开发原则
 
@@ -146,7 +146,12 @@ src/
 │   ├── storage.py       # 存储
 │   ├── knowledge.py     # 知识库系统
 │   ├── memory.py        # 记忆机制
+│   ├── scheduler.py     # 定时任务调度 ⭐新
+│   ├── notification.py  # Windows桌面通知 ⭐新
 │   └── quality.py       # 质量检验服务
+├── web/                  # Web界面 ⭐新
+│   ├── app.py           # FastAPI应用
+│   └── templates/       # Jinja2模板
 └── tests/               # 测试
 ```
 
@@ -214,6 +219,6 @@ src/
 - [x] Editor编辑Agent ⭐新 (内容质量把控)
 - [x] 协作模式系统 ⭐新 (Discussion/Review/Voting)
 - [x] Coordinator增强 ⭐新 (工作流引擎+协作编排)
-- [ ] Web界面
-- [ ] 定时任务
-- [ ] Windows客户端
+- [x] Web界面 ⭐新 (FastAPI + Tailwind CSS)
+- [x] 定时任务调度 ⭐新 (APScheduler)
+- [x] Windows桌面通知 ⭐新 (winotify)

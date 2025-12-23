@@ -354,6 +354,60 @@ async def api_generate_report(report_type: str = "daily"):
     return {"status": "started", "type": report_type, "message": "开始生成报告..."}
 
 
+# ==================== 调度器API ====================
+
+@app.get("/api/scheduler/status")
+async def api_scheduler_status():
+    """获取调度器状态"""
+    from src.services.scheduler import get_scheduler
+    scheduler = get_scheduler()
+    return scheduler.get_status()
+
+
+@app.get("/api/scheduler/tasks")
+async def api_scheduler_tasks():
+    """获取所有定时任务"""
+    from src.services.scheduler import get_scheduler
+    scheduler = get_scheduler()
+    return {"tasks": [task.model_dump() for task in scheduler.list_tasks()]}
+
+
+@app.post("/api/scheduler/tasks/{task_id}/run")
+async def api_run_task(task_id: str):
+    """立即执行指定任务"""
+    from src.services.scheduler import get_scheduler
+    scheduler = get_scheduler()
+    result = await scheduler.execute_task(task_id)
+    return {"task_id": task_id, "result": result}
+
+
+@app.post("/api/scheduler/tasks/{task_id}/enable")
+async def api_enable_task(task_id: str):
+    """启用任务"""
+    from src.services.scheduler import get_scheduler
+    scheduler = get_scheduler()
+    success = scheduler.enable_task(task_id)
+    return {"task_id": task_id, "enabled": success}
+
+
+@app.post("/api/scheduler/tasks/{task_id}/disable")
+async def api_disable_task(task_id: str):
+    """禁用任务"""
+    from src.services.scheduler import get_scheduler
+    scheduler = get_scheduler()
+    success = scheduler.disable_task(task_id)
+    return {"task_id": task_id, "disabled": success}
+
+
+@app.get("/api/scheduler/logs")
+async def api_scheduler_logs(task_id: Optional[str] = None, limit: int = 50):
+    """获取执行日志"""
+    from src.services.scheduler import get_scheduler
+    scheduler = get_scheduler()
+    logs = scheduler.get_execution_logs(task_id, limit)
+    return {"logs": [log.model_dump() for log in logs]}
+
+
 # ==================== 启动入口 ====================
 
 def run_server(host: str = "127.0.0.1", port: int = 8000):

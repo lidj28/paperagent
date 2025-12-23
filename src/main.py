@@ -344,5 +344,99 @@ def daily():
         console.print("[red]No papers found for today[/red]")
 
 
+@app.command()
+def scheduler(
+    action: str = typer.Argument("status", help="Action: status, start, stop, list"),
+):
+    """Manage scheduled tasks"""
+    from src.services.scheduler import get_scheduler
+
+    sched = get_scheduler()
+
+    if action == "status":
+        status = sched.get_status()
+        console.print("\n[bold]📅 Scheduler Status[/bold]")
+        console.print("=" * 50)
+        console.print(f"Running: {'✅ Yes' if status['running'] else '❌ No'}")
+        console.print(f"Total Tasks: {status['task_count']}")
+        console.print(f"Enabled Tasks: {status['enabled_count']}")
+
+    elif action == "start":
+        sched.start()
+        console.print("[green]✅ Scheduler started[/green]")
+
+    elif action == "stop":
+        sched.stop()
+        console.print("[yellow]⏹ Scheduler stopped[/yellow]")
+
+    elif action == "list":
+        console.print("\n[bold]📅 Scheduled Tasks[/bold]")
+        console.print("=" * 50)
+
+        table = Table()
+        table.add_column("ID", style="cyan")
+        table.add_column("Name", style="white")
+        table.add_column("Type", style="yellow")
+        table.add_column("Enabled", style="green")
+        table.add_column("Schedule", style="dim")
+        table.add_column("Last Run", style="dim")
+
+        for task in sched.list_tasks():
+            schedule = task.cron or f"Every {task.interval_hours}h"
+            last_run = task.last_run.strftime("%m-%d %H:%M") if task.last_run else "Never"
+            table.add_row(
+                task.id,
+                task.name,
+                task.task_type.value,
+                "✅" if task.enabled else "❌",
+                schedule or "-",
+                last_run,
+            )
+
+        console.print(table)
+
+    else:
+        console.print(f"[red]Unknown action: {action}[/red]")
+        console.print("Available: status, start, stop, list")
+
+
+@app.command()
+def run_task(
+    task_id: str = typer.Argument(..., help="Task ID to run"),
+):
+    """Run a scheduled task immediately"""
+    from src.services.scheduler import get_scheduler
+
+    sched = get_scheduler()
+    console.print(f"[cyan]Running task: {task_id}...[/cyan]")
+
+    result = asyncio.run(sched.execute_task(task_id))
+
+    if "error" in result:
+        console.print(f"[red]❌ Error: {result['error']}[/red]")
+    else:
+        console.print("[green]✅ Task completed successfully[/green]")
+        console.print(f"Result: {result}")
+
+
+@app.command()
+def notify(
+    message: str = typer.Argument("测试通知", help="Notification message"),
+    title: str = typer.Option("PaperAgent", help="Notification title"),
+):
+    """Send a test notification"""
+    from src.services.notification import get_notification_service, NotificationType
+
+    console.print(f"[cyan]Sending notification...[/cyan]")
+
+    notifier = get_notification_service()
+    success = notifier.notify(title, message, NotificationType.INFO)
+
+    if success:
+        console.print("[green]✅ Notification sent[/green]")
+    else:
+        console.print("[yellow]⚠ Notification may not have been displayed[/yellow]")
+
+
 if __name__ == "__main__":
     app()
