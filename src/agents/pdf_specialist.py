@@ -35,9 +35,8 @@ class PDFSpecialist(Agent):
 
     职责：
     - PDF下载和存储管理
-    - 选择解析策略
-    - 提取结构化内容
-    - 协调深度分析
+    - 本地文本提取（PyMuPDF，无需LLM）
+    - LLM深度分析（可选）
     """
 
     def __init__(self, config: AgentConfig | None = None):
@@ -61,13 +60,125 @@ class PDFSpecialist(Agent):
             return await self._analyze_pdf(task)
         elif action == "download":
             return await self._download_pdf(task)
+        elif action == "extract_text":
+            return await self._extract_text_task(task)
         elif action == "extract_figures":
             return await self._extract_figures(task)
 
         return {"error": f"Unknown action: {action}"}
 
+    def extract_text_from_pdf(self, pdf_path: Path) -> dict[str, Any]:
+        """
+        使用PyMuPDF本地提取PDF文本（无需LLM调用）
+
+        Returns:
+            dict with keys: text, page_count, success, error
+        """
+        try:
+            import fitz  # PyMuPDF
+        except ImportError:
+            return {
+                "success": False,
+                "error": "PyMuPDF not installed. Run: pip install pymupdf",
+                "text": "",
+                "page_count": 0
+            }
+
+        try:
+            doc = fitz.open(pdf_path)
+            page_count = len(doc)
+
+            # 提取所有页面的文本
+            full_text = []
+            for page_num, page in enumerate(doc):
+                text = page.get_text()
+                if text.strip():
+                    full_text.append(f"--- Page {page_num + 1} ---\n{text}")
+
+            doc.close()
+
+            extracted_text = "\n\n".join(full_text)
+
+            return {
+                "success": True,
+                "text": extracted_text,
+                "page_count": page_count,
+                "char_count": len(extracted_text),
+            }
+
+        except Exception as e:
+            return {
+                "success": False,
+                "error": f"Text extraction failed: {str(e)}",
+                "text": "",
+                "page_count": 0
+            }
+
+    async def _extract_text_task(self, task: Task) -> dict[str, Any]:
+        """Extract text from PDF (task wrapper)"""
+        pdf_path = task.input_data.get("pdf_path")
+        if not pdf_path:
+            return {"error": "No PDF path provided"}
+
+        path = Path(pdf_path)
+        if not path.exists():
+            return {"error": f"PDF not found: {pdf_path}"}
+
+        return self.extract_text_from_pdf(path)
+
+    async def download_and_extract(
+        self,
+        url: str,
+        paper_id: str,
+    ) -> dict[str, Any]:
+        """
+        下载PDF并本地提取文本（无需LLM调用）
+
+        这是fetch阶段使用的方法，不会调用LLM API
+        """
+        # Step 1: Download PDF
+        download_task = Task(
+            name="download_pdf",
+            description=f"Download PDF for {paper_id}",
+            assigned_to=self.id,
+            assigned_by="direct_call",
+            input_data={"url": url, "paper_id": paper_id, "action": "download"},
+        )
+        download_result = await self.process_task(download_task)
+
+        if not download_result.get("success"):
+            return {
+                "success": False,
+                "error": download_result.get("error", "Download failed"),
+                "pdf_path": "",
+                "full_text": "",
+                "page_count": 0
+            }
+
+        pdf_path = Path(download_result["path"])
+
+        # Step 2: Extract text locally (no LLM)
+        extract_result = self.extract_text_from_pdf(pdf_path)
+
+        if not extract_result.get("success"):
+            return {
+                "success": False,
+                "error": extract_result.get("error", "Text extraction failed"),
+                "pdf_path": str(pdf_path),
+                "full_text": "",
+                "page_count": 0
+            }
+
+        return {
+            "success": True,
+            "pdf_path": str(pdf_path),
+            "full_text": extract_result["text"],
+            "page_count": extract_result["page_count"],
+            "char_count": extract_result.get("char_count", 0),
+        }
+
     async def _analyze_pdf(self, task: Task) -> dict[str, Any]:
-        """Analyze PDF content"""
+        """Analyze PDF content using LLM"""
         pdf_path = task.input_data.get("pdf_path")
         depth = task.input_data.get("depth", "standard")
 
@@ -109,7 +220,7 @@ class PDFSpecialist(Agent):
             pdf_path=pdf_path,
             prompt=prompt,
             system_prompt=self.system_prompt,
-            tier=ModelTier.SONNET if depth != "comprehensive" else ModelTier.OPUS,
+            tier=ModelTier.SONNET,  # PDF分析需要严谨分析
         )
 
         return {
@@ -120,9 +231,6 @@ class PDFSpecialist(Agent):
 
     async def _analyze_chunked(self, pdf_path: Path, depth: str) -> dict[str, Any]:
         """Analyze PDF in chunks for long documents"""
-        # For MVP, we'll use native analysis with truncation warning
-        # Full chunking implementation would be more complex
-
         prompt = self._get_prompt_for_depth(depth) + """
 
 注意：这是一篇较长的论文，请重点关注：
@@ -135,7 +243,7 @@ class PDFSpecialist(Agent):
             pdf_path=pdf_path,
             prompt=prompt,
             system_prompt=self.system_prompt,
-            tier=ModelTier.OPUS,  # Use Opus for long documents
+            tier=ModelTier.SONNET,  # 长文档分析需要严谨分析
         )
 
         return {
@@ -185,25 +293,22 @@ class PDFSpecialist(Agent):
 
     async def _extract_figures(self, task: Task) -> dict[str, Any]:
         """Extract and analyze figures from PDF"""
-        # This would use PyMuPDF to extract images
-        # For MVP, return placeholder
         return {
             "figures": [],
-            "note": "Figure extraction not yet implemented in MVP",
+            "note": "Figure extraction not yet implemented",
         }
 
     async def _get_page_count(self, pdf_path: Path) -> int:
         """Get PDF page count"""
         try:
-            import fitz  # PyMuPDF
+            import fitz
             doc = fitz.open(pdf_path)
             count = len(doc)
             doc.close()
             return count
         except ImportError:
-            # If PyMuPDF not installed, estimate from file size
             size_mb = pdf_path.stat().st_size / (1024 * 1024)
-            return int(size_mb * 10)  # Rough estimate
+            return int(size_mb * 10)
         except Exception:
             return 0
 
@@ -214,7 +319,7 @@ class PDFSpecialist(Agent):
         if page_count <= max_pages:
             return "native"
         elif depth in ["quick", "standard"]:
-            return "native"  # Still use native but with focused prompt
+            return "native"
         else:
             return "chunked"
 
@@ -229,12 +334,11 @@ class PDFSpecialist(Agent):
 
     def _get_storage_path(self, paper_id: str) -> Path:
         """Get PDF storage path"""
-        # Organize by first characters of ID
         prefix = paper_id.replace(":", "_")[:10]
         return self.settings.pdf.storage_path / prefix[:2] / f"{prefix}.pdf"
 
     async def analyze(self, pdf_path: str | Path, depth: str = "standard") -> dict[str, Any]:
-        """Analyze PDF (convenience method)"""
+        """Analyze PDF using LLM (convenience method)"""
         task = Task(
             name="analyze_pdf",
             description=f"Analyze PDF: {pdf_path}",
@@ -250,8 +354,7 @@ class PDFSpecialist(Agent):
         paper_id: str,
         depth: str = "standard"
     ) -> dict[str, Any]:
-        """Download PDF and analyze it"""
-        # First download
+        """Download PDF and analyze it with LLM (legacy method)"""
         download_task = Task(
             name="download_pdf",
             description=f"Download PDF for {paper_id}",
@@ -264,5 +367,4 @@ class PDFSpecialist(Agent):
         if not download_result.get("success"):
             return download_result
 
-        # Then analyze
         return await self.analyze(download_result["path"], depth)

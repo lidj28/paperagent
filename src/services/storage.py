@@ -1,11 +1,10 @@
-"""Storage Service - 数据持久化服务"""
-import json
+"""Storage Service - 数据持久化服务（SQLite数据库版本）"""
 from datetime import datetime
-from pathlib import Path
 from typing import Optional
 from pydantic import BaseModel, Field
 
 from src.config import get_settings
+from src.services.database import get_database
 
 
 class StoredPaper(BaseModel):
@@ -32,6 +31,11 @@ class StoredPaper(BaseModel):
     analysis: Optional[dict] = None
     analyzed_at: Optional[str] = None
 
+    # PDF全文内容
+    full_text: str = ""  # PDF提取的全文内容
+    pdf_local_path: str = ""  # 本地PDF文件路径
+    pdf_downloaded: bool = False  # 是否已下载PDF
+
     # 时间戳
     created_at: str = Field(default_factory=lambda: datetime.now().isoformat())
 
@@ -49,199 +53,121 @@ class StoredReport(BaseModel):
 
 
 class StorageService:
-    """数据存储服务"""
+    """数据存储服务 - 使用SQLite数据库"""
 
     def __init__(self):
         self.settings = get_settings()
-        # 使用项目根目录下的data文件夹
-        self.data_dir = Path(__file__).parent.parent.parent / "data"
-        self.papers_file = self.data_dir / "papers.json"
-        self.reports_file = self.data_dir / "reports.json"
-        self.stats_file = self.data_dir / "stats.json"
-
-        self._ensure_data_dir()
-        self._load_data()
-
-    def _ensure_data_dir(self):
-        """确保数据目录存在"""
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-
-    def _load_data(self):
-        """加载数据"""
-        self.papers: dict[str, StoredPaper] = {}
-        self.reports: dict[str, StoredReport] = {}
-
-        # 加载论文
-        if self.papers_file.exists():
-            try:
-                with open(self.papers_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    for paper_data in data:
-                        paper = StoredPaper(**paper_data)
-                        self.papers[paper.id] = paper
-            except Exception as e:
-                print(f"Error loading papers: {e}")
-
-        # 加载报告
-        if self.reports_file.exists():
-            try:
-                with open(self.reports_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    for report_data in data:
-                        report = StoredReport(**report_data)
-                        self.reports[report.id] = report
-            except Exception as e:
-                print(f"Error loading reports: {e}")
-
-    def _save_papers(self):
-        """保存论文数据"""
-        with open(self.papers_file, 'w', encoding='utf-8') as f:
-            json.dump([p.model_dump() for p in self.papers.values()], f, ensure_ascii=False, indent=2)
-
-    def _save_reports(self):
-        """保存报告数据"""
-        with open(self.reports_file, 'w', encoding='utf-8') as f:
-            json.dump([r.model_dump() for r in self.reports.values()], f, ensure_ascii=False, indent=2)
+        self.db = get_database()
 
     # 论文操作
 
     def add_paper(self, paper: StoredPaper) -> bool:
         """添加论文"""
-        self.papers[paper.id] = paper
-        self._save_papers()
-        return True
+        return self.db.add_paper(paper.model_dump())
 
     def add_papers_from_crawl(self, papers: list) -> int:
         """从爬取结果添加论文"""
         count = 0
         for paper in papers:
             paper_id = getattr(paper, 'id', '') or getattr(paper, 'arxiv_id', '')
-            if not paper_id or paper_id in self.papers:
+            if not paper_id:
                 continue
+
+            # 检查是否已存在
+            existing = self.db.get_paper(paper_id)
+            if existing:
+                continue  # 跳过已存在的论文
 
             # 获取source，处理枚举类型
             source = getattr(paper, 'source', 'unknown')
             if hasattr(source, 'value'):
                 source = source.value
 
-            stored = StoredPaper(
-                id=paper_id,
-                title=getattr(paper, 'title', ''),
-                authors=getattr(paper, 'authors', []),
-                abstract=getattr(paper, 'abstract', ''),
-                source=str(source),
-                url=getattr(paper, 'url', ''),
-                pdf_url=getattr(paper, 'pdf_url', '') or '',
-                published_date=str(getattr(paper, 'published_date', '') or ''),
-                topics=getattr(paper, 'categories', [])[:3],
-                has_code=bool(getattr(paper, 'code_url', '')),
-                code_url=getattr(paper, 'code_url', '') or '',
-            )
-            self.papers[paper_id] = stored
-            count += 1
+            paper_data = {
+                'id': paper_id,
+                'title': getattr(paper, 'title', ''),
+                'authors': getattr(paper, 'authors', []),
+                'abstract': getattr(paper, 'abstract', ''),
+                'source': str(source),
+                'url': getattr(paper, 'url', ''),
+                'pdf_url': getattr(paper, 'pdf_url', '') or '',
+                'published_date': str(getattr(paper, 'published_date', '') or ''),
+                'topics': getattr(paper, 'categories', [])[:3],
+                'has_code': bool(getattr(paper, 'code_url', '')),
+                'code_url': getattr(paper, 'code_url', '') or '',
+                'created_at': datetime.now().isoformat(),
+            }
 
-        if count > 0:
-            self._save_papers()
+            if self.db.add_paper(paper_data):
+                count += 1
+
         return count
 
     def get_paper(self, paper_id: str) -> Optional[StoredPaper]:
         """获取论文"""
-        return self.papers.get(paper_id)
+        data = self.db.get_paper(paper_id)
+        return StoredPaper(**data) if data else None
 
     def get_papers(self, limit: int = 50, offset: int = 0, filter_type: str = "all") -> list[StoredPaper]:
         """获取论文列表"""
-        papers = list(self.papers.values())
+        papers_data = self.db.get_papers(limit=limit, offset=offset, filter_type=filter_type)
+        return [StoredPaper(**data) for data in papers_data]
 
-        # 过滤
-        if filter_type == "must_read":
-            papers = [p for p in papers if p.recommendation == "must_read"]
-        elif filter_type == "recommended":
-            papers = [p for p in papers if p.recommendation in ["must_read", "recommended"]]
-        elif filter_type == "has_code":
-            papers = [p for p in papers if p.has_code]
-        elif filter_type == "analyzed":
-            papers = [p for p in papers if p.is_analyzed]
-
-        # 按时间排序
-        papers.sort(key=lambda x: x.created_at, reverse=True)
-
-        return papers[offset:offset + limit]
+    def get_unanalyzed_papers(self, limit: int = 50) -> list[StoredPaper]:
+        """获取未分析的论文"""
+        papers_data = self.db.get_unanalyzed_papers(limit=limit)
+        return [StoredPaper(**data) for data in papers_data]
 
     def update_paper_analysis(self, paper_id: str, analysis: dict, score: float, recommendation: str) -> bool:
         """更新论文分析结果"""
-        if paper_id not in self.papers:
-            return False
+        return self.db.update_paper_analysis(paper_id, analysis, score, recommendation)
 
-        paper = self.papers[paper_id]
-        paper.is_analyzed = True
-        paper.analysis = analysis
-        paper.score = score
-        paper.recommendation = recommendation
-        paper.analyzed_at = datetime.now().isoformat()
-
-        self._save_papers()
-        return True
+    def update_paper_pdf(self, paper_id: str, pdf_path: str, full_text: str = "") -> bool:
+        """更新论文PDF信息"""
+        return self.db.update_paper_pdf(paper_id, pdf_path, full_text)
 
     def get_paper_count(self) -> int:
         """获取论文总数"""
-        return len(self.papers)
+        return self.db.get_paper_count()
 
     def get_analyzed_count(self) -> int:
         """获取已分析论文数"""
-        return sum(1 for p in self.papers.values() if p.is_analyzed)
+        return self.db.get_paper_count("analyzed")
+
+    def get_unanalyzed_count(self) -> int:
+        """获取未分析论文数"""
+        return self.db.get_paper_count("unanalyzed")
 
     def get_today_count(self) -> int:
         """获取今日新增论文数"""
-        today = datetime.now().date().isoformat()
-        return sum(1 for p in self.papers.values() if p.created_at.startswith(today))
+        stats = self.db.get_stats()
+        return stats.get("today_papers", 0)
 
     # 报告操作
 
     def add_report(self, report: StoredReport) -> bool:
         """添加报告"""
-        self.reports[report.id] = report
-        self._save_reports()
-        return True
+        return self.db.add_report(report.model_dump())
 
     def get_report(self, report_id: str) -> Optional[StoredReport]:
         """获取报告"""
-        return self.reports.get(report_id)
+        # TODO: implement get_report in database
+        return None
 
     def get_reports(self, limit: int = 20) -> list[StoredReport]:
         """获取报告列表"""
-        reports = list(self.reports.values())
-        reports.sort(key=lambda x: x.created_at, reverse=True)
-        return reports[:limit]
+        reports_data = self.db.get_reports(limit=limit)
+        return [StoredReport(**data) for data in reports_data]
 
     def get_report_count(self) -> int:
         """获取报告总数"""
-        return len(self.reports)
+        return len(self.db.get_reports(limit=1000))
 
     # 统计
 
     def get_stats(self) -> dict:
         """获取统计数据"""
-        # 计算热门主题
-        topic_count: dict[str, int] = {}
-        for paper in self.papers.values():
-            for topic in paper.topics:
-                topic_count[topic] = topic_count.get(topic, 0) + 1
-
-        trending_topics = sorted(topic_count.items(), key=lambda x: x[1], reverse=True)[:5]
-
-        return {
-            "total_papers": self.get_paper_count(),
-            "today_papers": self.get_today_count(),
-            "analyzed_papers": self.get_analyzed_count(),
-            "reports_generated": self.get_report_count(),
-            "trending_topics": [
-                {"name": name, "count": count, "trend": "+15%"}
-                for name, count in trending_topics
-            ] if trending_topics else [
-                {"name": "LLM", "count": 0, "trend": "-"},
-                {"name": "Multimodal", "count": 0, "trend": "-"},
-            ],
-        }
+        return self.db.get_stats()
 
 
 # 全局存储服务实例

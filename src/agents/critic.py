@@ -157,7 +157,7 @@ class CriticAgent(Agent, QualityControlMixin):
         response = await self.llm.generate(
             prompt=prompt,
             system_prompt=self.system_prompt,
-            tier=ModelTier.OPUS,  # 质量检验使用高质量模型
+            tier=ModelTier.SONNET,  # 质量检验需要严谨分析
         )
 
         # Parse response to create CriticReview
@@ -258,7 +258,7 @@ class CriticAgent(Agent, QualityControlMixin):
         response = await self.llm.generate(
             prompt=prompt,
             system_prompt=self.system_prompt,
-            tier=ModelTier.SONNET,
+            tier=ModelTier.SONNET,  # 质量检验需要严谨分析
         )
 
         # Determine if approved (simplified logic)

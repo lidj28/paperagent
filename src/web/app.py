@@ -153,7 +153,7 @@ async def do_crawl_task(task_id: str, source: str = "all", max_results: int = 20
 
 
 async def do_analyze_task(task_id: str, paper_id: str):
-    """执行分析任务"""
+    """执行分析任务 - 使用缓存的全文分析（不下载PDF）"""
     running_tasks[task_id] = {"status": "running", "progress": 0, "message": "正在分析..."}
 
     try:
@@ -167,11 +167,21 @@ async def do_analyze_task(task_id: str, paper_id: str):
             }
             return
 
-        # 创建Paper对象进行分析
+        # 检查缓存状态
+        has_cached_fulltext = bool(paper_data.full_text)
+        has_local_pdf = paper_data.pdf_downloaded and paper_data.pdf_local_path
+
+        if has_cached_fulltext:
+            running_tasks[task_id]["message"] = "使用全文分析中..."
+        elif has_local_pdf:
+            running_tasks[task_id]["message"] = "分析本地PDF..."
+        else:
+            running_tasks[task_id]["message"] = "摘要分析中（无全文缓存）..."
+
+        # 创建Paper对象
         from src.main import get_system
         from src.models.paper import Paper
 
-        # 从paper_id提取source_id (例如 "arxiv:2512.19686v1" -> "2512.19686v1")
         source_id = paper_data.id.split(":", 1)[1] if ":" in paper_data.id else paper_data.id
 
         paper = Paper(
@@ -186,53 +196,33 @@ async def do_analyze_task(task_id: str, paper_id: str):
         )
 
         system = get_system()
+        running_tasks[task_id]["progress"] = 10
 
-        running_tasks[task_id]["message"] = "Reader 正在阅读..."
-        running_tasks[task_id]["progress"] = 25
+        # 使用 system.analyze_paper - 只使用缓存，不下载PDF
+        result = await system.analyze_paper(paper, depth="standard")
 
-        reader_result = await system.reader.quick_read(paper)
-
-        running_tasks[task_id]["message"] = "Analyst 正在分析..."
-        running_tasks[task_id]["progress"] = 50
-
-        analyst_result = await system.analyst.analyze(paper, reader_result)
-
-        running_tasks[task_id]["message"] = "Critic 正在评审..."
-        running_tasks[task_id]["progress"] = 75
-
-        critic_result = await system.critic.review(paper, analyst_result)
-
-        # 计算分数和推荐
-        score = critic_result.get("score", 7.0)
-        if score >= 8.5:
-            recommendation = "must_read"
-        elif score >= 7.0:
-            recommendation = "recommended"
-        else:
-            recommendation = "optional"
-
-        # 保存分析结果
-        analysis = {
-            "reader": reader_result,
-            "analyst": analyst_result,
-            "critic": critic_result,
-        }
-
-        if storage:
-            storage.update_paper_analysis(paper_id, analysis, score, recommendation)
+        score = result.get("critic", {}).get("confidence", 0.5) * 10
+        recommendation = "must_read" if score >= 8 else "recommended" if score >= 6 else "optional"
 
         running_tasks[task_id] = {
             "status": "completed",
             "progress": 100,
-            "message": f"分析完成，评分: {score}",
-            "result": {"score": score, "recommendation": recommendation}
+            "message": f"分析完成 (评分: {score:.1f})",
+            "result": {
+                "score": score,
+                "recommendation": recommendation,
+                "used_fulltext": result.get("has_full_text", False)
+            }
         }
 
     except Exception as e:
+        import traceback
+        error_trace = traceback.format_exc()
         running_tasks[task_id] = {
             "status": "failed",
             "message": f"分析失败: {str(e)}",
-            "error": str(e)
+            "error": str(e),
+            "trace": error_trace
         }
 
 
@@ -361,13 +351,26 @@ async def paper_detail(request: Request, paper_id: str):
     if not paper:
         raise HTTPException(status_code=404, detail="Paper not found")
 
-    # 获取分析结果
-    analysis = paper.get("analysis") or {
-        "summary": "该论文尚未分析，请点击下方按钮开始分析。",
-        "key_innovations": [],
-        "methodology": "",
-        "experiments": {},
-        "critic_review": {"strengths": [], "weaknesses": [], "score": 0},
+    # 获取原始分析结果
+    raw_analysis = paper.get("analysis") or {}
+
+    # 转换为模板期望的格式
+    analysis = {
+        "summary": raw_analysis.get("reader", {}).get("summary", "该论文尚未分析，请点击下方按钮开始分析。"),
+        "key_innovations": [],  # 可从 analyst 提取
+        "methodology": raw_analysis.get("analyst", {}).get("analysis", ""),
+        "experiments": {
+            "datasets": [],
+            "baselines": [],
+            "results": ""
+        },
+        "critic_review": {
+            "strengths": [],
+            "weaknesses": [],
+            "score": raw_analysis.get("critic", {}).get("confidence", 0) * 10,
+            "review": raw_analysis.get("critic", {}).get("review", "")
+        },
+        "has_full_text": raw_analysis.get("has_full_text", False),
     }
 
     return templates.TemplateResponse("paper_detail.html", {
@@ -437,10 +440,22 @@ async def api_start_crawl(background_tasks: BackgroundTasks, source: str = "all"
 
 
 @app.post("/api/analyze/{paper_id}")
-async def api_analyze_paper(paper_id: str, background_tasks: BackgroundTasks):
+async def api_analyze_paper(paper_id: str):
     """触发论文分析API"""
+    import asyncio
+
     task_id = str(uuid.uuid4())[:8]
-    background_tasks.add_task(do_analyze_task, task_id, paper_id)
+
+    # 立即返回任务ID
+    running_tasks[task_id] = {
+        "status": "running",
+        "progress": 0,
+        "message": "正在初始化分析任务..."
+    }
+
+    # 使用 asyncio.create_task 在后台执行
+    asyncio.create_task(do_analyze_task(task_id, paper_id))
+
     return {"status": "started", "task_id": task_id, "paper_id": paper_id, "message": "开始分析论文..."}
 
 

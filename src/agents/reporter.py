@@ -199,7 +199,7 @@ class ReporterAgent(Agent):
         response = await self.llm.generate(
             prompt=prompt,
             system_prompt=self.system_prompt,
-            tier=ModelTier.SONNET,
+            tier=ModelTier.SONNET,  # 报告生成需要严谨分析
         )
 
         # 添加头部信息
@@ -266,7 +266,7 @@ class ReporterAgent(Agent):
         response = await self.llm.generate(
             prompt=prompt,
             system_prompt=self.system_prompt,
-            tier=ModelTier.SONNET,
+            tier=ModelTier.SONNET,  # 趋势报告需要严谨分析
         )
 
         header = f"""# 📊 {topic}研究趋势报告

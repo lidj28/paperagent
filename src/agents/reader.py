@@ -58,6 +58,8 @@ class ReaderAgent(Agent):
             return await self._read_abstract(task)
         elif action == "read_full":
             return await self._read_full_paper(task)
+        elif action == "read_full_from_content":
+            return await self._read_full_from_content(task)
         elif action == "extract_info":
             return await self._extract_info(task)
 
@@ -99,7 +101,6 @@ class ReaderAgent(Agent):
 3. 主要贡献（列举要点）
 4. 关键词（3-5个）
 5. 与相关工作的联系（如有上下文）"""
-
         response = await self.llm.generate(
             prompt=prompt,
             system_prompt=self.system_prompt,
@@ -158,7 +159,7 @@ class ReaderAgent(Agent):
             pdf_path=pdf,
             prompt=ANALYSIS_PROMPTS["detailed_analysis"],
             system_prompt=self.system_prompt,
-            tier=ModelTier.SONNET,
+            tier=ModelTier.SONNET,  # PDF全文分析需要严谨分析
         )
 
         return {
@@ -166,6 +167,64 @@ class ReaderAgent(Agent):
             "action": "read_full",
             "analysis": response,
             "confidence": 0.8,
+        }
+
+    async def _read_full_from_content(self, task: Task) -> dict[str, Any]:
+        """Read full paper from provided PDF content"""
+        paper_data = task.input_data.get("paper", {})
+        pdf_content = task.input_data.get("pdf_content", "")
+
+        if not pdf_content:
+            return await self._read_abstract(task)
+
+        title = paper_data.get("title", "")
+        paper_id = paper_data.get("id", "")
+
+        # 获取记忆上下文
+        memory_context = self.get_memory_context({"type": "read_full", "title": title})
+
+        # 查找相关论文
+        related_context = await self._get_related_papers_context(paper_id)
+
+        # 由于PDF分析结果已经很详细，我们进行二次提取
+        prompt = f"""请阅读以下论文的PDF全文分析内容并提取关键信息：
+
+标题：{title}
+
+PDF分析内容：
+{pdf_content[:8000]}  # 限制长度避免超出token限制
+
+{memory_context}
+{related_context}
+
+请提取：
+1. 研究问题和动机
+2. 核心方法和创新点
+3. 实验设计和主要结果
+4. 关键结论和局限性
+5. 重要的技术细节"""
+
+        response = await self.llm.generate(
+            prompt=prompt,
+            system_prompt=self.system_prompt,
+            tier=ModelTier.SONNET,  # 全文分析需要严谨分析
+        )
+
+        # 记忆这次阅读
+        if self._memory_system:
+            self._memory_system.remember(
+                type="observation",
+                content={"paper_id": paper_id, "title": title, "summary": response[:200]},
+                importance=0.8,  # 全文阅读重要性更高
+                tags=["read_full", title[:20]],
+            )
+
+        return {
+            "paper_id": paper_id,
+            "action": "read_full_from_content",
+            "summary": response,
+            "full_text_analyzed": True,
+            "confidence": 0.9,
         }
 
     async def _extract_info(self, task: Task) -> dict[str, Any]:

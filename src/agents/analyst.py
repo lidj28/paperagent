@@ -81,6 +81,10 @@ class AnalystAgent(Agent):
         abstract = paper_data.get("abstract", "")
         paper_id = paper_data.get("id", "")
 
+        # 检查是否有全文分析
+        has_full_text = reader_result.get("full_text_analyzed", False)
+        analysis_depth = "全文" if has_full_text else "摘要"
+
         # 获取记忆上下文（经验和模式）
         memory_context = self.get_memory_context({"type": "analyze_technical", "title": title})
 
@@ -91,19 +95,20 @@ class AnalystAgent(Agent):
             if expertise > 0.7:
                 expertise_info = f"\n[专业水平] 你在技术分析方面有丰富经验 (熟练度: {expertise:.0%})"
 
-        prompt = f"""请对以下论文进行深入的技术分析：
-
-## 论文信息
+        # 构建提示词，包含全文信息（如果有）
+        content_section = f"""## 论文信息
 标题：{title}
 摘要：{abstract}
 
-## Reader的初步分析
-{reader_result.get('summary', '无')}
+## Reader的{"全文" if has_full_text else "摘要"}分析
+{reader_result.get('summary', '无')}"""
+
+        prompt = f"""{content_section}
 
 {memory_context}
 {expertise_info}
 
-## 请分析以下方面：
+## 请进行深入的技术分析：
 
 ### 1. 方法论分析
 - 核心算法/模型是什么？
@@ -122,12 +127,14 @@ class AnalystAgent(Agent):
 
 ### 4. 技术局限
 - 方法有什么局限性？
-- 适用场景有哪些限制？"""
+- 适用场景有哪些限制？
+
+注意：{"当前分析基于论文全文，请关注实验细节和技术实现。" if has_full_text else "当前仅基于摘要，请在分析中注明可能需要全文验证的部分。"}"""
 
         response = await self.llm.generate(
             prompt=prompt,
             system_prompt=self.system_prompt,
-            tier=ModelTier.SONNET,
+            tier=ModelTier.SONNET,  # 技术分析需要严谨分析
         )
 
         # 记忆分析洞察
@@ -138,6 +145,7 @@ class AnalystAgent(Agent):
                     "paper_id": paper_id,
                     "title": title,
                     "insight": f"技术分析完成: {title[:50]}",
+                    "full_text": has_full_text,
                 },
                 importance=0.7,
                 tags=["technical_analysis", paper_id],
@@ -150,7 +158,8 @@ class AnalystAgent(Agent):
             "paper_id": paper_id,
             "action": "analyze_technical",
             "analysis": response,
-            "confidence": 0.8,
+            "based_on_full_text": has_full_text,
+            "confidence": 0.9 if has_full_text else 0.75,
         }
 
     async def _store_analysis_to_knowledge(
@@ -202,7 +211,7 @@ class AnalystAgent(Agent):
         response = await self.llm.generate(
             prompt=prompt,
             system_prompt=self.system_prompt,
-            tier=ModelTier.SONNET,
+            tier=ModelTier.SONNET,  # SOTA对比需要严谨分析
         )
 
         return {
@@ -238,7 +247,7 @@ class AnalystAgent(Agent):
         response = await self.llm.generate(
             prompt=prompt,
             system_prompt=self.system_prompt,
-            tier=ModelTier.SONNET,
+            tier=ModelTier.SONNET,  # 评分需要严谨分析
         )
 
         # Parse scores (simplified, should use proper JSON parsing)

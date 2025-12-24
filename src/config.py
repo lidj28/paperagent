@@ -8,12 +8,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class LLMConfig(BaseSettings):
     """LLM configuration"""
     provider: str = "anthropic"
-    model: str = "claude-sonnet-4-20250514"
-    opus_model: str = "claude-opus-4-20250514"
-    haiku_model: str = "claude-3-5-haiku-20241022"
+    model: str = "claude-sonnet"  # 默认模型（Sonnet tier 使用）
+    opus_model: str = "claude-opus"  # Opus tier
+    haiku_model: str = "claude-haiku"  # Haiku tier
     api_key: str = Field(default="", alias="ANTHROPIC_API_KEY")
-    max_tokens: int = 4096
-    temperature: float = 0.7
+    max_tokens: int = 64000  # 与 Claude Code CLI 保持一致
+    temperature: float = 1.0  # Claude 默认值，与 Claude Code CLI 保持一致
+
+    # PDF support settings
+    # litellm/newapi 等代理服务可能不支持 Claude 的原生 PDF 格式
+    # 设为 False 时将使用文本提取方式
+    native_pdf_support: bool = True
 
 
 class CrawlerConfig(BaseSettings):
