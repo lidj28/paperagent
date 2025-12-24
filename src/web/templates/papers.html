@@ -27,7 +27,7 @@
         </div>
 
         <!-- 来源筛选 -->
-        <select class="px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500">
+        <select id="sourceFilter" class="px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500" onchange="handleSourceFilter()">
             <option value="">所有来源</option>
             <option value="arxiv">arXiv</option>
             <option value="semantic_scholar">Semantic Scholar</option>
@@ -36,10 +36,10 @@
         </select>
 
         <!-- 排序 -->
-        <select class="px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500">
-            <option value="date_desc">最新发布</option>
-            <option value="score_desc">评分最高</option>
-            <option value="citation_desc">引用最多</option>
+        <select id="sortSelect" class="px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500" onchange="handleSort()">
+            <option value="date">最新发布</option>
+            <option value="score">评分最高</option>
+            <option value="citations">引用最多</option>
         </select>
 
         <div class="flex-1"></div>
@@ -164,7 +164,44 @@
 
 <script>
 function filterPapers(type) {
-    window.location.href = `/papers?filter=${type}`;
+    const url = new URL(window.location);
+    url.searchParams.set('filter', type);
+    window.location.href = url.toString();
 }
+
+function handleSourceFilter() {
+    const source = document.getElementById('sourceFilter').value;
+    const url = new URL(window.location);
+    if (source) {
+        url.searchParams.set('source', source);
+    } else {
+        url.searchParams.delete('source');
+    }
+    window.location.href = url.toString();
+}
+
+function handleSort() {
+    const sort = document.getElementById('sortSelect').value;
+    const url = new URL(window.location);
+    url.searchParams.set('sort', sort);
+    window.location.href = url.toString();
+}
+
+// 初始化时设置select的值
+document.addEventListener('DOMContentLoaded', function() {
+    const urlParams = new URLSearchParams(window.location.search);
+
+    const sourceFilter = document.getElementById('sourceFilter');
+    const source = urlParams.get('source');
+    if (source && sourceFilter) {
+        sourceFilter.value = source;
+    }
+
+    const sortSelect = document.getElementById('sortSelect');
+    const sort = urlParams.get('sort');
+    if (sort && sortSelect) {
+        sortSelect.value = sort;
+    }
+});
 </script>
 {% endblock %}

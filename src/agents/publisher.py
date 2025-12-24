@@ -478,22 +478,156 @@ class PublisherAgent(Agent):
             }
 
     def _markdown_to_simple_html(self, markdown: str) -> str:
-        """Simple markdown to HTML conversion for email"""
-        html = f"""
-        <html>
-        <head>
-            <style>
-                body {{ font-family: Arial, sans-serif; line-height: 1.6; padding: 20px; }}
-                h1 {{ color: #2c3e50; }}
-                h2 {{ color: #34495e; }}
-                blockquote {{ border-left: 4px solid #3498db; padding-left: 15px; color: #666; }}
-            </style>
-        </head>
-        <body>
-            <pre style="white-space: pre-wrap;">{markdown}</pre>
-        </body>
-        </html>
-        """
+        """Convert markdown to HTML"""
+        # 尝试使用 markdown 库
+        try:
+            import markdown as md
+            html_content = md.markdown(
+                markdown,
+                extensions=['tables', 'fenced_code', 'nl2br']
+            )
+        except ImportError:
+            # 使用简单的正则替换
+            html_content = self._basic_markdown_to_html(markdown)
+
+        html = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>论文分析报告</title>
+    <style>
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+            line-height: 1.8;
+            max-width: 900px;
+            margin: 0 auto;
+            padding: 40px 20px;
+            color: #333;
+            background: #fafafa;
+        }}
+        h1 {{
+            color: #2c3e50;
+            border-bottom: 3px solid #3498db;
+            padding-bottom: 15px;
+            margin-bottom: 30px;
+        }}
+        h2 {{
+            color: #34495e;
+            margin-top: 40px;
+            border-left: 4px solid #3498db;
+            padding-left: 15px;
+        }}
+        h3 {{
+            color: #7f8c8d;
+            margin-top: 25px;
+        }}
+        p {{
+            margin: 15px 0;
+        }}
+        ul, ol {{
+            padding-left: 25px;
+        }}
+        li {{
+            margin: 8px 0;
+        }}
+        blockquote {{
+            border-left: 4px solid #3498db;
+            margin: 20px 0;
+            padding: 15px 20px;
+            background: #f8f9fa;
+            color: #666;
+        }}
+        code {{
+            background: #f4f4f4;
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-family: 'Monaco', 'Consolas', monospace;
+        }}
+        pre {{
+            background: #2d3748;
+            color: #e2e8f0;
+            padding: 20px;
+            border-radius: 8px;
+            overflow-x: auto;
+        }}
+        pre code {{
+            background: none;
+            padding: 0;
+        }}
+        strong {{
+            color: #2c3e50;
+        }}
+        hr {{
+            border: none;
+            border-top: 1px solid #e0e0e0;
+            margin: 30px 0;
+        }}
+        .meta {{
+            color: #7f8c8d;
+            font-size: 14px;
+            margin-bottom: 30px;
+        }}
+        table {{
+            width: 100%;
+            border-collapse: collapse;
+            margin: 20px 0;
+        }}
+        th, td {{
+            border: 1px solid #ddd;
+            padding: 12px;
+            text-align: left;
+        }}
+        th {{
+            background: #f4f4f4;
+        }}
+    </style>
+</head>
+<body>
+    {html_content}
+</body>
+</html>"""
+        return html
+
+    def _basic_markdown_to_html(self, markdown: str) -> str:
+        """Basic markdown to HTML conversion without external library"""
+        import re
+
+        html = markdown
+
+        # 处理代码块
+        html = re.sub(r'```(\w*)\n(.*?)```', r'<pre><code>\2</code></pre>', html, flags=re.DOTALL)
+
+        # 处理标题
+        html = re.sub(r'^### (.+)$', r'<h3>\1</h3>', html, flags=re.MULTILINE)
+        html = re.sub(r'^## (.+)$', r'<h2>\1</h2>', html, flags=re.MULTILINE)
+        html = re.sub(r'^# (.+)$', r'<h1>\1</h1>', html, flags=re.MULTILINE)
+
+        # 处理粗体和斜体
+        html = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', html)
+        html = re.sub(r'\*(.+?)\*', r'<em>\1</em>', html)
+
+        # 处理行内代码
+        html = re.sub(r'`(.+?)`', r'<code>\1</code>', html)
+
+        # 处理引用
+        html = re.sub(r'^> (.+)$', r'<blockquote>\1</blockquote>', html, flags=re.MULTILINE)
+
+        # 处理无序列表
+        html = re.sub(r'^- (.+)$', r'<li>\1</li>', html, flags=re.MULTILINE)
+        html = re.sub(r'(<li>.*</li>\n?)+', r'<ul>\g<0></ul>', html)
+
+        # 处理有序列表
+        html = re.sub(r'^\d+\. (.+)$', r'<li>\1</li>', html, flags=re.MULTILINE)
+
+        # 处理水平线
+        html = re.sub(r'^---+$', r'<hr>', html, flags=re.MULTILINE)
+
+        # 处理换行
+        html = re.sub(r'\n\n', r'</p><p>', html)
+        html = f'<p>{html}</p>'
+        html = html.replace('<p></p>', '')
+
         return html
 
     def _get_publish_history(self) -> dict[str, Any]:

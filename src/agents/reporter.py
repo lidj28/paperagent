@@ -158,66 +158,161 @@ class ReporterAgent(Agent):
         }
 
     async def _generate_paper_summary(self, task: Task) -> dict[str, Any]:
-        """Generate single paper summary"""
+        """Generate single paper summary using structured analysis data"""
         paper = task.input_data.get("paper", {})
         reader_result = task.input_data.get("reader_result", {})
         analyst_result = task.input_data.get("analyst_result", {})
         critic_result = task.input_data.get("critic_result", {})
+        evaluator_result = task.input_data.get("evaluator_result", {})
 
         if not paper:
             return {"error": "No paper provided"}
 
         title = paper.get("title", "Unknown")
-
-        prompt = f"""请为以下论文生成一份结构化的分析报告：
-
-## 论文信息
-标题：{title}
-作者：{', '.join(paper.get('authors', [])[:5])}
-摘要：{paper.get('abstract', '')}
-
-## Reader分析
-{reader_result.get('summary', '无')}
-
-## Analyst技术分析
-{analyst_result.get('analysis', '无')}
-
-## Critic评审意见
-{critic_result.get('raw_response', '无')}
-
-请生成报告，包含：
-1. 📋 一句话总结
-2. 🎯 核心贡献（3-5点）
-3. 💡 技术亮点
-4. ⚠️ 主要局限
-5. 🔮 潜在影响
-6. 📊 综合评分（创新性/严谨性/影响力，各10分）
-7. 🏷️ 推荐标签（must_read/recommended/optional）
-
-使用Markdown格式输出。"""
-
-        response = await self.llm.generate(
-            prompt=prompt,
-            system_prompt=self.system_prompt,
-            tier=ModelTier.SONNET,  # 报告生成需要严谨分析
-        )
-
-        # 添加头部信息
-        header = f"""# 📄 论文分析报告
-
-**标题**: {title}
-**来源**: {paper.get('source', 'Unknown')}
-**日期**: {paper.get('published', 'Unknown')}
-**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M')}
-
----
-
-"""
-
-        full_report = header + response
-
-        # 保存
         paper_id = paper.get("id", "unknown")
+
+        # Get structured analysis
+        structured = analyst_result.get("structured", {})
+        methodology = structured.get("methodology", {})
+        experiments = structured.get("experiments", {})
+        evaluation = structured.get("evaluation", {})
+
+        # Get evaluator scores
+        eval_data = evaluator_result.get("evaluation", {})
+        dim_scores = eval_data.get("dimension_scores", {})
+        total_score = eval_data.get("total_score", 0)
+        recommendation = eval_data.get("recommendation", {})
+
+        # Build structured report
+        report_parts = []
+
+        # Header
+        report_parts.append(f"# 📄 论文分析报告\n")
+        report_parts.append(f"**标题**: {title}\n")
+        report_parts.append(f"**作者**: {', '.join(paper.get('authors', [])[:5])}\n")
+        report_parts.append(f"**来源**: {paper.get('source', 'Unknown')}\n")
+        report_parts.append(f"**日期**: {paper.get('published_date', 'Unknown')}\n")
+        report_parts.append(f"**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
+        report_parts.append("\n---\n\n")
+
+        # One sentence summary
+        one_sentence = structured.get("one_sentence_summary", reader_result.get("summary", ""))
+        if one_sentence:
+            report_parts.append(f"## 📋 一句话总结\n\n{one_sentence}\n\n")
+
+        # Core methodology
+        report_parts.append("## 🔬 核心方法\n\n")
+        if methodology.get("core_method"):
+            report_parts.append(f"**核心算法**: {methodology['core_method']}\n\n")
+
+        if methodology.get("key_components"):
+            report_parts.append("**关键组件**:\n")
+            for comp in methodology.get("key_components", []):
+                report_parts.append(f"- {comp}\n")
+            report_parts.append("\n")
+
+        if methodology.get("technical_details"):
+            report_parts.append(f"**技术细节**:\n{methodology['technical_details']}\n\n")
+
+        # Innovation points
+        if methodology.get("innovation_points"):
+            report_parts.append("## 💡 创新点\n\n")
+            for i, point in enumerate(methodology.get("innovation_points", []), 1):
+                report_parts.append(f"{i}. {point}\n")
+            report_parts.append("\n")
+
+        # Experiments
+        if experiments:
+            report_parts.append("## 🧪 实验分析\n\n")
+
+            if experiments.get("datasets"):
+                report_parts.append(f"**数据集**: {', '.join(experiments['datasets'])}\n\n")
+
+            if experiments.get("baselines"):
+                report_parts.append(f"**对比方法**: {', '.join(experiments['baselines'])}\n\n")
+
+            if experiments.get("main_results"):
+                report_parts.append(f"**主要结果**:\n{experiments['main_results']}\n\n")
+
+            if experiments.get("ablation_findings"):
+                report_parts.append(f"**消融实验**:\n{experiments['ablation_findings']}\n\n")
+
+        # Limitations
+        if structured.get("limitations"):
+            report_parts.append("## ⚠️ 局限性\n\n")
+            for lim in structured.get("limitations", []):
+                report_parts.append(f"- {lim}\n")
+            report_parts.append("\n")
+
+        # Potential applications
+        if structured.get("potential_applications"):
+            report_parts.append("## 🎯 潜在应用\n\n")
+            for app in structured.get("potential_applications", []):
+                report_parts.append(f"- {app}\n")
+            report_parts.append("\n")
+
+        # Key takeaways
+        if structured.get("key_takeaways"):
+            report_parts.append("## 📌 核心要点\n\n")
+            for i, takeaway in enumerate(structured.get("key_takeaways", []), 1):
+                report_parts.append(f"{i}. {takeaway}\n")
+            report_parts.append("\n")
+
+        # Multi-dimensional scores
+        report_parts.append("## 📊 综合评分\n\n")
+
+        if dim_scores:
+            report_parts.append("| 维度 | 评分 | 权重 |\n")
+            report_parts.append("|------|------|------|\n")
+            for dim_key, dim_data in dim_scores.items():
+                name = dim_data.get("name", dim_key)
+                score = dim_data.get("score", 0)
+                weight = dim_data.get("weight", 0)
+                report_parts.append(f"| {name} | {score:.1f}/10 | {weight:.0%} |\n")
+            report_parts.append("\n")
+
+        # Analyst scores (from structured analysis)
+        if evaluation:
+            report_parts.append("**Analyst 技术评分**:\n")
+            report_parts.append(f"- 创新性: {evaluation.get('innovation_score', 'N/A')}/10")
+            if evaluation.get('score_reasons', {}).get('innovation'):
+                report_parts.append(f" - {evaluation['score_reasons']['innovation']}")
+            report_parts.append("\n")
+            report_parts.append(f"- 严谨性: {evaluation.get('rigor_score', 'N/A')}/10")
+            if evaluation.get('score_reasons', {}).get('rigor'):
+                report_parts.append(f" - {evaluation['score_reasons']['rigor']}")
+            report_parts.append("\n")
+            report_parts.append(f"- 清晰度: {evaluation.get('clarity_score', 'N/A')}/10\n")
+            report_parts.append(f"- 实用性: {evaluation.get('practicality_score', 'N/A')}/10\n\n")
+
+        # Final recommendation
+        report_parts.append("## 🏆 最终评价\n\n")
+        report_parts.append(f"**综合评分**: {total_score:.1f}/10\n\n")
+
+        rec_emoji = recommendation.get("emoji", "📄")
+        rec_label = recommendation.get("label", "可选")
+        report_parts.append(f"**推荐级别**: {rec_emoji} {rec_label}\n\n")
+
+        # Critic review
+        if critic_result:
+            confidence = critic_result.get("confidence", 0)
+            report_parts.append(f"**审核置信度**: {confidence:.0%}\n")
+            needs_review = critic_result.get("needs_human_review", False)
+            if needs_review:
+                report_parts.append("⚠️ *建议人工复核*\n")
+            report_parts.append("\n")
+
+        # Related work comparison
+        if structured.get("related_work_comparison"):
+            report_parts.append("## 📚 相关工作对比\n\n")
+            report_parts.append(f"{structured['related_work_comparison']}\n\n")
+
+        report_parts.append("---\n")
+        report_parts.append(f"*报告由 PaperAgent 自动生成*\n")
+
+        full_report = "".join(report_parts)
+
+        # Save report
         report_path = await self._save_report(
             full_report, "markdown", f"paper_{paper_id[:20]}"
         )
@@ -228,7 +323,7 @@ class ReporterAgent(Agent):
             "title": title,
             "content": full_report,
             "path": str(report_path) if report_path else None,
-            "confidence": 0.85,
+            "confidence": 0.9,
         }
 
     async def _generate_trend_report(self, task: Task) -> dict[str, Any]:
@@ -301,7 +396,85 @@ class ReporterAgent(Agent):
         analysis_results: list[dict],
         report_type: str,
     ) -> str:
-        """Build report content from papers and analysis"""
+        """Build report content from papers and analysis using LLM"""
+        if not papers:
+            return "# 论文分析报告\n\n暂无论文数据。"
+
+        # 准备论文摘要供 LLM 分析
+        papers_summary = []
+        for i, paper in enumerate(papers[:15]):  # 限制数量避免 token 过多
+            paper_id = paper.get("id", "")
+            title = paper.get("title", "Unknown")
+            authors = ", ".join(paper.get("authors", [])[:3])
+            abstract = paper.get("abstract", "")[:300]
+            source = paper.get("source", "Unknown")
+
+            # 查找对应的分析结果
+            analysis = next(
+                (a for a in analysis_results if a.get("paper_id") == paper_id),
+                {}
+            )
+            analysis_text = analysis.get("summary", analysis.get("analysis", ""))[:200]
+
+            papers_summary.append(
+                f"{i+1}. **{title}**\n"
+                f"   - 作者: {authors}\n"
+                f"   - 来源: {source}\n"
+                f"   - 摘要: {abstract}...\n"
+                f"   - 分析: {analysis_text}"
+            )
+
+        papers_text = "\n\n".join(papers_summary)
+
+        prompt = f"""请基于以下 {len(papers)} 篇论文生成一份结构化的分析报告。
+
+## 论文列表
+
+{papers_text}
+
+## 报告要求
+
+请生成包含以下部分的 Markdown 报告：
+
+1. **概述** (2-3句话总结本批论文的主要方向和特点)
+
+2. **研究热点** (列出3-5个主要研究方向)
+
+3. **重点推荐** (选出2-3篇最值得关注的论文，简要说明推荐理由)
+
+4. **论文列表** (对每篇论文给出一句话总结)
+
+请直接输出 Markdown 格式的报告内容。"""
+
+        try:
+            response = await self.llm.generate(
+                prompt=prompt,
+                system_prompt=self.system_prompt,
+                tier=ModelTier.HAIKU,  # 使用快速模型
+            )
+
+            # 添加报告头部
+            header = f"""# 论文分析报告
+
+**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M')}
+**论文数量**: {len(papers)} 篇
+**报告类型**: {report_type}
+
+---
+
+"""
+            return header + response
+
+        except Exception as e:
+            # 如果 LLM 失败，使用简单拼接作为后备
+            return self._build_simple_report(papers, analysis_results)
+
+    def _build_simple_report(
+        self,
+        papers: list[dict],
+        analysis_results: list[dict],
+    ) -> str:
+        """Build simple report without LLM (fallback)"""
         parts = []
 
         parts.append(f"# 论文分析报告\n")
@@ -435,6 +608,7 @@ class ReporterAgent(Agent):
         reader_result: dict | None = None,
         analyst_result: dict | None = None,
         critic_result: dict | None = None,
+        evaluator_result: dict | None = None,
     ) -> dict[str, Any]:
         """Generate report for a single paper (convenience method)"""
         task = Task(
@@ -447,6 +621,7 @@ class ReporterAgent(Agent):
                 "reader_result": reader_result or {},
                 "analyst_result": analyst_result or {},
                 "critic_result": critic_result or {},
+                "evaluator_result": evaluator_result or {},
                 "action": "paper_summary",
             },
         )

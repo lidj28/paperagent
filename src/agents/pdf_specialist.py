@@ -230,27 +230,20 @@ class PDFSpecialist(Agent):
         }
 
     async def _analyze_chunked(self, pdf_path: Path, depth: str) -> dict[str, Any]:
-        """Analyze PDF in chunks for long documents"""
-        prompt = self._get_prompt_for_depth(depth) + """
-
-注意：这是一篇较长的论文，请重点关注：
-1. 摘要和引言
-2. 方法论核心部分
-3. 主要实验结果
-4. 结论"""
+        """Analyze PDF - full document analysis"""
+        prompt = self._get_prompt_for_depth(depth)
 
         analysis = await self.llm.analyze_pdf(
             pdf_path=pdf_path,
             prompt=prompt,
             system_prompt=self.system_prompt,
-            tier=ModelTier.SONNET,  # 长文档分析需要严谨分析
+            tier=ModelTier.SONNET,
         )
 
         return {
             "analysis": analysis,
-            "method": "chunked",
-            "confidence": 0.75,
-            "warning": "Long document - some details may be summarized",
+            "method": "full",
+            "confidence": 0.85,
         }
 
     async def _download_pdf(self, task: Task) -> dict[str, Any]:
@@ -334,8 +327,12 @@ class PDFSpecialist(Agent):
 
     def _get_storage_path(self, paper_id: str) -> Path:
         """Get PDF storage path"""
-        prefix = paper_id.replace(":", "_")[:10]
-        return self.settings.pdf.storage_path / prefix[:2] / f"{prefix}.pdf"
+        # 使用完整paper_id生成唯一文件名，避免冲突
+        # e.g., "arxiv:2512.20606v1" -> "arxiv_2512.20606v1.pdf"
+        safe_name = paper_id.replace(":", "_").replace("/", "_")
+        # 按来源分目录
+        prefix = safe_name[:5] if len(safe_name) >= 5 else safe_name  # "arxiv" or "ss" etc
+        return self.settings.pdf.storage_path / prefix / f"{safe_name}.pdf"
 
     async def analyze(self, pdf_path: str | Path, depth: str = "standard") -> dict[str, Any]:
         """Analyze PDF using LLM (convenience method)"""

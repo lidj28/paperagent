@@ -130,13 +130,13 @@
                     </td>
                     <td class="px-6 py-4">
                         <div class="flex items-center gap-2">
-                            <button class="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors" title="查看详情">
+                            <button onclick="viewAgentDetail('{{ agent.id }}')" class="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors" title="查看详情">
                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
                                 </svg>
                             </button>
-                            <button class="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors" title="重启">
+                            <button onclick="restartAgent('{{ agent.id }}')" class="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-colors" title="重启">
                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
                                 </svg>
@@ -209,4 +209,167 @@
         </div>
     </div>
 </div>
+
+<!-- Agent详情弹窗 -->
+<div id="agent-detail-modal" class="fixed inset-0 bg-black/50 flex items-center justify-center z-50 hidden">
+    <div class="bg-white rounded-2xl shadow-2xl w-full max-w-lg mx-4 overflow-hidden">
+        <div class="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+            <h3 id="agent-detail-title" class="text-lg font-semibold text-slate-800">Agent 详情</h3>
+            <button onclick="closeAgentDetailModal()" class="text-slate-400 hover:text-slate-600">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+            </button>
+        </div>
+        <div class="p-6">
+            <div id="agent-detail-content" class="space-y-4">
+                <!-- 内容将通过JS填充 -->
+            </div>
+        </div>
+        <div class="px-6 py-4 bg-slate-50 flex justify-end gap-3">
+            <button onclick="closeAgentDetailModal()" class="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-200 rounded-lg transition-colors">关闭</button>
+            <button id="restart-agent-btn" onclick="restartCurrentAgent()" class="px-4 py-2 text-sm font-medium text-white bg-primary-500 hover:bg-primary-600 rounded-lg transition-colors">重启Agent</button>
+        </div>
+    </div>
+</div>
+
+<script>
+let currentAgentId = null;
+
+async function viewAgentDetail(agentId) {
+    showToast('加载Agent详情...', 'info');
+    try {
+        const res = await fetch(`/api/agent/${agentId}`);
+        const data = await res.json();
+
+        if (data.success && data.agent) {
+            currentAgentId = agentId;
+            const agent = data.agent;
+
+            document.getElementById('agent-detail-title').textContent = agent.name + ' 详情';
+
+            const statusClass = agent.status === 'working' ? 'text-green-600 bg-green-50' :
+                               agent.status === 'idle' ? 'text-slate-600 bg-slate-100' : 'text-red-600 bg-red-50';
+            const statusText = agent.status === 'working' ? '工作中' :
+                              agent.status === 'idle' ? '空闲' : '错误';
+
+            const content = `
+                <div class="grid grid-cols-2 gap-4">
+                    <div class="p-4 bg-slate-50 rounded-xl">
+                        <p class="text-xs text-slate-500 uppercase tracking-wider mb-1">Agent ID</p>
+                        <p class="text-sm font-medium text-slate-800">${agent.id}</p>
+                    </div>
+                    <div class="p-4 bg-slate-50 rounded-xl">
+                        <p class="text-xs text-slate-500 uppercase tracking-wider mb-1">角色</p>
+                        <p class="text-sm font-medium text-slate-800 capitalize">${agent.role}</p>
+                    </div>
+                    <div class="p-4 bg-slate-50 rounded-xl">
+                        <p class="text-xs text-slate-500 uppercase tracking-wider mb-1">状态</p>
+                        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-sm font-medium ${statusClass}">
+                            <span class="w-2 h-2 rounded-full ${agent.status === 'working' ? 'bg-green-500' : agent.status === 'idle' ? 'bg-slate-400' : 'bg-red-500'}"></span>
+                            ${statusText}
+                        </span>
+                    </div>
+                    <div class="p-4 bg-slate-50 rounded-xl">
+                        <p class="text-xs text-slate-500 uppercase tracking-wider mb-1">已完成任务</p>
+                        <p class="text-sm font-medium text-slate-800">${agent.tasks_completed} 个</p>
+                    </div>
+                </div>
+                ${agent.current_task ? `
+                <div class="p-4 bg-blue-50 rounded-xl mt-4">
+                    <p class="text-xs text-blue-600 uppercase tracking-wider mb-1">当前任务</p>
+                    <p class="text-sm font-medium text-blue-800">${agent.current_task}</p>
+                </div>
+                ` : ''}
+                ${agent.last_active ? `
+                <div class="text-sm text-slate-500 mt-4">
+                    最后活动时间: ${agent.last_active}
+                </div>
+                ` : ''}
+            `;
+
+            document.getElementById('agent-detail-content').innerHTML = content;
+            document.getElementById('agent-detail-modal').classList.remove('hidden');
+        } else {
+            showToast(data.error || '加载失败', 'error');
+        }
+    } catch (e) {
+        showToast('加载失败: ' + e.message, 'error');
+    }
+}
+
+function closeAgentDetailModal() {
+    document.getElementById('agent-detail-modal').classList.add('hidden');
+    currentAgentId = null;
+}
+
+async function restartAgent(agentId) {
+    if (!confirm(`确定要重启 Agent "${agentId}" 吗？`)) {
+        return;
+    }
+
+    showToast('正在重启Agent...', 'info');
+    try {
+        const res = await fetch(`/api/agent/${agentId}/restart`, { method: 'POST' });
+        const data = await res.json();
+
+        if (data.success) {
+            showToast(data.message || 'Agent已重启', 'success');
+            setTimeout(() => window.location.reload(), 1000);
+        } else {
+            showToast(data.error || '重启失败', 'error');
+        }
+    } catch (e) {
+        showToast('重启失败: ' + e.message, 'error');
+    }
+}
+
+function restartCurrentAgent() {
+    if (currentAgentId) {
+        closeAgentDetailModal();
+        restartAgent(currentAgentId);
+    }
+}
+
+// 定期刷新Agent状态
+let refreshInterval = null;
+
+function startAutoRefresh() {
+    refreshInterval = setInterval(async () => {
+        try {
+            const res = await fetch('/api/agents');
+            const data = await res.json();
+            if (data.agents) {
+                // 更新统计数字
+                const workingCount = data.agents.filter(a => a.status === 'working').length;
+                const idleCount = data.agents.filter(a => a.status === 'idle').length;
+                const totalTasks = data.agents.reduce((sum, a) => sum + (a.tasks_completed || 0), 0);
+
+                // 可以在这里更新页面上的统计数字
+            }
+        } catch (e) {
+            console.error('Failed to refresh agent status:', e);
+        }
+    }, 5000);
+}
+
+function stopAutoRefresh() {
+    if (refreshInterval) {
+        clearInterval(refreshInterval);
+        refreshInterval = null;
+    }
+}
+
+// 页面加载时启动自动刷新
+document.addEventListener('DOMContentLoaded', startAutoRefresh);
+
+// 页面隐藏时停止刷新
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        stopAutoRefresh();
+    } else {
+        startAutoRefresh();
+    }
+});
+</script>
 {% endblock %}

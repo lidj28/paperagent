@@ -1,12 +1,29 @@
 {
+  "apiKeyHelper": "curl -s http://localhost:8000/api/stats/current-key/plain",
+  "env": {
+    "DISABLE_TELEMETRY": "1",
+    "OTEL_METRICS_EXPORTER": "otlp",
+    "ANTHROPIC_BASE_URL": "http://localhost:8000",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  },
+  "includeCoAuthoredBy": false,
   "permissions": {
     "allow": [
-      "Bash(dir /s)",
-      "Bash(tree:*)",
       "Bash(dir:*)",
-      "Bash(git init:*)",
+      "Bash(python:*)",
+      "Bash(findstr:*)",
+      "Bash(pip install:*)",
+      "Bash(ls:*)",
       "Bash(git add:*)",
-      "Bash(git commit:*)"
-    ]
+      "Bash(sqlite3:*)",
+      "Bash(wc:*)",
+      "Bash(pip show:*)",
+      "Bash(del test_sdk.py)",
+      "Bash(claude:*)",
+      "Bash(cd /d d:paperagent)",
+      "Bash(find:*)",
+      "Bash(grep:*)"
+    ],
+    "deny": []
   }
 }

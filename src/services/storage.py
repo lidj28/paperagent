@@ -151,8 +151,12 @@ class StorageService:
 
     def get_report(self, report_id: str) -> Optional[StoredReport]:
         """获取报告"""
-        # TODO: implement get_report in database
-        return None
+        data = self.db.get_report(report_id)
+        return StoredReport(**data) if data else None
+
+    def delete_report(self, report_id: str) -> bool:
+        """删除报告"""
+        return self.db.delete_report(report_id)
 
     def get_reports(self, limit: int = 20) -> list[StoredReport]:
         """获取报告列表"""

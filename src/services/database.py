@@ -362,6 +362,34 @@ class DatabaseService:
 
             return reports
 
+    def get_report(self, report_id: str) -> Optional[dict]:
+        """获取单个报告"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+
+            cursor.execute("SELECT * FROM reports WHERE id = ?", (report_id,))
+            row = cursor.fetchone()
+
+            if row:
+                d = dict(row)
+                if d.get('paper_ids'):
+                    d['paper_ids'] = json.loads(d['paper_ids'])
+                return d
+            return None
+
+    def delete_report(self, report_id: str) -> bool:
+        """删除报告"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM reports WHERE id = ?", (report_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error deleting report: {e}")
+            return False
+
 
 # 全局数据库实例
 _database: Optional[DatabaseService] = None

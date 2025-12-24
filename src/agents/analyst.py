@@ -1,4 +1,6 @@
 """Analyst Agent - 技术分析专家"""
+import json
+import re
 from typing import Any, Optional
 
 from src.agents.base import Agent, AgentConfig, AgentRole
@@ -28,6 +30,7 @@ ANALYST_SYSTEM_PROMPT = """你是一位资深的AI技术分析专家(Analyst Age
 - 用数据说话，引用论文中的结果
 - 客观评估，不夸大不贬低
 - 指出技术局限性
+- **必须按照指定的JSON格式输出**
 
 ## 你不应该
 - 忽略技术细节
@@ -73,7 +76,7 @@ class AnalystAgent(Agent):
         return {"error": f"Unknown action: {action}"}
 
     async def _analyze_technical(self, task: Task) -> dict[str, Any]:
-        """Deep technical analysis"""
+        """Deep technical analysis with structured output"""
         paper_data = task.input_data.get("paper", {})
         reader_result = task.input_data.get("reader_result", {})
 
@@ -83,7 +86,6 @@ class AnalystAgent(Agent):
 
         # 检查是否有全文分析
         has_full_text = reader_result.get("full_text_analyzed", False)
-        analysis_depth = "全文" if has_full_text else "摘要"
 
         # 获取记忆上下文（经验和模式）
         memory_context = self.get_memory_context({"type": "analyze_technical", "title": title})
@@ -95,47 +97,68 @@ class AnalystAgent(Agent):
             if expertise > 0.7:
                 expertise_info = f"\n[专业水平] 你在技术分析方面有丰富经验 (熟练度: {expertise:.0%})"
 
-        # 构建提示词，包含全文信息（如果有）
-        content_section = f"""## 论文信息
+        # 构建提示词，要求JSON输出
+        prompt = f"""## 论文信息
 标题：{title}
 摘要：{abstract}
 
 ## Reader的{"全文" if has_full_text else "摘要"}分析
-{reader_result.get('summary', '无')}"""
-
-        prompt = f"""{content_section}
+{reader_result.get('summary', '无')}
 
 {memory_context}
 {expertise_info}
 
-## 请进行深入的技术分析：
+请对这篇论文进行深入的技术分析，并以JSON格式输出。
 
-### 1. 方法论分析
-- 核心算法/模型是什么？
-- 与现有方法的关键区别？
-- 技术创新点有哪些？
+**输出格式要求**：
+```json
+{{
+    "one_sentence_summary": "一句话概括论文核心贡献",
+    "methodology": {{
+        "core_method": "核心方法/算法名称和简述",
+        "key_components": ["关键技术组件1", "关键技术组件2", ...],
+        "innovation_points": ["创新点1", "创新点2", ...],
+        "technical_details": "核心技术细节描述（100-200字）"
+    }},
+    "experiments": {{
+        "datasets": ["使用的数据集"],
+        "baselines": ["对比的基线方法"],
+        "main_results": "主要实验结果描述",
+        "ablation_findings": "消融实验发现（如有）",
+        "has_code": true/false
+    }},
+    "evaluation": {{
+        "innovation_score": 1-10,
+        "rigor_score": 1-10,
+        "clarity_score": 1-10,
+        "practicality_score": 1-10,
+        "score_reasons": {{
+            "innovation": "创新性评分理由",
+            "rigor": "严谨性评分理由",
+            "clarity": "清晰度评分理由",
+            "practicality": "实用性评分理由"
+        }}
+    }},
+    "limitations": ["局限1", "局限2", ...],
+    "potential_applications": ["应用场景1", "应用场景2", ...],
+    "related_work_comparison": "与相关工作的对比分析",
+    "key_takeaways": ["核心要点1", "核心要点2", "核心要点3"]
+}}
+```
 
-### 2. 实验分析
-- 实验设置是否合理？
-- 性能提升幅度如何？
-- 消融实验说明了什么？
-
-### 3. 技术评价
-- 创新性评分（1-10）
-- 严谨性评分（1-10）
-- 工程实用性评估
-
-### 4. 技术局限
-- 方法有什么局限性？
-- 适用场景有哪些限制？
-
-注意：{"当前分析基于论文全文，请关注实验细节和技术实现。" if has_full_text else "当前仅基于摘要，请在分析中注明可能需要全文验证的部分。"}"""
+注意：
+1. {"当前分析基于论文全文，请尽可能提供详细信息。" if has_full_text else "当前仅基于摘要，对于不确定的信息请标注[需全文验证]。"}
+2. 评分请基于客观证据，不要过度乐观或悲观。
+3. 请确保输出是有效的JSON格式。"""
 
         response = await self.llm.generate(
             prompt=prompt,
             system_prompt=self.system_prompt,
-            tier=ModelTier.SONNET,  # 技术分析需要严谨分析
+            tier=ModelTier.SONNET,
         )
+
+        # 解析结构化结果
+        structured_analysis = self._parse_structured_analysis(response)
 
         # 记忆分析洞察
         if self._memory_system:
@@ -157,9 +180,62 @@ class AnalystAgent(Agent):
         return {
             "paper_id": paper_id,
             "action": "analyze_technical",
-            "analysis": response,
+            "analysis": structured_analysis.get("one_sentence_summary", response[:500]),
+            "structured": structured_analysis,
+            "raw_response": response,
             "based_on_full_text": has_full_text,
             "confidence": 0.9 if has_full_text else 0.75,
+        }
+
+    def _parse_structured_analysis(self, response: str) -> dict[str, Any]:
+        """解析LLM返回的结构化分析结果"""
+        # 尝试提取JSON
+        json_match = re.search(r'```json\s*(.*?)\s*```', response, re.DOTALL)
+        if json_match:
+            try:
+                return json.loads(json_match.group(1))
+            except json.JSONDecodeError:
+                pass
+
+        # 尝试直接解析整个响应
+        try:
+            # 查找第一个 { 和最后一个 }
+            start = response.find('{')
+            end = response.rfind('}')
+            if start != -1 and end != -1:
+                return json.loads(response[start:end+1])
+        except json.JSONDecodeError:
+            pass
+
+        # 解析失败，返回基础结构
+        return {
+            "one_sentence_summary": response[:200] if response else "分析结果解析失败",
+            "methodology": {
+                "core_method": "见原始分析",
+                "key_components": [],
+                "innovation_points": [],
+                "technical_details": response[:500] if response else ""
+            },
+            "experiments": {
+                "datasets": [],
+                "baselines": [],
+                "main_results": "",
+                "ablation_findings": "",
+                "has_code": False
+            },
+            "evaluation": {
+                "innovation_score": 5,
+                "rigor_score": 5,
+                "clarity_score": 5,
+                "practicality_score": 5,
+                "score_reasons": {}
+            },
+            "limitations": [],
+            "potential_applications": [],
+            "related_work_comparison": "",
+            "key_takeaways": [],
+            "_parse_failed": True,
+            "_raw_excerpt": response[:1000] if response else ""
         }
 
     async def _store_analysis_to_knowledge(

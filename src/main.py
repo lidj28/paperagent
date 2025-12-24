@@ -14,6 +14,7 @@ from src.agents.crawlers import ArxivCrawler, SemanticScholarCrawler, HuggingFac
 from src.agents.reader import ReaderAgent
 from src.agents.analyst import AnalystAgent
 from src.agents.critic import CriticAgent
+from src.agents.evaluator import EvaluatorAgent
 from src.agents.pdf_specialist import PDFSpecialist
 from src.agents.reporter import ReporterAgent
 from src.agents.publisher import PublisherAgent
@@ -44,6 +45,7 @@ class PaperAgentSystem:
         self.reader = ReaderAgent()
         self.analyst = AnalystAgent()
         self.critic = CriticAgent()
+        self.evaluator = EvaluatorAgent()
 
         # Specialized
         self.pdf_specialist = PDFSpecialist()
@@ -60,6 +62,7 @@ class PaperAgentSystem:
             self.reader,
             self.analyst,
             self.critic,
+            self.evaluator,
             self.pdf_specialist,
             self.reporter,
             self.publisher,
@@ -84,9 +87,19 @@ class PaperAgentSystem:
 
         return papers
 
-    async def analyze_paper(self, paper, depth: str = "standard"):
-        """Analyze a single paper using cached full text ONLY (no download, no extra LLM)"""
+    async def analyze_paper(self, paper, depth: str = "standard", use_pdf: bool = False):
+        """Analyze a single paper with full pipeline
+
+        Pipeline: Reader -> Analyst -> Critic -> Evaluator
+
+        Args:
+            paper: Paper to analyze
+            depth: Analysis depth (quick, standard, comprehensive)
+            use_pdf: If True, use Claude's native PDF analysis (includes figures/tables)
+                     If False, use extracted text only (faster, cheaper)
+        """
         from src.services.storage import get_storage
+        from src.models.message import Task
         from pathlib import Path
 
         console.print(f"\n[bold]Analyzing:[/bold] {paper.title[:60]}...")
@@ -96,38 +109,38 @@ class PaperAgentSystem:
         # Get cached data from database
         stored_paper = storage.get_paper(paper_id)
         full_text = ""
+        pdf_path = None
 
-        # Check for cached full text or local PDF (never download, never call LLM for extraction)
+        # Check for local PDF and cached full text
         if stored_paper:
-            if stored_paper.full_text:
-                console.print("  [green]Using cached full text[/green]")
-                full_text = stored_paper.full_text
-            elif stored_paper.pdf_downloaded and stored_paper.pdf_local_path:
+            if stored_paper.pdf_downloaded and stored_paper.pdf_local_path:
                 local_path = Path(stored_paper.pdf_local_path)
                 if local_path.exists():
-                    console.print(f"  [dim]Extracting text from local PDF...[/dim]")
-                    try:
-                        # Use local extraction (NO LLM call)
-                        extract_result = self.pdf_specialist.extract_text_from_pdf(local_path)
-                        if extract_result.get("success"):
-                            full_text = extract_result.get("text", "")
-                            # Cache the extracted text
-                            storage.update_paper_pdf(paper_id, str(local_path), full_text)
-                            console.print(f"  [green]Extracted {extract_result.get('page_count', 0)} pages[/green]")
-                        else:
-                            console.print(f"  [yellow]Extraction failed: {extract_result.get('error', '')[:30]}[/yellow]")
-                    except Exception as e:
-                        console.print(f"  [yellow]Local PDF error: {str(e)[:30]}[/yellow]")
+                    pdf_path = local_path
+                    console.print(f"  [green]PDF available: {local_path.name}[/green]")
 
-        if not full_text:
-            console.print("  [yellow]No cached full text, using abstract only[/yellow]")
-            console.print("  [dim]Tip: Run 'fetch' command to download PDFs[/dim]")
+            if stored_paper.full_text:
+                full_text = stored_paper.full_text
+                console.print(f"  [dim]Cached text: {len(full_text):,} chars[/dim]")
+
+        # Decide analysis method
+        if use_pdf and pdf_path:
+            console.print("  [cyan]Using PDF native analysis (with figures/tables)[/cyan]")
+            analysis_mode = "pdf"
+        elif full_text:
+            console.print("  [dim]Using extracted text analysis[/dim]")
+            analysis_mode = "text"
+        else:
+            console.print("  [yellow]No content available, using abstract only[/yellow]")
+            console.print("  [dim]Tip: Run 'download-pdfs' to get full content[/dim]")
+            analysis_mode = "abstract"
 
         # Step 1: Reader
-        console.print("  [dim]→ Reader reading...[/dim]")
-        if full_text:
-            # 使用全文分析
-            from src.models.message import Task
+        console.print("  [dim]→ Step 1/4: Reader reading...[/dim]")
+        if analysis_mode == "pdf":
+            from src.services.llm import ANALYSIS_PROMPTS
+            reader_result = await self.pdf_specialist.analyze(pdf_path, depth)
+        elif analysis_mode == "text":
             reader_task = Task(
                 name="read_full",
                 description=f"Read full paper: {paper.title[:50]}",
@@ -141,27 +154,48 @@ class PaperAgentSystem:
             )
             reader_result = await self.reader.process_task(reader_task)
         else:
-            # 使用摘要分析
             reader_result = await self.reader.quick_read(paper)
 
-        # Step 2: Analyst
-        console.print("  [dim]→ Analyst analyzing...[/dim]")
+        # Step 2: Analyst (with structured output)
+        console.print("  [dim]→ Step 2/4: Analyst analyzing...[/dim]")
         analyst_result = await self.analyst.analyze(paper, reader_result)
 
         # Step 3: Critic (Quality Check)
-        console.print("  [dim]→ Critic reviewing...[/dim]")
+        console.print("  [dim]→ Step 3/4: Critic reviewing...[/dim]")
         critic_result = await self.critic.review(paper, reader_result, analyst_result)
+
+        # Step 4: Evaluator (Multi-dimensional scoring)
+        console.print("  [dim]→ Step 4/4: Evaluator scoring...[/dim]")
+        eval_task = Task(
+            name="evaluate",
+            description=f"Evaluate paper: {paper.title[:50]}",
+            assigned_to=self.evaluator.id,
+            assigned_by="main",
+            input_data={
+                "type": "evaluate",
+                "paper": paper.model_dump(),
+                "analysis": analyst_result.get("structured", {}),
+                "critic_review": critic_result,
+            }
+        )
+        evaluator_result = await self.evaluator.process_task(eval_task)
+
+        # Get final scores from Evaluator
+        evaluation = evaluator_result.get("evaluation", {})
+        score = evaluation.get("total_score", critic_result.get("confidence", 0.5) * 10)
+        recommendation_info = evaluation.get("recommendation", {})
+        recommendation = recommendation_info.get("level", "optional")
 
         # Save analysis to storage
         analysis_data = {
             "reader": reader_result,
             "analyst": analyst_result,
             "critic": critic_result,
+            "evaluator": evaluator_result,
+            "analysis_mode": analysis_mode,
             "has_full_text": bool(full_text),
+            "has_pdf": bool(pdf_path),
         }
-
-        score = critic_result.get("confidence", 0.5) * 10
-        recommendation = "must_read" if score >= 8 else "recommended" if score >= 6 else "optional"
 
         storage.update_paper_analysis(
             paper_id,
@@ -175,8 +209,13 @@ class PaperAgentSystem:
             "reader": reader_result,
             "analyst": analyst_result,
             "critic": critic_result,
+            "evaluator": evaluator_result,
+            "analysis_mode": analysis_mode,
             "has_full_text": bool(full_text),
-            "approved": critic_result.get("confidence", 0) >= 0.5,
+            "has_pdf": bool(pdf_path),
+            "score": score,
+            "recommendation": recommendation,
+            "approved": score >= 5.0,
         }
 
     async def generate_report(self, papers, analysis_results=None, report_type="digest"):
@@ -189,6 +228,31 @@ class PaperAgentSystem:
                 analysis_results=analysis_results or [],
                 report_type=report_type,
             )
+
+    async def analyze_and_report(self, paper, depth: str = "standard", use_pdf: bool = False):
+        """Analyze a paper and generate a full report
+
+        This is a convenience method that runs the full pipeline:
+        Reader -> Analyst -> Critic -> Evaluator -> Reporter
+        """
+        from src.models.paper import Paper
+
+        # Run analysis
+        analysis_result = await self.analyze_paper(paper, depth=depth, use_pdf=use_pdf)
+
+        # Generate report using structured data
+        report_result = await self.reporter.generate_paper_report(
+            paper=paper,
+            reader_result=analysis_result.get("reader", {}),
+            analyst_result=analysis_result.get("analyst", {}),
+            critic_result=analysis_result.get("critic", {}),
+            evaluator_result=analysis_result.get("evaluator", {}),
+        )
+
+        return {
+            "analysis": analysis_result,
+            "report": report_result,
+        }
 
     async def publish_report(self, content, title, channels=None):
         """Publish report to specified channels"""
@@ -306,12 +370,14 @@ async def _download_pdfs_for_papers(system, storage, papers):
 def analyze(
     paper_id: str = typer.Argument(..., help="Paper ID (e.g., arxiv:2401.12345)"),
     depth: str = typer.Option("standard", help="Analysis depth: quick, standard, comprehensive"),
+    use_pdf: bool = typer.Option(False, "--pdf", help="Use PDF native analysis (includes figures/tables, costs more)"),
 ):
-    """Analyze a specific paper using cached full text (no download)"""
+    """Analyze a specific paper"""
     from src.services.storage import get_storage
 
     console.print(f"[bold]Analyzing paper:[/bold] {paper_id}")
-    console.print(f"[dim]Depth: {depth} (uses cached full text if available)[/dim]")
+    mode_info = "PDF native (with figures)" if use_pdf else "text-based"
+    console.print(f"[dim]Depth: {depth}, Mode: {mode_info}[/dim]")
 
     system = get_system()
     storage = get_storage()
@@ -340,6 +406,7 @@ def analyze(
         authors=paper_data.authors,
         abstract=paper_data.abstract,
         source=PaperSource(paper_data.source) if paper_data.source else PaperSource.ARXIV,
+        source_id=paper_data.id.split(":")[-1] if ":" in paper_data.id else paper_data.id,
         url=paper_data.url,
         pdf_url=paper_data.pdf_url,
         published_date=paper_data.published_date,
@@ -348,7 +415,7 @@ def analyze(
 
     # Analyze using cached content only (never downloads)
     console.print(f"\n[cyan]Starting analysis...[/cyan]")
-    result = asyncio.run(system.analyze_paper(paper, depth=depth))
+    result = asyncio.run(system.analyze_paper(paper, depth=depth, use_pdf=use_pdf))
 
     # Display results
     console.print("\n[bold green]Analysis Complete![/bold green]")
@@ -357,27 +424,167 @@ def analyze(
     console.print(f"\n[bold]Title:[/bold] {paper.title}")
     console.print(f"[bold]Paper ID:[/bold] {paper_id}")
 
-    if result.get("has_full_text"):
+    analysis_mode = result.get("analysis_mode", "unknown")
+    if analysis_mode == "pdf":
+        console.print(f"\n[cyan]PDF Native Analysis (with figures/tables)[/cyan]")
+    elif analysis_mode == "text":
         console.print(f"\n[green]Full Text Analyzed[/green]")
     else:
         console.print(f"\n[yellow]Abstract-only Analysis[/yellow]")
 
-    console.print(f"\n[bold]Reader Summary:[/bold]")
-    reader_summary = result['reader'].get('summary', 'N/A')
-    console.print(reader_summary[:500] + ("..." if len(reader_summary) > 500 else ""))
+    # Show structured analysis summary
+    console.print(f"\n[bold]📝 One-Sentence Summary:[/bold]")
+    structured = result['analyst'].get('structured', {})
+    summary = structured.get('one_sentence_summary', result['analyst'].get('analysis', 'N/A'))
+    console.print(summary[:300] + ("..." if len(summary) > 300 else ""))
 
-    console.print(f"\n[bold]Analyst Evaluation:[/bold]")
-    analyst_analysis = result['analyst'].get('analysis', 'N/A')
-    console.print(analyst_analysis[:500] + ("..." if len(analyst_analysis) > 500 else ""))
+    # Show methodology
+    methodology = structured.get('methodology', {})
+    if methodology.get('core_method'):
+        console.print(f"\n[bold]🔬 Core Method:[/bold] {methodology.get('core_method', 'N/A')[:200]}")
 
-    console.print(f"\n[bold]Critic Confidence:[/bold] {result['critic'].get('confidence', 0):.2f}")
-    console.print(f"[bold]Approved:[/bold] {'Yes' if result['approved'] else 'No'}")
+    if methodology.get('innovation_points'):
+        console.print(f"\n[bold]💡 Innovation Points:[/bold]")
+        for i, point in enumerate(methodology.get('innovation_points', [])[:3], 1):
+            console.print(f"  {i}. {point}")
+
+    # Show key takeaways
+    if structured.get('key_takeaways'):
+        console.print(f"\n[bold]📌 Key Takeaways:[/bold]")
+        for i, takeaway in enumerate(structured.get('key_takeaways', [])[:3], 1):
+            console.print(f"  {i}. {takeaway}")
+
+    # Show limitations
+    if structured.get('limitations'):
+        console.print(f"\n[bold]⚠️ Limitations:[/bold]")
+        for lim in structured.get('limitations', [])[:2]:
+            console.print(f"  • {lim}")
+
+    # Show Evaluator scores
+    evaluator_result = result.get('evaluator', {})
+    evaluation = evaluator_result.get('evaluation', {})
+    dim_scores = evaluation.get('dimension_scores', {})
+
+    if dim_scores:
+        console.print(f"\n[bold]📊 Multi-dimensional Scores:[/bold]")
+        score_table = Table(show_header=True, header_style="bold")
+        score_table.add_column("Dimension", style="cyan")
+        score_table.add_column("Score", justify="center")
+        score_table.add_column("Weight", justify="center", style="dim")
+
+        for dim_key, dim_data in dim_scores.items():
+            score = dim_data.get('score', 0)
+            weight = dim_data.get('weight', 0)
+            name = dim_data.get('name', dim_key)
+            score_str = f"{score:.1f}/10"
+            if score >= 8:
+                score_str = f"[green]{score_str}[/green]"
+            elif score >= 6:
+                score_str = f"[yellow]{score_str}[/yellow]"
+            else:
+                score_str = f"[red]{score_str}[/red]"
+            score_table.add_row(name, score_str, f"{weight:.0%}")
+
+        console.print(score_table)
+
+    # Show final verdict
+    total_score = result.get('score', evaluation.get('total_score', 0))
+    recommendation = result.get('recommendation', 'optional')
+    rec_info = evaluation.get('recommendation', {})
+    rec_emoji = rec_info.get('emoji', '📄')
+    rec_label = rec_info.get('label', recommendation)
+
+    console.print(f"\n[bold]🏆 Final Score:[/bold] {total_score:.1f}/10")
+    console.print(f"[bold]📌 Recommendation:[/bold] {rec_emoji} {rec_label}")
+
+    # Critic review summary
+    console.print(f"\n[bold]🔍 Critic Confidence:[/bold] {result['critic'].get('confidence', 0):.2f}")
+    console.print(f"[bold]✅ Approved:[/bold] {'Yes' if result['approved'] else 'No'}")
 
     # Show storage info
     paper_updated = storage.get_paper(paper_id)
     if paper_updated and paper_updated.pdf_downloaded:
         console.print(f"\n[dim]PDF: {paper_updated.pdf_local_path}[/dim]")
         console.print(f"[dim]Full text: {len(paper_updated.full_text)} chars[/dim]")
+
+
+@app.command()
+def analyze_report(
+    paper_id: str = typer.Argument(..., help="Paper ID (e.g., arxiv:2401.12345)"),
+    depth: str = typer.Option("standard", help="Analysis depth: quick, standard, comprehensive"),
+    use_pdf: bool = typer.Option(False, "--pdf", help="Use PDF native analysis"),
+    output: str = typer.Option("file", help="Output: file, console"),
+):
+    """Analyze a paper and generate a full structured report"""
+    from src.services.storage import get_storage
+
+    console.print(f"[bold]📊 Full Analysis & Report[/bold]")
+    console.print("=" * 60)
+    console.print(f"Paper ID: {paper_id}")
+    console.print(f"Depth: {depth}, PDF mode: {use_pdf}")
+
+    system = get_system()
+    storage = get_storage()
+
+    # Get paper from storage
+    paper_data = storage.get_paper(paper_id)
+
+    if not paper_data:
+        console.print(f"[red]Error: Paper {paper_id} not found in storage.[/red]")
+        console.print("[yellow]Tip: Use 'fetch' command first to download papers.[/yellow]")
+        return
+
+    # Convert StoredPaper to Paper model
+    from src.models.paper import Paper, PaperSource
+    paper = Paper(
+        id=paper_data.id,
+        title=paper_data.title,
+        authors=paper_data.authors,
+        abstract=paper_data.abstract,
+        source=PaperSource(paper_data.source) if paper_data.source else PaperSource.ARXIV,
+        source_id=paper_data.id.split(":")[-1] if ":" in paper_data.id else paper_data.id,
+        url=paper_data.url,
+        pdf_url=paper_data.pdf_url,
+        published_date=paper_data.published_date,
+        categories=paper_data.topics,
+    )
+
+    console.print(f"\n[cyan]Running full analysis pipeline...[/cyan]")
+
+    # Run full pipeline
+    result = asyncio.run(system.analyze_and_report(paper, depth=depth, use_pdf=use_pdf))
+
+    analysis = result.get("analysis", {})
+    report = result.get("report", {})
+
+    # Show summary
+    console.print("\n[bold green]✅ Analysis Complete![/bold green]")
+    console.print("=" * 60)
+
+    # Show key metrics
+    score = analysis.get("score", 0)
+    recommendation = analysis.get("recommendation", "optional")
+    evaluator = analysis.get("evaluator", {})
+    eval_data = evaluator.get("evaluation", {})
+    rec_info = eval_data.get("recommendation", {})
+
+    console.print(f"\n[bold]🏆 Score:[/bold] {score:.1f}/10")
+    console.print(f"[bold]📌 Recommendation:[/bold] {rec_info.get('emoji', '📄')} {rec_info.get('label', recommendation)}")
+
+    # Show report info
+    if report.get("path"):
+        console.print(f"\n[green]📄 Report saved to:[/green] {report['path']}")
+
+    # Show report preview if console output
+    if output == "console":
+        console.print("\n" + "=" * 60)
+        console.print("[bold]Report Preview:[/bold]\n")
+        content = report.get("content", "")
+        # Show first 2000 chars
+        preview = content[:2000] + ("..." if len(content) > 2000 else "")
+        console.print(Panel(preview, title="Analysis Report", border_style="blue"))
+    else:
+        console.print(f"\n[dim]Use 'analyze-report {paper_id} --output console' to see full report[/dim]")
 
 
 @app.command()
@@ -445,6 +652,7 @@ def batch_analyze(
                 authors=paper_data.authors,
                 abstract=paper_data.abstract,
                 source=PaperSource(paper_data.source) if paper_data.source else PaperSource.ARXIV,
+                source_id=paper_data.id.split(":")[-1] if ":" in paper_data.id else paper_data.id,
                 url=paper_data.url,
                 pdf_url=paper_data.pdf_url,
                 published_date=paper_data.published_date,
@@ -699,6 +907,68 @@ def run_task(
     else:
         console.print("[green]✅ Task completed successfully[/green]")
         console.print(f"Result: {result}")
+
+
+@app.command()
+def download_pdfs(
+    limit: int = typer.Option(50, help="Maximum papers to process"),
+    force: bool = typer.Option(False, help="Re-download even if already downloaded"),
+):
+    """Download PDFs for papers that don't have full text yet"""
+    from src.services.storage import get_storage
+
+    console.print("[bold]Downloading PDFs for existing papers[/bold]")
+    console.print("=" * 50)
+
+    system = get_system()
+    storage = get_storage()
+
+    # Get papers without full text
+    all_papers = storage.get_papers(limit=limit)
+
+    if force:
+        papers_to_download = [p for p in all_papers if p.pdf_url]
+    else:
+        papers_to_download = [p for p in all_papers if p.pdf_url and not p.full_text]
+
+    if not papers_to_download:
+        console.print("[green]All papers already have full text![/green]")
+        return
+
+    console.print(f"[cyan]Found {len(papers_to_download)} papers needing PDF download[/cyan]\n")
+
+    success_count = 0
+    failed_count = 0
+
+    for i, paper in enumerate(papers_to_download, 1):
+        console.print(f"[{i}/{len(papers_to_download)}] {paper.id}: ", end="")
+
+        try:
+            result = asyncio.run(system.pdf_specialist.download_and_extract(
+                url=paper.pdf_url,
+                paper_id=paper.id,
+            ))
+
+            if result.get("success"):
+                storage.update_paper_pdf(
+                    paper.id,
+                    result.get("pdf_path", ""),
+                    result.get("full_text", "")
+                )
+                success_count += 1
+                console.print(f"[green]OK[/green] ({result.get('page_count', 0)} pages, {result.get('char_count', 0)} chars)")
+            else:
+                failed_count += 1
+                console.print(f"[yellow]Failed - {result.get('error', 'Unknown')[:50]}[/yellow]")
+
+        except Exception as e:
+            failed_count += 1
+            console.print(f"[red]Error - {str(e)[:50]}[/red]")
+
+    console.print(f"\n[bold]Download complete![/bold]")
+    console.print(f"[green]Success: {success_count}[/green]")
+    if failed_count > 0:
+        console.print(f"[yellow]Failed: {failed_count}[/yellow]")
 
 
 @app.command()

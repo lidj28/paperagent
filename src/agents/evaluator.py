@@ -218,16 +218,23 @@ class EvaluatorAgent(Agent, QualityControlMixin):
         """评估创新性"""
         score = 5.0
 
-        # 基于分析中的创新点数量
-        innovations = analysis.get("key_innovations", [])
+        # 从 Analyst 的结构化输出获取创新点
+        methodology = analysis.get("methodology", {})
+        innovations = methodology.get("innovation_points", [])
         if len(innovations) >= 3:
             score += 2.0
         elif len(innovations) >= 1:
             score += 1.0
 
+        # 使用 Analyst 的评分（如果有）
+        analyst_eval = analysis.get("evaluation", {})
+        if analyst_eval.get("innovation_score"):
+            analyst_score = float(analyst_eval.get("innovation_score", 5))
+            score = (score + analyst_score) / 2  # 综合两个评分
+
         # 基于方法描述
-        method_summary = analysis.get("methodology", {}).get("summary", "")
-        novel_keywords = ["novel", "new", "first", "propose", "introduce"]
+        method_summary = methodology.get("core_method", "") + " " + methodology.get("technical_details", "")
+        novel_keywords = ["novel", "new", "first", "propose", "introduce", "创新", "首次", "新颖"]
         for keyword in novel_keywords:
             if keyword.lower() in method_summary.lower():
                 score += 0.3
@@ -272,13 +279,19 @@ class EvaluatorAgent(Agent, QualityControlMixin):
             reproducibility = critic_review.get("reproducibility_score", 0.6)
             score += (reproducibility - 0.5) * 4
 
+        # 使用 Analyst 的严谨性评分（如果有）
+        analyst_eval = analysis.get("evaluation", {})
+        if analyst_eval.get("rigor_score"):
+            analyst_score = float(analyst_eval.get("rigor_score", 6))
+            score = (score + analyst_score) / 2
+
         # 基于分析中的实验信息
         experiments = analysis.get("experiments", {})
-        if experiments.get("has_ablation"):
+        if experiments.get("ablation_findings"):
             score += 0.5
-        if experiments.get("has_baselines"):
+        if experiments.get("baselines"):
             score += 0.5
-        if experiments.get("has_statistics"):
+        if experiments.get("main_results"):
             score += 0.5
 
         return max(0.0, min(10.0, score))
@@ -291,16 +304,29 @@ class EvaluatorAgent(Agent, QualityControlMixin):
         if paper.get("code_url"):
             score += 2.0
 
+        # 从 Analyst 的结构化输出检查
+        experiments = analysis.get("experiments", {})
+        if experiments.get("has_code"):
+            score += 1.5
+
         # 数据可用性
         if paper.get("dataset_url"):
             score += 1.0
+        if experiments.get("datasets"):
+            score += 0.5
 
-        # 复杂度
-        complexity = analysis.get("complexity", {}).get("level", "medium")
-        if complexity == "low":
+        # 使用 Analyst 的评分（如果有）
+        analyst_eval = analysis.get("evaluation", {})
+        if analyst_eval.get("practicality_score"):
+            analyst_score = float(analyst_eval.get("practicality_score", 5))
+            score = (score + analyst_score) / 2
+
+        # 潜在应用数量
+        applications = analysis.get("potential_applications", [])
+        if len(applications) >= 2:
             score += 1.0
-        elif complexity == "high":
-            score -= 1.0
+        elif len(applications) >= 1:
+            score += 0.5
 
         return max(0.0, min(10.0, score))
 

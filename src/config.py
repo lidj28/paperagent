@@ -71,8 +71,8 @@ class PDFConfig(BaseSettings):
     cache_path: Path = Field(default=Path("data/cache"))
     figures_path: Path = Field(default=Path("data/figures"))
     default_depth: str = "standard"
-    max_pages_for_native: int = 20
-    chunk_max_tokens: int = 8000
+    max_pages_for_native: int = 200  # 支持完整PDF分析，不截断
+    chunk_max_tokens: int = 16000  # 增加token限制
     cache_enabled: bool = True
     cache_max_age_days: int = 30
 
