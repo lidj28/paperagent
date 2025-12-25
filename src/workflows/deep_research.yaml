@@ -1,0 +1,219 @@
+# 深度研究工作流
+# 用于主题研究、文献综述等深度分析场景
+
+id: deep_research
+name: 深度研究
+description: |
+  深度研究工作流，适用于：
+  - 主题研究
+  - 文献综述
+  - 竞品分析
+
+  特点：
+  - 多源搜索
+  - PDF 全文分析
+  - 多 Agent 讨论
+  - 结构化报告
+
+version: "1.0"
+
+inputs:
+  query:
+    type: string
+    required: true
+    description: 研究主题/关键词
+  sources:
+    type: array
+    default: [arxiv, semantic_scholar, papers_with_code]
+  max_papers:
+    type: integer
+    default: 20
+  analysis_depth:
+    type: string
+    default: comprehensive
+
+steps:
+  # 阶段1：多源搜索
+  - id: search
+    name: 多源搜索
+    type: task
+    agent_role: crawler
+    action: search
+    timeout_seconds: 300
+
+  # 阶段2：数据质量门控
+  - id: data_quality
+    name: 数据质量检查
+    type: quality_gate
+    depends_on: [search]
+    quality_gate:
+      type: data
+      data_from: [search]
+
+  # 阶段3：相关性排序
+  - id: relevance_rank
+    name: 相关性排序
+    type: task
+    agent_role: reader
+    action: rank_by_relevance
+    depends_on: [data_quality]
+    timeout_seconds: 120
+
+  # 阶段4：PDF 批量处理
+  - id: pdf_process
+    name: PDF处理
+    type: task
+    agent_role: pdf_processor
+    action: batch_process
+    depends_on: [relevance_rank]
+    parallel_steps: [pdf_process]
+    timeout_seconds: 600
+
+  # 阶段5：深度阅读
+  - id: deep_read
+    name: 深度阅读
+    type: task
+    agent_role: reader
+    action: deep_read_batch
+    depends_on: [pdf_process]
+    timeout_seconds: 300
+
+  # 阶段6：技术分析
+  - id: analyze
+    name: 技术分析
+    type: task
+    agent_role: analyst
+    action: comparative_analysis
+    depends_on: [deep_read]
+    timeout_seconds: 300
+
+  # 阶段7：分析质量门控
+  - id: analysis_quality
+    name: 分析质量检查
+    type: quality_gate
+    depends_on: [analyze]
+    quality_gate:
+      type: analysis
+      data_from: [analyze]
+      threshold: 0.75
+
+  # 阶段8：批判性评审
+  - id: critique
+    name: 批判性评审
+    type: task
+    agent_role: critic
+    action: critical_review
+    depends_on: [analyze]
+    timeout_seconds: 180
+
+  # 阶段9：讨论协作（核心差异化）
+  - id: discussion
+    name: 多Agent讨论
+    type: collaboration
+    depends_on: [analyze, critique]
+    collaboration:
+      type: discussion
+      topic: 研究主题深度讨论
+      participants: []  # 自动选择 Reader, Analyst, Critic
+      max_rounds: 3
+    timeout_seconds: 600
+
+  # 阶段10：综合分析
+  - id: synthesize
+    name: 综合分析
+    type: task
+    agent_role: synthesizer
+    action: synthesize
+    depends_on: [discussion]
+    timeout_seconds: 180
+
+  # 阶段11：评分
+  - id: evaluate
+    name: 综合评估
+    type: task
+    agent_role: evaluator
+    action: final_evaluation
+    depends_on: [synthesize]
+    timeout_seconds: 60
+
+  # 阶段12：生成研究报告
+  - id: write_report
+    name: 生成研究报告
+    type: task
+    agent_role: writer
+    action: write_research_report
+    depends_on: [synthesize, evaluate]
+    timeout_seconds: 300
+
+  # 阶段13：报告质量门控（高标准）
+  - id: report_quality
+    name: 报告质量检查
+    type: quality_gate
+    depends_on: [write_report]
+    quality_gate:
+      type: report
+      data_from: [write_report]
+      threshold: 0.8  # 研究报告质量要求更高
+    on_error: fallback
+    fallback_step: revise_report
+
+  # 备用：修订报告
+  - id: revise_report
+    name: 修订报告
+    type: task
+    agent_role: writer
+    action: revise_report
+    depends_on: []
+    timeout_seconds: 300
+
+  # 阶段14：发布审批（需要人工确认）
+  - id: approval
+    name: 发布审批
+    type: quality_gate
+    depends_on: [report_quality]
+    quality_gate:
+      type: publish
+      is_important: true
+      require_human_review: true
+
+  # 阶段15：发布
+  - id: publish
+    name: 发布报告
+    type: task
+    agent_role: publisher
+    action: publish_research
+    depends_on: [approval]
+    timeout_seconds: 60
+
+# 协作触发器 - 深度研究更积极使用协作
+collaboration_triggers:
+  # 分析置信度低时触发讨论
+  - condition: low_confidence
+    threshold: 0.75
+    type: discussion
+    max_rounds: 2
+    on_consensus: continue
+    on_no_consensus: human_review
+
+  # 存在分歧时触发评审
+  - condition: disagreement
+    type: review
+    max_rounds: 1
+    on_no_consensus: voting
+
+  # 重要发现触发投票确认
+  - condition: important
+    type: voting
+    max_rounds: 1
+    on_no_consensus: human_review
+
+outputs:
+  - results.search.papers_count
+  - results.analyze.comparative_analysis
+  - results.discussion.summary
+  - results.synthesize.synthesis
+  - results.evaluate.evaluation
+  - results.write_report.content
+  - results.approval.status
+
+on_error: fail

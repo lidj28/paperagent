@@ -1,0 +1,166 @@
+# 每日论文追踪工作流
+# 自动化的日报生成流程
+
+id: daily_digest
+name: 每日论文日报
+description: |
+  每日自动执行的论文追踪流程：
+  1. 多源并行爬取
+  2. 数据质量门控（去重、完整性）
+  3. 快速筛选相关论文
+  4. 批量分析（并行）
+  5. 趋势识别
+  6. 报告生成
+  7. 报告质量门控
+  8. 发布
+
+version: "1.0"
+
+trigger:
+  type: cron
+  schedule: "0 8 * * *"  # 每天 8:00
+
+inputs:
+  sources:
+    type: array
+    default: [arxiv, semantic_scholar, huggingface]
+  max_papers:
+    type: integer
+    default: 50
+  analysis_depth:
+    type: string
+    default: quick
+
+steps:
+  # 阶段1：数据采集（并行）
+  - id: crawl
+    name: 多源爬取
+    type: task
+    agent_role: crawler
+    action: fetch_latest
+    parallel_steps: [crawl]  # 标记为可并行
+    timeout_seconds: 300
+
+  # 阶段2：数据质量门控
+  - id: data_quality
+    name: 数据质量检查
+    type: quality_gate
+    depends_on: [crawl]
+    quality_gate:
+      type: data
+      data_from: [crawl]
+      checks:
+        - completeness    # 标题、摘要完整
+        - deduplication   # 去重
+        - relevance       # 相关性过滤
+    on_error: skip
+
+  # 阶段3：快速筛选
+  - id: filter
+    name: 快速筛选
+    type: task
+    agent_role: reader
+    action: quick_filter
+    depends_on: [data_quality]
+    timeout_seconds: 120
+
+  # 阶段4：批量分析（并行）
+  - id: batch_analyze
+    name: 批量分析
+    type: task
+    agent_role: analyst
+    action: batch_analyze
+    depends_on: [filter]
+    parallel_steps: [batch_analyze]  # 多个论文可并行分析
+    timeout_seconds: 600
+
+  # 阶段5：分析质量门控
+  - id: analysis_quality
+    name: 分析质量检查
+    type: quality_gate
+    depends_on: [batch_analyze]
+    quality_gate:
+      type: analysis
+      data_from: [batch_analyze]
+      threshold: 0.6  # 批量分析阈值稍低
+    on_error: skip
+
+  # 阶段6：趋势识别
+  - id: trends
+    name: 趋势识别
+    type: task
+    agent_role: synthesizer
+    action: identify_trends
+    depends_on: [batch_analyze]
+    timeout_seconds: 120
+
+  # 阶段7：排名
+  - id: rank
+    name: 论文排名
+    type: task
+    agent_role: evaluator
+    action: rank_papers
+    depends_on: [batch_analyze]
+    timeout_seconds: 60
+
+  # 阶段8：生成日报
+  - id: write_digest
+    name: 生成日报
+    type: task
+    agent_role: writer
+    action: write_daily_digest
+    depends_on: [rank, trends]
+    timeout_seconds: 180
+
+  # 阶段9：报告质量门控
+  - id: report_quality
+    name: 报告质量检查
+    type: quality_gate
+    depends_on: [write_digest]
+    quality_gate:
+      type: report
+      data_from: [write_digest]
+      checks:
+        - length         # 长度适中
+        - structure      # 结构完整
+        - coherence      # 连贯性
+    on_error: fallback
+    fallback_step: rewrite_digest
+
+  # 备用：重写日报
+  - id: rewrite_digest
+    name: 重写日报
+    type: task
+    agent_role: writer
+    action: rewrite_digest
+    depends_on: []  # 仅作为 fallback
+    timeout_seconds: 180
+
+  # 阶段10：发布
+  - id: publish
+    name: 发布日报
+    type: task
+    agent_role: publisher
+    action: publish_daily
+    depends_on: [report_quality]
+    timeout_seconds: 60
+
+# 协作触发器
+collaboration_triggers:
+  # 重要趋势发现时触发讨论
+  - condition: important
+    type: discussion
+    participants: []
+    max_rounds: 2
+    on_consensus: continue
+    on_no_consensus: continue
+
+outputs:
+  - results.crawl.papers_count
+  - results.filter.selected_count
+  - results.trends.key_trends
+  - results.rank.top_papers
+  - results.write_digest.content
+  - results.publish.status
+
+on_error: fail

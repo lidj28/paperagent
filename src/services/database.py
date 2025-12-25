@@ -249,6 +249,12 @@ class DatabaseService:
                 cursor.execute("SELECT COUNT(*) FROM papers WHERE is_analyzed = 1")
             elif filter_type == "unanalyzed":
                 cursor.execute("SELECT COUNT(*) FROM papers WHERE is_analyzed = 0")
+            elif filter_type == "must_read":
+                cursor.execute("SELECT COUNT(*) FROM papers WHERE recommendation = 'must_read'")
+            elif filter_type == "recommended":
+                cursor.execute("SELECT COUNT(*) FROM papers WHERE recommendation IN ('must_read', 'recommended')")
+            elif filter_type == "has_code":
+                cursor.execute("SELECT COUNT(*) FROM papers WHERE has_code = 1")
             else:
                 cursor.execute("SELECT COUNT(*) FROM papers")
 

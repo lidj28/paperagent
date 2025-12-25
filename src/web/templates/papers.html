@@ -33,6 +33,7 @@
             <option value="semantic_scholar">Semantic Scholar</option>
             <option value="papers_with_code">Papers With Code</option>
             <option value="huggingface">HuggingFace</option>
+            <option value="dblp">DBLP</option>
         </select>
 
         <!-- 排序 -->
@@ -45,7 +46,7 @@
         <div class="flex-1"></div>
 
         <!-- 统计 -->
-        <span class="text-sm text-slate-500">共 {{ papers | length }} 篇论文</span>
+        <span class="text-sm text-slate-500">共 {{ total_count }} 篇论文</span>
     </div>
 </div>
 
@@ -70,7 +71,7 @@
                     <svg class="w-4 h-4 text-yellow-400" fill="currentColor" viewBox="0 0 24 24">
                         <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>
                     </svg>
-                    <span class="text-sm font-bold text-yellow-700">{{ paper.score }}</span>
+                    <span class="text-sm font-bold text-yellow-700">{{ "%.1f"|format(paper.score) }}</span>
                 </div>
             </div>
 
@@ -133,25 +134,67 @@
 </div>
 
 <!-- 分页 -->
+{% if total_pages > 1 %}
 <div class="flex justify-center mt-8">
     <nav class="flex items-center gap-2">
-        <button class="px-3 py-2 text-sm text-slate-500 hover:text-slate-700 disabled:opacity-50" disabled>
+        <!-- 上一页 -->
+        {% if current_page > 1 %}
+        <a href="?page={{ current_page - 1 }}&filter={{ filter }}&source={{ source }}&sort={{ sort }}&search={{ search }}" class="px-3 py-2 text-sm text-slate-500 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
+            </svg>
+        </a>
+        {% else %}
+        <button class="px-3 py-2 text-sm text-slate-300 cursor-not-allowed" disabled>
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
             </svg>
         </button>
-        <button class="px-4 py-2 text-sm font-medium text-white bg-primary-500 rounded-lg">1</button>
-        <button class="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg">2</button>
-        <button class="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg">3</button>
+        {% endif %}
+
+        <!-- 页码 -->
+        {% set start_page = [1, current_page - 2] | max %}
+        {% set end_page = [total_pages, current_page + 2] | min %}
+
+        {% if start_page > 1 %}
+        <a href="?page=1&filter={{ filter }}&source={{ source }}&sort={{ sort }}&search={{ search }}" class="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition-colors">1</a>
+        {% if start_page > 2 %}
         <span class="px-2 text-slate-400">...</span>
-        <button class="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg">10</button>
-        <button class="px-3 py-2 text-sm text-slate-500 hover:text-slate-700">
+        {% endif %}
+        {% endif %}
+
+        {% for p in range(start_page, end_page + 1) %}
+        {% if p == current_page %}
+        <button class="px-4 py-2 text-sm font-medium text-white bg-primary-500 rounded-lg">{{ p }}</button>
+        {% else %}
+        <a href="?page={{ p }}&filter={{ filter }}&source={{ source }}&sort={{ sort }}&search={{ search }}" class="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition-colors">{{ p }}</a>
+        {% endif %}
+        {% endfor %}
+
+        {% if end_page < total_pages %}
+        {% if end_page < total_pages - 1 %}
+        <span class="px-2 text-slate-400">...</span>
+        {% endif %}
+        <a href="?page={{ total_pages }}&filter={{ filter }}&source={{ source }}&sort={{ sort }}&search={{ search }}" class="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg transition-colors">{{ total_pages }}</a>
+        {% endif %}
+
+        <!-- 下一页 -->
+        {% if current_page < total_pages %}
+        <a href="?page={{ current_page + 1 }}&filter={{ filter }}&source={{ source }}&sort={{ sort }}&search={{ search }}" class="px-3 py-2 text-sm text-slate-500 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+            </svg>
+        </a>
+        {% else %}
+        <button class="px-3 py-2 text-sm text-slate-300 cursor-not-allowed" disabled>
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
             </svg>
         </button>
+        {% endif %}
     </nav>
 </div>
+{% endif %}
 
 <style>
 .line-clamp-2 {

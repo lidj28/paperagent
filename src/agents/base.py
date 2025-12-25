@@ -25,13 +25,17 @@ class AgentState(str, Enum):
 class AgentRole(str, Enum):
     """Agent roles in the system"""
     # Command layer
-    DIRECTOR = "director"
+    DIRECTOR = "director"  # Deprecated: use COORDINATOR
     COORDINATOR = "coordinator"
 
-    # Collection layer
-    SCOUT = "scout"
-    COLLECTOR = "collector"
-    ARCHIVIST = "archivist"
+    # Collection layer (v2.0)
+    CRAWLER = "crawler"  # 统一的数据采集角色
+    PDF_PROCESSOR = "pdf_processor"
+
+    # Collection layer (legacy - deprecated)
+    SCOUT = "scout"  # Deprecated: use CRAWLER
+    COLLECTOR = "collector"  # Deprecated: use CRAWLER
+    ARCHIVIST = "archivist"  # Deprecated: use CRAWLER
 
     # Analysis layer
     READER = "reader"

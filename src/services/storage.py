@@ -126,9 +126,9 @@ class StorageService:
         """更新论文PDF信息"""
         return self.db.update_paper_pdf(paper_id, pdf_path, full_text)
 
-    def get_paper_count(self) -> int:
+    def get_paper_count(self, filter_type: str = "all") -> int:
         """获取论文总数"""
-        return self.db.get_paper_count()
+        return self.db.get_paper_count(filter_type)
 
     def get_analyzed_count(self) -> int:
         """获取已分析论文数"""

@@ -14,6 +14,16 @@ from src.agents.publisher import PublisherAgent
 from src.agents.evaluator import EvaluatorAgent
 from src.agents.synthesizer import SynthesizerAgent
 
+# v2.0 统一Crawler
+from src.agents.crawler import (
+    Crawler,
+    SourceAdapter,
+    CrawlerConfig,
+    FetchResult,
+    create_default_crawler,
+    BaseCrawlerAdapter,
+)
+
 # 协作模式
 from src.agents.collaboration import (
     CollaborationMode,
@@ -69,6 +79,13 @@ __all__ = [
     "Coordinator",
     "TaskPriority",
     "WorkflowStep",
+    # v2.0 Crawler
+    "Crawler",
+    "SourceAdapter",
+    "CrawlerConfig",
+    "FetchResult",
+    "create_default_crawler",
+    "BaseCrawlerAdapter",
     # Analysis Agents
     "ReaderAgent",
     "AnalystAgent",

@@ -123,15 +123,26 @@ class MyAgent(Agent):
         }
 ```
 
-### 添加数据源
+### 添加数据源（v2.0 适配器模式）
 
 ```python
-from src.agents.crawlers.base_crawler import BaseCrawler
+from src.agents.crawler import SourceAdapter
+from src.models.paper import Paper
 
-class NewSourceCrawler(BaseCrawler):
+class NewSourceAdapter:
+    """新数据源适配器"""
+
     @property
     def source_name(self) -> str:
         return "new_source"
+
+    @property
+    def display_name(self) -> str:
+        return "New Source"
+
+    @property
+    def is_available(self) -> bool:
+        return True
 
     async def fetch_latest(self, max_results: int = 100) -> list[Paper]:
         # 实现获取最新论文逻辑
@@ -140,6 +151,55 @@ class NewSourceCrawler(BaseCrawler):
     async def search(self, query: str, max_results: int = 50) -> list[Paper]:
         # 实现搜索逻辑
         pass
+
+# 注册到 Crawler
+from src.agents.crawler import Crawler
+crawler = Crawler()
+crawler.register_adapter(NewSourceAdapter())
+```
+
+### 使用工作流引擎（v2.0）
+
+```python
+from src.workflows import WorkflowEngine, load_builtin_workflows
+
+# 创建引擎并加载内置工作流
+engine = WorkflowEngine()
+load_builtin_workflows(engine)
+
+# 执行工作流
+result = await engine.execute(
+    "paper_analysis",
+    inputs={"paper": {"id": "arxiv:2401.00001", "title": "..."}}
+)
+```
+
+**自定义工作流 YAML：**
+
+```yaml
+id: my_workflow
+name: 自定义工作流
+version: "1.0"
+steps:
+  - id: step1
+    name: 分析步骤
+    type: task
+    agent_role: analyst
+    action: analyze
+
+  - id: quality_check
+    name: 质量检查
+    type: quality_gate
+    depends_on: [step1]
+    quality_gate:
+      type: analysis
+      threshold: 0.7
+
+collaboration_triggers:
+  - condition: low_confidence
+    threshold: 0.6
+    type: discussion
+    max_rounds: 3
 ```
 
 ---
@@ -171,9 +231,10 @@ src/
 ├── agents/
 │   ├── base.py              # Agent基类 + QualityControlMixin
 │   ├── coordinator.py       # 协调者/工作流引擎
-│   ├── crawlers/            # 数据源爬虫
-│   │   ├── base_crawler.py
-│   │   ├── arxiv.py
+│   ├── crawler.py           # 统一Crawler (v2.0)
+│   ├── crawlers/            # 数据源适配器
+│   │   ├── base_crawler.py  # (废弃，保留向后兼容)
+│   │   ├── arxiv.py         # ArxivAdapter
 │   │   ├── semantic_scholar.py
 │   │   ├── papers_with_code.py
 │   │   ├── huggingface.py
@@ -194,8 +255,16 @@ src/
 │   ├── storage.py          # 存储
 │   ├── knowledge.py        # 知识库
 │   ├── memory.py           # 记忆系统
+│   ├── quality_gate.py     # 质量门控服务 (v2.0)
+│   ├── observability.py    # 可观测性服务 (v2.0)
 │   ├── scheduler.py        # 定时任务
 │   └── notification.py     # 通知
+├── workflows/              # 工作流引擎 (v2.0)
+│   ├── __init__.py         # 模块导出
+│   ├── engine.py           # WorkflowEngine 核心
+│   ├── paper_analysis.yaml # 单篇论文分析工作流
+│   ├── daily_digest.yaml   # 每日追踪工作流
+│   └── deep_research.yaml  # 深度研究工作流
 ├── web/                    # Web界面
 └── main.py                 # CLI入口
 ```
@@ -206,20 +275,22 @@ src/
 
 ### 架构重构（参见 multi-agent-design-v2.md）
 
-**Phase 1：核心简化**
-- [ ] 合并 Scout/Collector/Archivist 为统一 Crawler
-- [ ] 删除 Director（合并到 Coordinator）
-- [ ] 删除 Editor（合并到质量门控）
-- [ ] 实现质量门控服务
+**Phase 1：核心简化** ✅ 已完成
+- [x] 合并 Scout/Collector/Archivist 为统一 Crawler
+- [x] 删除 Director（合并到 Coordinator）
+- [x] 删除 Editor（合并到质量门控）
+- [x] 实现质量门控服务
 
-**Phase 2：工作流配置化**
-- [ ] 定义 YAML 工作流格式
-- [ ] 实现工作流解析器
-- [ ] 预置核心工作流模板
+**Phase 2：工作流配置化** ✅ 已完成
+- [x] 定义 YAML 工作流格式
+- [x] 实现工作流解析器（WorkflowEngine）
+- [x] 预置核心工作流模板（paper_analysis, daily_digest, deep_research）
+- [x] 集成协作触发器（low_confidence, disagreement, important）
 
-**Phase 3：协作优化**
-- [ ] 简化协作模式接口
-- [ ] 实现按需触发逻辑（分析分歧/低置信度/重要决策）
+**Phase 3：协作优化** ✅ 已完成
+- [x] 简化协作模式接口（CollaborationType: discussion/review/voting）
+- [x] 实现按需触发逻辑（分析分歧/低置信度/重要决策）
+- [x] 工作流内置协作步骤支持
 
 ---
 
@@ -255,9 +326,10 @@ src/
 
 ---
 
-### 可观测性
+### 可观测性 ✅ 已完成
 
-- [ ] Agent执行日志追踪
-- [ ] 工作流可视化
-- [ ] 质量指标仪表盘
-- [ ] WebSocket实时状态推送
+- [x] Agent执行日志追踪
+- [x] 工作流可视化
+- [x] 质量指标仪表盘
+- [x] WebSocket实时状态推送
+- [x] 监控中心页面 (`/monitor`)

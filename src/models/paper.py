@@ -13,6 +13,9 @@ class PaperSource(str, Enum):
     HUGGINGFACE = "huggingface"
     DBLP = "dblp"
     GOOGLE_SCHOLAR = "google_scholar"
+    OPENREVIEW = "openreview"
+    ACL_ANTHOLOGY = "acl_anthology"
+    OTHER = "other"
 
 
 class PaperStatus(str, Enum):
@@ -42,6 +45,7 @@ class Paper(BaseModel):
     categories: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     published_date: Optional[datetime] = None
+    citation_count: int = 0  # 引用量
 
     # Related links
     code_url: Optional[str] = None

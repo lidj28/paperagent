@@ -1,0 +1,91 @@
+# 单篇论文分析工作流
+# 使用: workflow_engine.execute("paper_analysis", {"paper": paper_data})
+
+id: paper_analysis
+name: 论文分析
+description: |
+  完整的论文分析流程：
+  Reader 阅读 → Analyst 分析 → Critic 评审 → Evaluator 评分
+
+  自动触发机制：
+  - 分析置信度 < 0.7 时触发 Critic 深度评审
+  - 评分争议时触发 Discussion 模式
+
+version: "1.0"
+
+inputs:
+  paper:
+    type: object
+    required: true
+    description: 论文数据
+  depth:
+    type: string
+    default: standard
+    enum: [quick, standard, comprehensive]
+  use_pdf:
+    type: boolean
+    default: false
+
+steps:
+  - id: read
+    name: 阅读论文
+    type: task
+    agent_role: reader
+    action: read_paper
+    timeout_seconds: 120
+
+  - id: analyze
+    name: 技术分析
+    type: task
+    agent_role: analyst
+    action: analyze_technical
+    depends_on: [read]
+    timeout_seconds: 180
+
+  - id: quality_check_analysis
+    name: 分析质量检查
+    type: quality_gate
+    depends_on: [analyze]
+    quality_gate:
+      type: analysis
+      data_from: [analyze]
+      threshold: 0.7
+    on_error: skip
+
+  - id: critique
+    name: 批判性评审
+    type: task
+    agent_role: critic
+    action: review_analysis
+    depends_on: [analyze]
+    timeout_seconds: 120
+
+  - id: evaluate
+    name: 综合评分
+    type: task
+    agent_role: evaluator
+    action: score_paper
+    depends_on: [analyze, critique]
+    timeout_seconds: 60
+
+# 协作触发器
+collaboration_triggers:
+  - condition: low_confidence
+    threshold: 0.7
+    type: discussion
+    participants: []  # 自动选择
+    max_rounds: 2
+    on_consensus: continue
+    on_no_consensus: fallback
+
+  - condition: disagreement
+    type: review
+    max_rounds: 1
+    on_no_consensus: human_review
+
+outputs:
+  - results.read.summary
+  - results.analyze.structured
+  - results.critique.review
+  - results.evaluate.score
+  - results.evaluate.recommendation

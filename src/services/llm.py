@@ -151,7 +151,8 @@ class LLMService:
     ) -> str:
         """单次 CLI 调用"""
         # 构建命令 - 使用流式输出
-        cmd = ["claude", "-p", "--output-format", "stream-json"]
+        # 注意: --output-format stream-json 配合 -p 需要 --verbose
+        cmd = ["claude", "-p", "--verbose", "--output-format", "stream-json"]
 
         if system_prompt:
             cmd.extend(["--append-system-prompt", system_prompt])

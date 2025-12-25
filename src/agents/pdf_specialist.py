@@ -1,12 +1,56 @@
 """PDF Specialist Agent - PDF全文分析专家"""
+import asyncio
+import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 import hashlib
+
+import aiohttp
 
 from src.agents.base import Agent, AgentConfig, AgentRole
 from src.models.message import Task
 from src.services.llm import get_llm_service, ModelTier, ANALYSIS_PROMPTS
 from src.config import get_settings
+
+
+def sanitize_filename(title: str, max_length: int = 80) -> str:
+    """
+    将论文标题转换为安全的文件名
+
+    Args:
+        title: 论文标题
+        max_length: 最大长度
+
+    Returns:
+        安全的文件名字符串
+    """
+    if not title:
+        return ""
+
+    # Unicode 规范化
+    title = unicodedata.normalize('NFKC', title)
+
+    # 移除或替换不安全字符
+    # 保留字母、数字、空格、连字符
+    safe_chars = re.sub(r'[^\w\s\-]', '', title, flags=re.UNICODE)
+
+    # 将多个空格替换为单个下划线
+    safe_chars = re.sub(r'\s+', '_', safe_chars.strip())
+
+    # 将多个下划线替换为单个
+    safe_chars = re.sub(r'_+', '_', safe_chars)
+
+    # 截断到最大长度（在单词边界）
+    if len(safe_chars) > max_length:
+        truncated = safe_chars[:max_length]
+        # 尝试在下划线处截断，避免截断单词
+        last_underscore = truncated.rfind('_')
+        if last_underscore > max_length // 2:
+            truncated = truncated[:last_underscore]
+        safe_chars = truncated
+
+    return safe_chars.strip('_')
 
 
 PDF_SPECIALIST_PROMPT = """你是PDF论文分析专家(PDF Specialist Agent)。
@@ -130,11 +174,17 @@ class PDFSpecialist(Agent):
         self,
         url: str,
         paper_id: str,
+        title: str = "",
     ) -> dict[str, Any]:
         """
         下载PDF并本地提取文本（无需LLM调用）
 
         这是fetch阶段使用的方法，不会调用LLM API
+
+        Args:
+            url: PDF下载链接
+            paper_id: 论文ID
+            title: 论文标题（用于生成人类可读的文件名）
         """
         # Step 1: Download PDF
         download_task = Task(
@@ -142,7 +192,7 @@ class PDFSpecialist(Agent):
             description=f"Download PDF for {paper_id}",
             assigned_to=self.id,
             assigned_by="direct_call",
-            input_data={"url": url, "paper_id": paper_id, "action": "download"},
+            input_data={"url": url, "paper_id": paper_id, "title": title, "action": "download"},
         )
         download_result = await self.process_task(download_task)
 
@@ -247,42 +297,136 @@ class PDFSpecialist(Agent):
         }
 
     async def _download_pdf(self, task: Task) -> dict[str, Any]:
-        """Download PDF from URL"""
-        import aiohttp
-
+        """Download PDF from URL with retry and robust error handling"""
         url = task.input_data.get("url")
         paper_id = task.input_data.get("paper_id", "unknown")
+        title = task.input_data.get("title", "")
 
         if not url:
-            return {"error": "No URL provided"}
+            return {"success": False, "error": "No URL provided"}
 
-        # Generate storage path
-        storage_path = self._get_storage_path(paper_id)
+        # Generate storage path with human-readable filename
+        storage_path = self._get_storage_path(paper_id, title)
+
+        # Check if already exists (cache hit)
+        if storage_path.exists():
+            try:
+                content = storage_path.read_bytes()
+                if content[:4] == b'%PDF':
+                    return {
+                        "success": True,
+                        "path": str(storage_path),
+                        "size": len(content),
+                        "cached": True,
+                    }
+                else:
+                    # Invalid cached file, remove it
+                    storage_path.unlink()
+            except Exception:
+                pass
+
         storage_path.parent.mkdir(parents=True, exist_ok=True)
 
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
-                    if resp.status == 200:
-                        content = await resp.read()
-                        storage_path.write_bytes(content)
+        # Robust headers to avoid being blocked
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "application/pdf,*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate, br",
+            "Connection": "keep-alive",
+        }
 
-                        # Verify it's a valid PDF
-                        if content[:4] != b'%PDF':
-                            storage_path.unlink()
-                            return {"error": "Downloaded file is not a valid PDF"}
+        max_retries = self.settings.crawler.max_retries
+        last_error = None
 
-                        return {
-                            "success": True,
-                            "path": str(storage_path),
-                            "size": len(content),
-                            "checksum": hashlib.md5(content).hexdigest(),
-                        }
-                    else:
-                        return {"error": f"Download failed: HTTP {resp.status}"}
+        for attempt in range(max_retries):
+            try:
+                timeout = aiohttp.ClientTimeout(total=120, connect=30, sock_read=60)
+                connector = aiohttp.TCPConnector(ssl=False)  # Some academic sites have SSL issues
 
-        except Exception as e:
-            return {"error": f"Download error: {str(e)}"}
+                async with aiohttp.ClientSession(
+                    headers=headers,
+                    connector=connector,
+                    trust_env=True  # Use system proxy if configured
+                ) as session:
+                    async with session.get(
+                        url,
+                        timeout=timeout,
+                        allow_redirects=True,
+                        max_redirects=10
+                    ) as resp:
+                        if resp.status == 200:
+                            content = await resp.read()
+
+                            # Verify it's a valid PDF before saving
+                            if len(content) < 100:
+                                last_error = "Downloaded file too small"
+                                continue
+
+                            if content[:4] != b'%PDF':
+                                # Check if it's HTML (common error page)
+                                if b'<html' in content[:1000].lower() or b'<!doctype' in content[:1000].lower():
+                                    last_error = "Received HTML instead of PDF (possibly blocked or error page)"
+                                else:
+                                    last_error = "Downloaded file is not a valid PDF"
+                                if attempt < max_retries - 1:
+                                    await asyncio.sleep(2 ** attempt)
+                                continue
+
+                            # Save the PDF
+                            storage_path.write_bytes(content)
+
+                            return {
+                                "success": True,
+                                "path": str(storage_path),
+                                "size": len(content),
+                                "checksum": hashlib.md5(content).hexdigest(),
+                            }
+
+                        elif resp.status == 429:
+                            # Rate limited
+                            retry_after = int(resp.headers.get("Retry-After", 60))
+                            last_error = f"Rate limited, retry after {retry_after}s"
+                            await asyncio.sleep(min(retry_after, 120))
+                            continue
+
+                        elif resp.status in (403, 451):
+                            # Forbidden or blocked
+                            last_error = f"Access denied: HTTP {resp.status}"
+                            break  # Don't retry for access denied
+
+                        elif resp.status >= 500:
+                            # Server error, retry
+                            last_error = f"Server error: HTTP {resp.status}"
+                            if attempt < max_retries - 1:
+                                await asyncio.sleep(2 ** attempt)
+                            continue
+
+                        else:
+                            last_error = f"HTTP {resp.status}"
+                            if attempt < max_retries - 1:
+                                await asyncio.sleep(2 ** attempt)
+                            continue
+
+            except asyncio.TimeoutError:
+                last_error = "Download timeout"
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(2 ** attempt)
+                continue
+
+            except aiohttp.ClientError as e:
+                last_error = f"Network error: {str(e)}"
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(2 ** attempt)
+                continue
+
+            except Exception as e:
+                last_error = f"Unexpected error: {str(e)}"
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(2 ** attempt)
+                continue
+
+        return {"success": False, "error": last_error or "Max retries exceeded"}
 
     async def _extract_figures(self, task: Task) -> dict[str, Any]:
         """Extract and analyze figures from PDF"""
@@ -325,14 +469,37 @@ class PDFSpecialist(Agent):
         else:
             return ANALYSIS_PROMPTS["detailed_analysis"]
 
-    def _get_storage_path(self, paper_id: str) -> Path:
-        """Get PDF storage path"""
-        # 使用完整paper_id生成唯一文件名，避免冲突
-        # e.g., "arxiv:2512.20606v1" -> "arxiv_2512.20606v1.pdf"
-        safe_name = paper_id.replace(":", "_").replace("/", "_")
+    def _get_storage_path(self, paper_id: str, title: str = "") -> Path:
+        """
+        Get PDF storage path with human-readable filename
+
+        文件名格式: {safe_title}_{paper_id}.pdf
+        例如: Attention_is_All_You_Need_arxiv_1706.03762.pdf
+
+        Args:
+            paper_id: 论文ID，如 "arxiv:2512.20606v1"
+            title: 论文标题（可选）
+
+        Returns:
+            PDF存储路径
+        """
+        # 安全化 paper_id
+        safe_id = paper_id.replace(":", "_").replace("/", "_")
+
         # 按来源分目录
-        prefix = safe_name[:5] if len(safe_name) >= 5 else safe_name  # "arxiv" or "ss" etc
-        return self.settings.pdf.storage_path / prefix / f"{safe_name}.pdf"
+        prefix = safe_id[:5] if len(safe_id) >= 5 else safe_id  # "arxiv" or "s2" etc
+
+        # 生成人类可读的文件名
+        if title:
+            safe_title = sanitize_filename(title, max_length=60)
+            if safe_title:
+                filename = f"{safe_title}_{safe_id}.pdf"
+            else:
+                filename = f"{safe_id}.pdf"
+        else:
+            filename = f"{safe_id}.pdf"
+
+        return self.settings.pdf.storage_path / prefix / filename
 
     async def analyze(self, pdf_path: str | Path, depth: str = "standard") -> dict[str, Any]:
         """Analyze PDF using LLM (convenience method)"""
@@ -349,6 +516,7 @@ class PDFSpecialist(Agent):
         self,
         url: str,
         paper_id: str,
+        title: str = "",
         depth: str = "standard"
     ) -> dict[str, Any]:
         """Download PDF and analyze it with LLM (legacy method)"""
@@ -357,7 +525,7 @@ class PDFSpecialist(Agent):
             description=f"Download PDF for {paper_id}",
             assigned_to=self.id,
             assigned_by="direct_call",
-            input_data={"url": url, "paper_id": paper_id, "action": "download"},
+            input_data={"url": url, "paper_id": paper_id, "title": title, "action": "download"},
         )
         download_result = await self.process_task(download_task)
 

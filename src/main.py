@@ -10,7 +10,7 @@ from rich.panel import Panel
 
 from src.config import get_settings
 from src.agents.coordinator import Coordinator
-from src.agents.crawlers import ArxivCrawler, SemanticScholarCrawler, HuggingFaceCrawler
+from src.agents.crawler import Crawler, create_default_crawler
 from src.agents.reader import ReaderAgent
 from src.agents.analyst import AnalystAgent
 from src.agents.critic import CriticAgent
@@ -36,10 +36,8 @@ class PaperAgentSystem:
 
     def _init_agents(self):
         """Initialize all agents"""
-        # Crawlers
-        self.arxiv_crawler = ArxivCrawler()
-        self.semantic_crawler = SemanticScholarCrawler()
-        self.hf_crawler = HuggingFaceCrawler()
+        # 统一 Crawler (v2.0)
+        self.crawler = create_default_crawler()
 
         # Analysis agents
         self.reader = ReaderAgent()
@@ -56,9 +54,7 @@ class PaperAgentSystem:
 
         # Register with coordinator
         for agent in [
-            self.arxiv_crawler,
-            self.semantic_crawler,
-            self.hf_crawler,
+            self.crawler,
             self.reader,
             self.analyst,
             self.critic,
@@ -70,20 +66,75 @@ class PaperAgentSystem:
             self.coordinator.register_agent(agent)
 
     async def fetch_papers(self, source: str = "all", max_results: int = 20):
-        """Fetch papers from specified source"""
-        papers = []
+        """Fetch papers from specified source(s) using unified Crawler
 
-        if source in ["all", "arxiv"]:
-            console.print("[cyan]Fetching from arXiv...[/cyan]")
-            arxiv_papers = await self.arxiv_crawler.fetch_latest(max_results)
-            papers.extend(arxiv_papers)
-            console.print(f"  Found {len(arxiv_papers)} papers")
+        Args:
+            source: 数据源名称，可选值：
+                - "all": 所有已注册的数据源
+                - "arxiv": arXiv
+                - "semantic_scholar": Semantic Scholar
+                - "huggingface": HuggingFace Papers
+                - "papers_with_code": Papers With Code
+                - "dblp": DBLP
+            max_results: 每个源的最大获取数量
 
-        if source in ["all", "huggingface"]:
-            console.print("[cyan]Fetching from HuggingFace...[/cyan]")
-            hf_papers = await self.hf_crawler.fetch_latest(max_results)
-            papers.extend(hf_papers)
-            console.print(f"  Found {len(hf_papers)} papers")
+        Returns:
+            论文列表（已去重）
+        """
+        # 映射 source 参数到 Crawler 数据源
+        if source == "all":
+            sources = None  # 使用 Crawler 的默认源
+        else:
+            sources = [source]
+
+        console.print(f"[cyan]Fetching papers from {source}...[/cyan]")
+
+        papers = await self.crawler.fetch_latest(sources=sources, limit=max_results)
+
+        console.print(f"  Found {len(papers)} papers (deduplicated)")
+
+        # 显示每个源的统计
+        source_counts: dict[str, int] = {}
+        for paper in papers:
+            src = paper.source.value if hasattr(paper.source, 'value') else str(paper.source)
+            source_counts[src] = source_counts.get(src, 0) + 1
+
+        for src, count in source_counts.items():
+            console.print(f"    - {src}: {count}")
+
+        return papers
+
+    def get_available_sources(self) -> list[dict]:
+        """获取可用的数据源列表
+
+        Returns:
+            数据源信息列表，每个包含 name, display_name, is_available
+        """
+        sources = []
+        for name, adapter in self.crawler.adapters.items():
+            sources.append({
+                "name": name,
+                "display_name": getattr(adapter, 'display_name', name),
+                "is_available": getattr(adapter, 'is_available', True),
+            })
+        return sources
+
+    async def search_papers(self, query: str, sources: list[str] | None = None, max_results: int = 20):
+        """搜索论文
+
+        Args:
+            query: 搜索关键词
+            sources: 数据源列表，None表示使用默认源
+            max_results: 每个源的最大获取数量
+
+        Returns:
+            论文列表（已去重）
+        """
+        console.print(f"[cyan]Searching '{query}'...[/cyan]")
+
+        papers = await self.crawler.fetch(query=query, sources=sources, limit=max_results)
+
+        console.print(f"  Found {len(papers)} papers")
 
         return papers
 

@@ -108,48 +108,81 @@ class AnalystAgent(Agent):
 {memory_context}
 {expertise_info}
 
-请对这篇论文进行深入的技术分析，并以JSON格式输出。
+请对这篇论文进行深入、详细的技术分析。要求：
+- 每个部分都要有充分的讨论和解释，不是简单罗列
+- 技术分析要深入到具体原理和机制
+- 用专业但易懂的语言阐述
 
-**输出格式要求**：
+**输出格式要求**（JSON格式）：
 ```json
 {{
-    "one_sentence_summary": "一句话概括论文核心贡献",
+    "one_sentence_summary": "一句话概括论文核心贡献（30-50字）",
+
+    "detailed_analysis": {{
+        "problem_background": "问题背景：详细说明该研究要解决什么问题，为什么这个问题重要，现有方法的不足是什么（150-300字）",
+
+        "core_contribution": "核心贡献：详细阐述论文的主要贡献是什么，创新点在哪里，相比现有方法有什么本质区别（200-400字）",
+
+        "technical_approach": "技术方法：深入解释核心算法/模型的工作原理，关键技术细节，设计思路和动机（300-500字）",
+
+        "key_insights": "关键洞察：论文中最有价值的发现或见解，为什么这些发现重要（100-200字）"
+    }},
+
     "methodology": {{
-        "core_method": "核心方法/算法名称和简述",
+        "core_method": "核心方法名称和一句话描述",
         "key_components": ["关键技术组件1", "关键技术组件2", ...],
-        "innovation_points": ["创新点1", "创新点2", ...],
-        "technical_details": "核心技术细节描述（100-200字）"
+        "innovation_points": ["创新点1：具体描述", "创新点2：具体描述", ...]
     }},
+
     "experiments": {{
-        "datasets": ["使用的数据集"],
-        "baselines": ["对比的基线方法"],
-        "main_results": "主要实验结果描述",
-        "ablation_findings": "消融实验发现（如有）",
-        "has_code": true/false
+        "datasets": ["数据集1", "数据集2", ...],
+        "baselines": ["基线方法1", "基线方法2", ...],
+        "main_results": "主要实验结果的详细描述，包括具体数值和对比（100-200字）",
+        "ablation_findings": "消融实验的发现和结论（如有）",
+        "has_code": true/false,
+        "reproducibility": "可复现性评估：代码/数据是否开源，实验细节是否充分"
     }},
+
+    "critical_analysis": {{
+        "strengths": ["优势1：详细说明", "优势2：详细说明", ...],
+        "weaknesses": ["不足1：详细说明", "不足2：详细说明", ...],
+        "assumptions": "论文的关键假设和适用条件",
+        "open_questions": "论文未解决的问题或未来研究方向"
+    }},
+
     "evaluation": {{
         "innovation_score": 1-10,
         "rigor_score": 1-10,
         "clarity_score": 1-10,
         "practicality_score": 1-10,
         "score_reasons": {{
-            "innovation": "创新性评分理由",
-            "rigor": "严谨性评分理由",
-            "clarity": "清晰度评分理由",
-            "practicality": "实用性评分理由"
+            "innovation": "创新性评分理由（具体说明）",
+            "rigor": "严谨性评分理由（具体说明）",
+            "clarity": "清晰度评分理由（具体说明）",
+            "practicality": "实用性评分理由（具体说明）"
         }}
     }},
-    "limitations": ["局限1", "局限2", ...],
-    "potential_applications": ["应用场景1", "应用场景2", ...],
-    "related_work_comparison": "与相关工作的对比分析",
-    "key_takeaways": ["核心要点1", "核心要点2", "核心要点3"]
+
+    "practical_value": {{
+        "applications": ["应用场景1：具体描述如何应用", "应用场景2：具体描述", ...],
+        "implementation_difficulty": "实现难度评估（低/中/高）及原因",
+        "prerequisites": "应用前提条件或依赖"
+    }},
+
+    "key_takeaways": [
+        "要点1：最重要的发现或贡献",
+        "要点2：技术上的关键创新",
+        "要点3：实际应用价值或影响"
+    ]
 }}
 ```
 
 注意：
-1. {"当前分析基于论文全文，请尽可能提供详细信息。" if has_full_text else "当前仅基于摘要，对于不确定的信息请标注[需全文验证]。"}
-2. 评分请基于客观证据，不要过度乐观或悲观。
-3. 请确保输出是有效的JSON格式。"""
+1. {"当前分析基于论文全文，请提供尽可能详细和深入的分析。" if has_full_text else "当前仅基于摘要，请基于摘要内容进行合理推断和分析，对于无法从摘要确定的具体数值或细节可以省略，但不要标注[需全文验证]。"}
+2. 评分请基于客观证据，给出具体理由。
+3. 详细分析部分是重点，要有深度和洞察，不要泛泛而谈。
+4. 如果某些信息无法从摘要获取，直接省略该字段或留空，不要猜测具体数值。
+5. 请确保输出是有效的JSON格式。"""
 
         response = await self.llm.generate(
             prompt=prompt,
@@ -210,18 +243,30 @@ class AnalystAgent(Agent):
         # 解析失败，返回基础结构
         return {
             "one_sentence_summary": response[:200] if response else "分析结果解析失败",
+            "detailed_analysis": {
+                "problem_background": "",
+                "core_contribution": "",
+                "technical_approach": response[:500] if response else "",
+                "key_insights": ""
+            },
             "methodology": {
                 "core_method": "见原始分析",
                 "key_components": [],
-                "innovation_points": [],
-                "technical_details": response[:500] if response else ""
+                "innovation_points": []
             },
             "experiments": {
                 "datasets": [],
                 "baselines": [],
                 "main_results": "",
                 "ablation_findings": "",
-                "has_code": False
+                "has_code": False,
+                "reproducibility": ""
+            },
+            "critical_analysis": {
+                "strengths": [],
+                "weaknesses": [],
+                "assumptions": "",
+                "open_questions": ""
             },
             "evaluation": {
                 "innovation_score": 5,
@@ -230,9 +275,11 @@ class AnalystAgent(Agent):
                 "practicality_score": 5,
                 "score_reasons": {}
             },
-            "limitations": [],
-            "potential_applications": [],
-            "related_work_comparison": "",
+            "practical_value": {
+                "applications": [],
+                "implementation_difficulty": "",
+                "prerequisites": ""
+            },
             "key_takeaways": [],
             "_parse_failed": True,
             "_raw_excerpt": response[:1000] if response else ""

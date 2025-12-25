@@ -22,7 +22,16 @@
       "Bash(claude:*)",
       "Bash(cd /d d:paperagent)",
       "Bash(find:*)",
-      "Bash(grep:*)"
+      "Bash(grep:*)",
+      "Bash(git commit:*)",
+      "Bash(git -C d:/paperagent status)",
+      "Bash(git -C d:/paperagent diff --stat)",
+      "Bash(git -C d:/paperagent log --oneline -5)",
+      "Bash(git -C d:/paperagent add src/agents/__init__.py src/agents/coordinator.py src/agents/director.py src/agents/editor.py src/services/__init__.py src/services/quality_gate.py tests/test_coordinator.py tests/test_quality_gate.py)",
+      "Bash(git -C d:/paperagent commit -m \"$\\(cat <<''EOF''\nrefactor: 实现Phase 1架构简化，统一质量门控服务\n\n## 主要更改\n\n### 新增\n- QualityGateService: 统一质量门控服务，包含G1-G4四个检查点\n  - G1 数据质量：完整性、去重\n  - G2 分析质量：置信度、关键字段、Critic触发\n  - G3 报告质量：多维度评分（准确性、连贯性、清晰度等）\n  - G4 发布审批：阈值检查、人工审核\n\n### 迁移\n- Director功能迁移到Coordinator:\n  - approve_report\\(\\): 报告审批\n  - handle_escalation\\(\\): 异常处理\n  - run_quality_gate\\(\\): 质量门控执行\n  - 工作流中的质量检查步骤\n\n### 废弃\n- DirectorAgent: 添加DeprecationWarning，功能已迁移到Coordinator\n- EditorAgent: 添加DeprecationWarning，功能已迁移到QualityGateService\n\n### 测试\n- 新增test_quality_gate.py: 25个测试用例\n- 新增test_coordinator.py: 24个测试用例\n- 全部52个测试通过\nEOF\n\\)\")",
+      "Bash(git -C d:/paperagent log --oneline -3)",
+      "Bash(git -C d:/paperagent status --short)",
+      "Bash(git -C d:/paperagent add -A)"
     ],
     "deny": []
   }

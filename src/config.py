@@ -29,10 +29,16 @@ class CrawlerConfig(BaseSettings):
     )
     arxiv_max_results: int = 100
     semantic_scholar_enabled: bool = True
+    semantic_scholar_api_key: str = ""  # 可选，用于更高的速率限制
     huggingface_enabled: bool = True
+    papers_with_code_enabled: bool = True
+    dblp_enabled: bool = True
+    openreview_enabled: bool = True
+    acl_anthology_enabled: bool = True
+    # 请求配置
     request_timeout: int = 30
-    request_delay: float = 1.0
-    max_retries: int = 3
+    request_delay: float = 1.0  # 请求间隔（秒）
+    max_retries: int = 3  # 最大重试次数
 
 
 class QualityConfig(BaseSettings):

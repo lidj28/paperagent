@@ -120,13 +120,21 @@ def _normalize_topic(topic: str) -> str:
     return topic_map.get(topic, topic.title() if len(topic) > 2 else "")
 
 
-def get_real_papers(limit: int = 20, filter_type: str = "all") -> list:
+def get_real_papers(limit: int = 20, offset: int = 0, filter_type: str = "all") -> list:
     """获取真实论文列表"""
     storage = get_storage()
     if storage:
-        papers = storage.get_papers(limit=limit, filter_type=filter_type)
+        papers = storage.get_papers(limit=limit, offset=offset, filter_type=filter_type)
         return [p.model_dump() for p in papers]
     return []
+
+
+def get_paper_count(filter_type: str = "all") -> int:
+    """获取论文总数"""
+    storage = get_storage()
+    if storage:
+        return storage.get_paper_count(filter_type)
+    return 0
 
 
 def get_real_paper(paper_id: str) -> Optional[dict]:
@@ -207,9 +215,24 @@ def _get_default_agents_status() -> list:
 
 # ==================== 后台任务 ====================
 
+def _get_obs():
+    """获取可观测性服务"""
+    try:
+        from src.services.observability import get_observability_service, EventType, LogLevel
+        return get_observability_service(), EventType, LogLevel
+    except ImportError:
+        return None, None, None
+
+
 async def do_crawl_task(task_id: str, source: str = "all", max_results: int = 20):
     """执行爬取任务（包含PDF下载）"""
     running_tasks[task_id] = {"status": "running", "progress": 0, "message": "正在爬取..."}
+
+    obs, EventType, LogLevel = _get_obs()
+    if obs:
+        obs.track_agent_start("crawler", "crawler")
+        obs.track_agent_state_change("crawler", "idle", "working")
+        obs.log(EventType.TASK_STARTED, f"开始爬取任务 (source={source})", source="crawler")
 
     try:
         from src.main import get_system
@@ -225,6 +248,9 @@ async def do_crawl_task(task_id: str, source: str = "all", max_results: int = 20
             count = storage.add_papers_from_crawl(papers)
             running_tasks[task_id]["progress"] = 30
             running_tasks[task_id]["message"] = f"已保存 {count} 篇论文，正在下载PDF..."
+
+            if obs:
+                obs.log(EventType.SYSTEM_INFO, f"已保存 {count} 篇论文到数据库", source="crawl_task")
 
             # 下载PDF并提取全文
             success_count = 0
@@ -269,6 +295,11 @@ async def do_crawl_task(task_id: str, source: str = "all", max_results: int = 20
                 "message": f"完成: {count} 篇论文, {success_count} PDF下载成功",
                 "result": {"papers_count": count, "pdf_success": success_count, "pdf_failed": failed_count}
             }
+
+            if obs:
+                obs.track_task_complete("crawler", task_id, True, (datetime.now() - datetime.now()).total_seconds() * 1000)
+                obs.track_agent_state_change("crawler", "working", "idle")
+                obs.log(EventType.TASK_COMPLETED, f"爬取完成: {count} 篇论文, {success_count} PDF", source="crawler")
         else:
             running_tasks[task_id] = {
                 "status": "completed",
@@ -276,6 +307,10 @@ async def do_crawl_task(task_id: str, source: str = "all", max_results: int = 20
                 "message": f"爬取了 {len(papers)} 篇论文",
                 "result": {"papers_count": len(papers)}
             }
+            if obs:
+                obs.track_task_complete("crawler", task_id, True, 0)
+                obs.track_agent_state_change("crawler", "working", "idle")
+                obs.log(EventType.TASK_COMPLETED, f"爬取完成: {len(papers)} 篇论文", source="crawler")
 
     except Exception as e:
         running_tasks[task_id] = {
@@ -284,11 +319,77 @@ async def do_crawl_task(task_id: str, source: str = "all", max_results: int = 20
             "message": f"爬取失败: {str(e)}",
             "error": str(e)
         }
+        if obs:
+            obs.track_task_complete("crawler", task_id, False, 0)
+            obs.track_agent_state_change("crawler", "working", "idle")
+            obs.log(EventType.TASK_FAILED, f"爬取失败: {str(e)}", source="crawler", level=LogLevel.ERROR)
+
+
+async def do_search_task(task_id: str, query: str, sources: list[str] | None = None, max_results: int = 20):
+    """执行搜索任务"""
+    running_tasks[task_id] = {"status": "running", "progress": 0, "message": f"正在搜索: {query}..."}
+
+    obs, EventType, LogLevel = _get_obs()
+    if obs:
+        obs.track_agent_start("crawler", "crawler")
+        obs.track_agent_state_change("crawler", "idle", "working")
+        obs.log(EventType.TASK_STARTED, f"开始搜索: {query}", source="crawler")
+
+    try:
+        from src.main import get_system
+        system = get_system()
+
+        running_tasks[task_id]["progress"] = 10
+        papers = await system.search_papers(query, sources, max_results)
+
+        # 保存到存储
+        storage = get_storage()
+        if storage and papers:
+            count = storage.add_papers_from_crawl(papers)
+            running_tasks[task_id] = {
+                "status": "completed",
+                "progress": 100,
+                "message": f"搜索完成: 找到 {count} 篇论文",
+                "result": {"papers_count": count, "query": query}
+            }
+            if obs:
+                obs.track_task_complete("crawler", task_id, True, 0)
+                obs.track_agent_state_change("crawler", "working", "idle")
+                obs.log(EventType.TASK_COMPLETED, f"搜索完成: 找到 {count} 篇论文", source="crawler")
+        else:
+            running_tasks[task_id] = {
+                "status": "completed",
+                "progress": 100,
+                "message": f"搜索完成: 找到 {len(papers)} 篇论文",
+                "result": {"papers_count": len(papers), "query": query}
+            }
+            if obs:
+                obs.track_task_complete("crawler", task_id, True, 0)
+                obs.track_agent_state_change("crawler", "working", "idle")
+                obs.log(EventType.TASK_COMPLETED, f"搜索完成: 找到 {len(papers)} 篇论文", source="crawler")
+
+    except Exception as e:
+        running_tasks[task_id] = {
+            "status": "failed",
+            "progress": 0,
+            "message": f"搜索失败: {str(e)}",
+            "error": str(e)
+        }
+        if obs:
+            obs.track_task_complete("crawler", task_id, False, 0)
+            obs.track_agent_state_change("crawler", "working", "idle")
+            obs.log(EventType.TASK_FAILED, f"搜索失败: {str(e)}", source="crawler", level=LogLevel.ERROR)
 
 
 async def do_analyze_task(task_id: str, paper_id: str):
     """执行分析任务 - 使用缓存的全文分析（不下载PDF）"""
     running_tasks[task_id] = {"status": "running", "progress": 0, "message": "正在分析..."}
+
+    obs, EventType, LogLevel = _get_obs()
+    if obs:
+        obs.track_agent_start("analyst", "analyst")
+        obs.track_agent_state_change("analyst", "idle", "working")
+        obs.log(EventType.AGENT_STARTED, f"开始分析论文: {paper_id}", source="analyst", data={"paper_id": paper_id})
 
     try:
         storage = get_storage()
@@ -299,6 +400,8 @@ async def do_analyze_task(task_id: str, paper_id: str):
                 "status": "failed",
                 "message": f"论文 {paper_id} 不存在"
             }
+            if obs:
+                obs.log(EventType.TASK_FAILED, f"论文不存在: {paper_id}", source="analyze_task", level=LogLevel.WARNING)
             return
 
         # 检查缓存状态
@@ -335,19 +438,84 @@ async def do_analyze_task(task_id: str, paper_id: str):
         # 使用 system.analyze_paper - 只使用缓存，不下载PDF
         result = await system.analyze_paper(paper, depth="standard")
 
-        score = result.get("critic", {}).get("confidence", 0.5) * 10
-        recommendation = "must_read" if score >= 8 else "recommended" if score >= 6 else "optional"
+        # 从分析结果中提取详细信息
+        analyst_result = result.get("analyst", {})
+        structured = analyst_result.get("structured", {})
+        evaluation = structured.get("evaluation", {})
+
+        # 计算综合评分
+        innovation = evaluation.get("innovation_score", 5)
+        rigor = evaluation.get("rigor_score", 5)
+        clarity = evaluation.get("clarity_score", 5)
+        practicality = evaluation.get("practicality_score", 5)
+        avg_score = (innovation + rigor + clarity + practicality) / 4
+
+        # 使用 critic 的置信度作为参考
+        critic_confidence = result.get("critic", {}).get("confidence", 0.5)
+        final_score = round(avg_score * 0.7 + critic_confidence * 10 * 0.3, 1)
+
+        recommendation = "must_read" if final_score >= 7.5 else "recommended" if final_score >= 5.5 else "optional"
+
+        # 构建详细分析结果
+        critic_data = result.get("critic", {})
+        critic_review_text = critic_data.get("review", "")
+        # 如果 review 是字典，转为空字符串（避免显示原始字典）
+        if isinstance(critic_review_text, dict):
+            critic_review_text = ""
+
+        detailed_analysis = {
+            "one_sentence_summary": structured.get("one_sentence_summary", ""),
+            # 新增：详细分析
+            "detailed_analysis": structured.get("detailed_analysis", {}),
+            # 方法论
+            "methodology": structured.get("methodology", {}),
+            # 实验
+            "experiments": structured.get("experiments", {}),
+            # 批判性分析
+            "critical_analysis": structured.get("critical_analysis", {}),
+            # 评分
+            "evaluation": evaluation,
+            # 实用价值
+            "practical_value": structured.get("practical_value", {}),
+            # 向后兼容字段
+            "limitations": structured.get("limitations", structured.get("critical_analysis", {}).get("weaknesses", [])),
+            "potential_applications": structured.get("potential_applications", structured.get("practical_value", {}).get("applications", [])),
+            "key_takeaways": structured.get("key_takeaways", []),
+            "related_work_comparison": structured.get("related_work_comparison", ""),
+            "critic_review": critic_review_text,
+            "based_on_full_text": result.get("has_full_text", False),
+            "analyzed_at": datetime.now().isoformat(),
+        }
+
+        # 保存分析结果到数据库
+        if storage:
+            storage.update_paper_analysis(
+                paper_id=paper_id,
+                analysis=detailed_analysis,
+                score=final_score,
+                recommendation=recommendation,
+            )
 
         running_tasks[task_id] = {
             "status": "completed",
             "progress": 100,
-            "message": f"分析完成 (评分: {score:.1f})",
+            "message": f"分析完成 (评分: {final_score:.1f}/10)",
             "result": {
-                "score": score,
+                "score": final_score,
                 "recommendation": recommendation,
-                "used_fulltext": result.get("has_full_text", False)
+                "used_fulltext": result.get("has_full_text", False),
+                "summary": structured.get("one_sentence_summary", "")[:200],
+                "key_takeaways": structured.get("key_takeaways", [])[:3],
+                "innovation_score": innovation,
+                "practicality_score": practicality,
             }
         }
+
+        if obs:
+            obs.track_task_complete("analyst", task_id, True, 0)
+            obs.track_agent_state_change("analyst", "working", "idle")
+            summary_text = structured.get("one_sentence_summary", "")[:60]
+            obs.log(EventType.AGENT_COMPLETED, f"分析完成: {paper_data.title[:40]}... [{recommendation}] {summary_text}", source="analyst", data={"score": final_score, "recommendation": recommendation})
 
     except Exception as e:
         import traceback
@@ -358,11 +526,21 @@ async def do_analyze_task(task_id: str, paper_id: str):
             "error": str(e),
             "trace": error_trace
         }
+        if obs:
+            obs.track_task_complete("analyst", task_id, False, 0)
+            obs.track_agent_state_change("analyst", "working", "idle")
+            obs.log(EventType.TASK_FAILED, f"分析失败: {str(e)}", source="analyst", level=LogLevel.ERROR)
 
 
 async def do_generate_report(task_id: str, report_type: str = "daily"):
     """生成报告任务"""
     running_tasks[task_id] = {"status": "running", "progress": 0, "message": "正在生成报告..."}
+
+    obs, EventType, LogLevel = _get_obs()
+    if obs:
+        obs.track_agent_start("reporter", "reporter")
+        obs.track_agent_state_change("reporter", "idle", "working")
+        obs.log(EventType.TASK_STARTED, f"开始生成{report_type}报告", source="reporter")
 
     try:
         storage = get_storage()
@@ -373,6 +551,9 @@ async def do_generate_report(task_id: str, report_type: str = "daily"):
                 "status": "failed",
                 "message": "没有可用的论文数据"
             }
+            if obs:
+                obs.track_agent_state_change("reporter", "working", "idle")
+                obs.log(EventType.TASK_FAILED, "没有可用的论文数据", source="reporter", level=LogLevel.WARNING)
             return
 
         from src.main import get_system
@@ -424,12 +605,21 @@ async def do_generate_report(task_id: str, report_type: str = "daily"):
             "result": {"report_type": report_type, "paper_count": len(papers)}
         }
 
+        if obs:
+            obs.track_task_complete("reporter", task_id, True, 0)
+            obs.track_agent_state_change("reporter", "working", "idle")
+            obs.log(EventType.TASK_COMPLETED, f"{report_type}报告生成完成，包含 {len(papers)} 篇论文", source="reporter")
+
     except Exception as e:
         running_tasks[task_id] = {
             "status": "failed",
             "message": f"生成失败: {str(e)}",
             "error": str(e)
         }
+        if obs:
+            obs.track_task_complete("reporter", task_id, False, 0)
+            obs.track_agent_state_change("reporter", "working", "idle")
+            obs.log(EventType.TASK_FAILED, f"报告生成失败: {str(e)}", source="reporter", level=LogLevel.ERROR)
 
 
 # ==================== 页面路由 ====================
@@ -458,28 +648,65 @@ async def papers_list(
     page: int = Query(1, ge=1),
     filter: str = Query("all"),
     search: str = Query(""),
+    source: str = Query(""),
+    sort: str = Query("date"),
 ):
     """论文列表页"""
-    papers = get_real_papers(limit=20, filter_type=filter)
+    per_page = 20
+    offset = (page - 1) * per_page
+
+    # 获取论文总数和当前页论文
+    total_count = get_paper_count(filter_type=filter)
+    papers = get_real_papers(limit=per_page, offset=offset, filter_type=filter)
+
+    # 来源过滤
+    if source:
+        papers = [p for p in papers if p.get("source", "").lower() == source.lower()]
 
     # 搜索过滤
     if search:
         search_lower = search.lower()
         papers = [p for p in papers if search_lower in p.get("title", "").lower()]
 
+    # 计算分页信息
+    total_pages = max(1, (total_count + per_page - 1) // per_page)
+
     return templates.TemplateResponse("papers.html", {
         "request": request,
         "page": "papers",
         "papers": papers,
         "current_page": page,
+        "total_pages": total_pages,
+        "total_count": total_count,
         "filter": filter,
         "search": search,
+        "source": source,
+        "sort": sort,
     })
 
 
 @app.get("/papers/{paper_id}", response_class=HTMLResponse)
 async def paper_detail(request: Request, paper_id: str):
     """论文详情页"""
+
+    def _extract_critic_review(review_data) -> str:
+        """从critic_review数据中提取有效的评审文本"""
+        if not review_data:
+            return ""
+        if isinstance(review_data, str):
+            # 如果是字符串且看起来像JSON/dict，返回空
+            if review_data.strip().startswith('{'):
+                return ""
+            return review_data
+        if isinstance(review_data, dict):
+            # 如果是字典，尝试提取有意义的文本
+            # 优先使用 review 或 summary 字段
+            for key in ['review', 'summary', 'conclusion', 'overall']:
+                if key in review_data and isinstance(review_data[key], str):
+                    return review_data[key]
+            return ""
+        return ""
+
     paper = get_real_paper(paper_id)
 
     if not paper:
@@ -488,24 +715,130 @@ async def paper_detail(request: Request, paper_id: str):
     # 获取原始分析结果
     raw_analysis = paper.get("analysis") or {}
 
-    # 转换为模板期望的格式
-    analysis = {
-        "summary": raw_analysis.get("reader", {}).get("summary", "该论文尚未分析，请点击下方按钮开始分析。"),
-        "key_innovations": [],  # 可从 analyst 提取
-        "methodology": raw_analysis.get("analyst", {}).get("analysis", ""),
-        "experiments": {
-            "datasets": [],
-            "baselines": [],
-            "results": ""
-        },
-        "critic_review": {
-            "strengths": [],
-            "weaknesses": [],
-            "score": raw_analysis.get("critic", {}).get("confidence", 0) * 10,
-            "review": raw_analysis.get("critic", {}).get("review", "")
-        },
-        "has_full_text": raw_analysis.get("has_full_text", False),
-    }
+    # 检查是否是新格式的分析结果（直接存储的详细分析）
+    if "one_sentence_summary" in raw_analysis:
+        # 新格式：直接使用存储的详细分析
+        methodology = raw_analysis.get("methodology", {})
+        experiments = raw_analysis.get("experiments", {})
+        evaluation = raw_analysis.get("evaluation", {})
+        detailed = raw_analysis.get("detailed_analysis", {})
+        critical = raw_analysis.get("critical_analysis", {})
+        practical = raw_analysis.get("practical_value", {})
+
+        analysis = {
+            "summary": raw_analysis.get("one_sentence_summary", "该论文尚未分析，请点击下方按钮开始分析。"),
+            # 详细分析（新增）
+            "detailed_analysis": {
+                "problem_background": detailed.get("problem_background", ""),
+                "core_contribution": detailed.get("core_contribution", ""),
+                "technical_approach": detailed.get("technical_approach", ""),
+                "key_insights": detailed.get("key_insights", ""),
+            },
+            # 方法论
+            "key_innovations": methodology.get("innovation_points", []),
+            "methodology": methodology.get("technical_details", ""),
+            "core_method": methodology.get("core_method", ""),
+            "key_components": methodology.get("key_components", []),
+            # 实验
+            "experiments": {
+                "datasets": experiments.get("datasets", []),
+                "baselines": experiments.get("baselines", []),
+                "results": experiments.get("main_results", ""),
+                "ablation": experiments.get("ablation_findings", ""),
+                "has_code": experiments.get("has_code", False),
+                "reproducibility": experiments.get("reproducibility", ""),
+            },
+            # 批判性分析（新增）
+            "critical_analysis": {
+                "strengths": critical.get("strengths", []),
+                "weaknesses": critical.get("weaknesses", []),
+                "assumptions": critical.get("assumptions", ""),
+                "open_questions": critical.get("open_questions", ""),
+            },
+            # 评分
+            "evaluation": {
+                "innovation_score": evaluation.get("innovation_score", 0),
+                "rigor_score": evaluation.get("rigor_score", 0),
+                "clarity_score": evaluation.get("clarity_score", 0),
+                "practicality_score": evaluation.get("practicality_score", 0),
+                "score_reasons": evaluation.get("score_reasons", {}),
+            },
+            # 实用价值（新增）
+            "practical_value": {
+                "applications": practical.get("applications", []),
+                "implementation_difficulty": practical.get("implementation_difficulty", ""),
+                "prerequisites": practical.get("prerequisites", ""),
+            },
+            # 向后兼容
+            "limitations": raw_analysis.get("limitations", critical.get("weaknesses", [])),
+            "potential_applications": raw_analysis.get("potential_applications", practical.get("applications", [])),
+            "key_takeaways": raw_analysis.get("key_takeaways", []),
+            "related_work_comparison": raw_analysis.get("related_work_comparison", ""),
+            "critic_review": {
+                "strengths": critical.get("strengths", []),
+                "weaknesses": critical.get("weaknesses", raw_analysis.get("limitations", [])),
+                "score": paper.get("score", 0),
+                "review": _extract_critic_review(raw_analysis.get("critic_review", ""))
+            },
+            "has_full_text": raw_analysis.get("based_on_full_text", False),
+            "analyzed_at": raw_analysis.get("analyzed_at", ""),
+        }
+    else:
+        # 旧格式：从 reader/analyst/critic 结构提取
+        analysis = {
+            "summary": raw_analysis.get("reader", {}).get("summary", "该论文尚未分析，请点击下方按钮开始分析。"),
+            # 详细分析（空）
+            "detailed_analysis": {
+                "problem_background": "",
+                "core_contribution": "",
+                "technical_approach": "",
+                "key_insights": "",
+            },
+            "key_innovations": [],
+            "methodology": raw_analysis.get("analyst", {}).get("analysis", ""),
+            "core_method": "",
+            "key_components": [],
+            "experiments": {
+                "datasets": [],
+                "baselines": [],
+                "results": "",
+                "ablation": "",
+                "has_code": False,
+                "reproducibility": "",
+            },
+            # 批判性分析（空）
+            "critical_analysis": {
+                "strengths": [],
+                "weaknesses": [],
+                "assumptions": "",
+                "open_questions": "",
+            },
+            "evaluation": {
+                "innovation_score": 0,
+                "rigor_score": 0,
+                "clarity_score": 0,
+                "practicality_score": 0,
+                "score_reasons": {},
+            },
+            # 实用价值（空）
+            "practical_value": {
+                "applications": [],
+                "implementation_difficulty": "",
+                "prerequisites": "",
+            },
+            "limitations": [],
+            "potential_applications": [],
+            "key_takeaways": [],
+            "related_work_comparison": "",
+            "critic_review": {
+                "strengths": [],
+                "weaknesses": [],
+                "score": raw_analysis.get("critic", {}).get("confidence", 0) * 10,
+                "review": raw_analysis.get("critic", {}).get("review", "")
+            },
+            "has_full_text": raw_analysis.get("has_full_text", False),
+            "analyzed_at": "",
+        }
 
     return templates.TemplateResponse("paper_detail.html", {
         "request": request,
@@ -599,10 +932,139 @@ async def api_papers(
 
 @app.post("/api/crawl")
 async def api_start_crawl(background_tasks: BackgroundTasks, source: str = "all", max_results: int = 20):
-    """触发爬取API"""
+    """触发爬取API
+
+    Args:
+        source: 数据源，可选值：all, arxiv, semantic_scholar, huggingface, papers_with_code, dblp
+        max_results: 每个源的最大获取数量
+    """
     task_id = str(uuid.uuid4())[:8]
     background_tasks.add_task(do_crawl_task, task_id, source, max_results)
     return {"status": "started", "task_id": task_id, "message": "开始爬取论文..."}
+
+
+@app.get("/api/sources")
+async def api_get_sources():
+    """获取可用的数据源列表"""
+    try:
+        from src.main import get_system
+        system = get_system()
+        sources = system.get_available_sources()
+        return {
+            "sources": sources,
+            "default_sources": ["arxiv", "semantic_scholar", "huggingface"],
+        }
+    except Exception as e:
+        # 返回默认数据源列表
+        return {
+            "sources": [
+                {"name": "arxiv", "display_name": "arXiv", "is_available": True},
+                {"name": "semantic_scholar", "display_name": "Semantic Scholar", "is_available": True},
+                {"name": "huggingface", "display_name": "HuggingFace Papers", "is_available": True},
+                {"name": "papers_with_code", "display_name": "Papers With Code", "is_available": True},
+                {"name": "dblp", "display_name": "DBLP", "is_available": True},
+                {"name": "openreview", "display_name": "OpenReview", "is_available": True},
+                {"name": "acl_anthology", "display_name": "ACL Anthology", "is_available": True},
+            ],
+            "default_sources": ["arxiv", "semantic_scholar", "huggingface"],
+            "error": str(e),
+        }
+
+
+@app.get("/api/crawler/status")
+async def api_crawler_status():
+    """获取爬虫详细状态"""
+    try:
+        from src.agents.crawler import create_default_crawler
+        crawler = create_default_crawler()
+
+        # 获取所有适配器状态
+        adapters_status = []
+        for name in crawler.available_sources:
+            adapter = crawler.get_adapter(name)
+            if adapter:
+                adapters_status.append({
+                    "name": name,
+                    "display_name": getattr(adapter, "display_name", name),
+                    "is_available": getattr(adapter, "is_available", True),
+                })
+
+        # 获取采集统计
+        stats = crawler.get_fetch_stats()
+
+        return {
+            "adapters": adapters_status,
+            "stats": stats,
+            "config": {
+                "parallel_fetch": crawler.crawler_config.parallel_fetch,
+                "dedup_by_title": crawler.crawler_config.dedup_by_title,
+                "default_limit": crawler.crawler_config.default_limit,
+            }
+        }
+    except Exception as e:
+        return {"error": str(e), "adapters": [], "stats": {}}
+
+
+@app.get("/api/crawler/cache")
+async def api_crawler_cache():
+    """获取爬虫缓存状态"""
+    try:
+        from src.services.cache import get_crawler_cache
+        cache = get_crawler_cache()
+        return cache.get_stats()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.post("/api/crawler/cache/clear")
+async def api_clear_crawler_cache(source: Optional[str] = None):
+    """清除爬虫缓存
+
+    Args:
+        source: 只清除指定数据源的缓存，None 清除全部
+    """
+    try:
+        from src.services.cache import get_crawler_cache
+        cache = get_crawler_cache()
+        count = cache.clear(source)
+        return {"success": True, "cleared": count, "source": source or "all"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/crawler/cache/cleanup")
+async def api_cleanup_cache():
+    """清理过期缓存"""
+    try:
+        from src.services.cache import get_crawler_cache
+        cache = get_crawler_cache()
+        count = cache.cleanup_expired()
+        return {"success": True, "cleaned": count}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/search")
+async def api_search_papers(
+    background_tasks: BackgroundTasks,
+    query: str,
+    sources: str = "all",
+    max_results: int = 20
+):
+    """搜索论文API
+
+    Args:
+        query: 搜索关键词
+        sources: 逗号分隔的数据源列表，或 "all"
+        max_results: 每个源的最大获取数量
+    """
+    task_id = str(uuid.uuid4())[:8]
+
+    # 解析 sources
+    source_list = None if sources == "all" else [s.strip() for s in sources.split(",")]
+
+    background_tasks.add_task(do_search_task, task_id, query, source_list, max_results)
+    return {"status": "started", "task_id": task_id, "query": query, "message": "开始搜索论文..."}
 
 
 @app.post("/api/analyze/{paper_id}")
@@ -960,6 +1422,421 @@ async def api_scheduler_logs(task_id: Optional[str] = None, limit: int = 50):
     scheduler = get_scheduler()
     logs = scheduler.get_execution_logs(task_id, limit)
     return {"logs": [log.model_dump() for log in logs]}
+
+
+# ==================== 可观测性API ====================
+
+@app.get("/api/observability/dashboard")
+async def api_observability_dashboard():
+    """获取可观测性仪表盘数据"""
+    try:
+        from src.services.observability import get_observability_service
+        obs = get_observability_service()
+        return obs.get_dashboard_data()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.get("/api/observability/logs")
+async def api_observability_logs(
+    limit: int = Query(100, ge=1, le=500),
+    level: Optional[str] = Query(None),
+    event_type: Optional[str] = Query(None),
+    source: Optional[str] = Query(None),
+    since: Optional[str] = Query(None),
+):
+    """获取系统日志"""
+    try:
+        from src.services.observability import get_observability_service, LogLevel, EventType
+        obs = get_observability_service()
+
+        log_level = LogLevel(level) if level else None
+        log_event_type = EventType(event_type) if event_type else None
+
+        logs = obs.get_logs(
+            limit=limit,
+            level=log_level,
+            event_type=log_event_type,
+            source=source,
+            since=since,
+        )
+        return {"logs": [l.model_dump() for l in logs]}
+    except Exception as e:
+        return {"error": str(e), "logs": []}
+
+
+@app.get("/api/observability/agents")
+async def api_observability_agents(agent_id: Optional[str] = Query(None)):
+    """获取Agent指标"""
+    try:
+        from src.services.observability import get_observability_service
+        obs = get_observability_service()
+        return {"agents": obs.get_agent_metrics(agent_id)}
+    except Exception as e:
+        return {"error": str(e), "agents": []}
+
+
+@app.get("/api/observability/workflows")
+async def api_observability_workflows(
+    active_only: bool = Query(False),
+    limit: int = Query(20, ge=1, le=100),
+):
+    """获取工作流追踪"""
+    try:
+        from src.services.observability import get_observability_service
+        obs = get_observability_service()
+
+        if active_only:
+            return {"workflows": obs.get_active_workflows()}
+        else:
+            return {"workflows": obs.get_workflow_history(limit)}
+    except Exception as e:
+        return {"error": str(e), "workflows": []}
+
+
+@app.get("/api/observability/workflow/{execution_id}")
+async def api_observability_workflow_detail(execution_id: str):
+    """获取单个工作流追踪详情"""
+    try:
+        from src.services.observability import get_observability_service
+        obs = get_observability_service()
+        trace = obs.get_workflow_trace(execution_id)
+        if trace:
+            return {"workflow": trace}
+        raise HTTPException(status_code=404, detail="Workflow trace not found")
+    except HTTPException:
+        raise
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.get("/api/observability/quality")
+async def api_observability_quality():
+    """获取质量指标"""
+    try:
+        from src.services.observability import get_observability_service
+        obs = get_observability_service()
+        return obs.get_quality_metrics()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.get("/api/observability/system")
+async def api_observability_system():
+    """获取系统指标"""
+    try:
+        from src.services.observability import get_observability_service
+        obs = get_observability_service()
+        return obs.get_system_metrics()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+# ==================== WebSocket 实时推送 ====================
+
+# WebSocket 连接管理
+class ConnectionManager:
+    def __init__(self):
+        self.active_connections: list = []
+        self._callbacks: dict = {}  # websocket -> callback 映射
+
+    async def connect(self, websocket):
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+        # 创建回调并注册到可观测性服务
+        try:
+            from src.services.observability import get_observability_service
+            obs = get_observability_service()
+
+            # 创建异步安全的回调
+            async def send_callback(event):
+                if websocket in self.active_connections:
+                    try:
+                        import json
+                        await websocket.send_text(json.dumps(event))
+                    except Exception:
+                        # 发送失败，移除连接
+                        self.disconnect(websocket)
+
+            # 包装为同步回调
+            def callback_wrapper(event):
+                import asyncio
+                if websocket in self.active_connections:
+                    try:
+                        asyncio.create_task(send_callback(event))
+                    except Exception:
+                        pass
+
+            self._callbacks[websocket] = callback_wrapper
+            obs.subscribe(callback_wrapper)
+        except Exception:
+            pass
+
+    def disconnect(self, websocket):
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+
+        # 取消订阅
+        if websocket in self._callbacks:
+            try:
+                from src.services.observability import get_observability_service
+                obs = get_observability_service()
+                obs.unsubscribe(self._callbacks[websocket])
+            except Exception:
+                pass
+            del self._callbacks[websocket]
+
+    async def broadcast(self, message: dict):
+        import json
+        disconnected = []
+        for connection in self.active_connections:
+            try:
+                await connection.send_text(json.dumps(message))
+            except Exception:
+                disconnected.append(connection)
+
+        # 清理断开的连接
+        for conn in disconnected:
+            self.disconnect(conn)
+
+
+ws_manager = ConnectionManager()
+
+
+try:
+    from fastapi import WebSocket, WebSocketDisconnect
+
+    @app.websocket("/ws/observability")
+    async def websocket_observability(websocket: WebSocket):
+        """WebSocket 实时可观测性数据推送"""
+        await ws_manager.connect(websocket)
+        try:
+            while True:
+                # 保持连接，等待客户端消息（如心跳）
+                data = await websocket.receive_text()
+                if data == "ping":
+                    await websocket.send_text("pong")
+        except WebSocketDisconnect:
+            ws_manager.disconnect(websocket)
+        except Exception:
+            ws_manager.disconnect(websocket)
+except ImportError:
+    pass  # WebSocket 支持可选
+
+
+# ==================== 可观测性页面 ====================
+
+@app.get("/monitor", response_class=HTMLResponse)
+async def monitor_page(request: Request):
+    """可观测性监控页面"""
+    try:
+        from src.services.observability import get_observability_service
+        obs = get_observability_service()
+        dashboard_data = obs.get_dashboard_data()
+    except Exception:
+        dashboard_data = {
+            "system": {},
+            "quality": {},
+            "agents": [],
+            "active_workflows": [],
+            "recent_logs": [],
+        }
+
+    return templates.TemplateResponse("monitor.html", {
+        "request": request,
+        "page": "monitor",
+        "dashboard": dashboard_data,
+    })
+
+
+# ==================== 爬虫监控 ====================
+
+@app.get("/crawler", response_class=HTMLResponse)
+async def crawler_page(request: Request):
+    """爬虫监控页面"""
+    try:
+        from src.agents.crawler import create_default_crawler
+        crawler = create_default_crawler()
+        sources = []
+        for name, adapter in crawler.adapters.items():
+            sources.append({
+                "name": name,
+                "display_name": adapter.display_name,
+                "available": adapter.is_available,
+            })
+        stats = crawler.get_fetch_stats()
+    except Exception as e:
+        sources = []
+        stats = {"error": str(e)}
+
+    return templates.TemplateResponse("crawler.html", {
+        "request": request,
+        "page": "crawler",
+        "sources": sources,
+        "stats": stats,
+    })
+
+
+@app.get("/api/crawler/status")
+async def crawler_status():
+    """获取爬虫状态"""
+    try:
+        from src.agents.crawler import create_default_crawler
+        crawler = create_default_crawler()
+
+        sources = []
+        for name, adapter in crawler.adapters.items():
+            source_info = {
+                "name": name,
+                "display_name": adapter.display_name,
+                "available": adapter.is_available,
+            }
+            # 获取适配器统计（如果支持）
+            if hasattr(adapter, 'get_stats'):
+                source_info["stats"] = adapter.get_stats()
+            sources.append(source_info)
+
+        return {
+            "success": True,
+            "sources": sources,
+            "stats": crawler.get_fetch_stats(),
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/crawler/fetch")
+async def trigger_crawler_fetch(
+    background_tasks: BackgroundTasks,
+    sources: list[str] | None = None,
+    limit: int = 50,
+):
+    """手动触发爬取"""
+    task_id = f"fetch_{uuid.uuid4().hex[:8]}"
+
+    async def do_fetch():
+        running_tasks[task_id] = {"status": "running", "progress": 0, "message": "开始爬取..."}
+        try:
+            from src.agents.crawler import create_default_crawler
+            crawler = create_default_crawler()
+
+            running_tasks[task_id]["progress"] = 10
+            papers = await crawler.fetch_latest(sources=sources, limit=limit)
+
+            running_tasks[task_id]["progress"] = 50
+            running_tasks[task_id]["message"] = f"获取到 {len(papers)} 篇论文，正在保存..."
+
+            # 保存到数据库
+            storage = get_storage()
+            saved_count = 0
+            if storage:
+                saved_count = storage.add_papers_from_crawl(papers)
+
+            running_tasks[task_id] = {
+                "status": "completed",
+                "progress": 100,
+                "message": f"完成：获取 {len(papers)} 篇，保存 {saved_count} 篇",
+                "result": {
+                    "fetched": len(papers),
+                    "saved": saved_count,
+                    "sources": sources or "all",
+                }
+            }
+        except Exception as e:
+            running_tasks[task_id] = {
+                "status": "failed",
+                "progress": 0,
+                "message": f"爬取失败: {str(e)}",
+                "error": str(e),
+            }
+
+    background_tasks.add_task(do_fetch)
+    return {"task_id": task_id, "status": "started"}
+
+
+@app.post("/api/crawler/search")
+async def trigger_crawler_search(
+    background_tasks: BackgroundTasks,
+    query: str,
+    sources: list[str] | None = None,
+    limit: int = 50,
+):
+    """触发搜索"""
+    task_id = f"search_{uuid.uuid4().hex[:8]}"
+
+    async def do_search():
+        running_tasks[task_id] = {"status": "running", "progress": 0, "message": f"搜索: {query}..."}
+        try:
+            from src.agents.crawler import create_default_crawler
+            crawler = create_default_crawler()
+
+            running_tasks[task_id]["progress"] = 10
+            papers = await crawler.fetch(query=query, sources=sources, limit=limit)
+
+            running_tasks[task_id]["progress"] = 50
+
+            # 保存到数据库
+            storage = get_storage()
+            saved_count = 0
+            if storage:
+                saved_count = storage.add_papers_from_crawl(papers)
+
+            running_tasks[task_id] = {
+                "status": "completed",
+                "progress": 100,
+                "message": f"完成：找到 {len(papers)} 篇，保存 {saved_count} 篇",
+                "result": {
+                    "query": query,
+                    "fetched": len(papers),
+                    "saved": saved_count,
+                }
+            }
+        except Exception as e:
+            running_tasks[task_id] = {
+                "status": "failed",
+                "progress": 0,
+                "message": f"搜索失败: {str(e)}",
+                "error": str(e),
+            }
+
+    background_tasks.add_task(do_search)
+    return {"task_id": task_id, "status": "started"}
+
+
+@app.get("/api/crawler/cache/stats")
+async def crawler_cache_stats():
+    """获取缓存统计"""
+    try:
+        from src.services.cache import get_crawler_cache
+        cache = get_crawler_cache()
+        return {"success": True, "stats": cache.get_stats()}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/crawler/cache/clear")
+async def clear_crawler_cache(source: str | None = None):
+    """清除缓存"""
+    try:
+        from src.services.cache import get_crawler_cache
+        cache = get_crawler_cache()
+        count = cache.clear(source)
+        return {"success": True, "cleared": count}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@app.post("/api/crawler/cache/cleanup")
+async def cleanup_crawler_cache():
+    """清理过期缓存"""
+    try:
+        from src.services.cache import get_crawler_cache
+        cache = get_crawler_cache()
+        count = cache.cleanup_expired()
+        return {"success": True, "cleaned": count}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 
 # ==================== 启动入口 ====================
