@@ -6,10 +6,21 @@ Crawler Cache Service
 import json
 import hashlib
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 from typing import Any
 
 from src.config import get_settings
+
+
+class DateTimeEncoder(json.JSONEncoder):
+    """自定义 JSON 编码器，处理 datetime 对象"""
+
+    def default(self, obj):
+        if isinstance(obj, datetime):
+            return obj.isoformat()
+        elif isinstance(obj, date):
+            return obj.isoformat()
+        return super().default(obj)
 
 
 class CrawlerCache:
@@ -134,7 +145,7 @@ class CrawlerCache:
 
         try:
             path.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2),
+                json.dumps(data, ensure_ascii=False, indent=2, cls=DateTimeEncoder),
                 encoding="utf-8"
             )
         except OSError:

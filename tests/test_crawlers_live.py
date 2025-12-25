@@ -300,15 +300,16 @@ class TestUnifiedCrawler:
     @pytest.mark.asyncio
     async def test_crawler_with_multiple_sources(self):
         """测试统一 Crawler 从多个源获取论文"""
-        from src.agents.crawler import Crawler
+        from src.agents.crawler import create_default_crawler
 
-        crawler = Crawler()
+        crawler = create_default_crawler()
 
         print(f"\n=== Unified Crawler ===")
         print(f"已注册的数据源: {list(crawler.adapters.keys())}")
+        print(f"可用数据源: {crawler.available_sources}")
 
-        # 测试 fetch_all
-        papers = await crawler.fetch_all(max_per_source=3)
+        # 测试 fetch_latest
+        papers = await crawler.fetch_latest(limit=3)
 
         print(f"总获取论文数: {len(papers)}")
 
