@@ -1,9 +1,27 @@
-"""Director Agent - 总监，负责全局决策与资源调配"""
+"""Director Agent - 总监，负责全局决策与资源调配
+
+.. deprecated::
+    DirectorAgent 已废弃。其功能已迁移到 Coordinator：
+    - 报告审批: Coordinator.approve_report()
+    - 异常处理: Coordinator.handle_escalation()
+    - 任务优先级: Coordinator.assign_task() 的 priority 参数
+
+    请使用 Coordinator 代替本类。
+"""
+import warnings
 from datetime import datetime
 from typing import Any, Optional
 
 from src.agents.base import Agent, AgentConfig, AgentRole, AgentState
 from src.models.message import Task, TaskStatus
+
+# 发出废弃警告
+warnings.warn(
+    "DirectorAgent 已废弃，功能已迁移到 Coordinator。"
+    "请改用 Coordinator.approve_report() 和 Coordinator.handle_escalation()。",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 
 class DirectorAgent(Agent):

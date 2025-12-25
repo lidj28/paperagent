@@ -1,4 +1,12 @@
-"""Coordinator Agent - 协调者，负责任务调度和Agent管理（增强版）"""
+"""Coordinator Agent - 协调者，负责任务调度和Agent管理（v2.0）
+
+合并了原 Director 的功能：
+- 报告审批
+- 任务优先级排序
+- 资源分配
+- 异常处理
+- 质量抽检
+"""
 import asyncio
 from datetime import datetime
 from typing import Any, Optional, Callable
@@ -42,7 +50,7 @@ class WorkflowStep:
 
 class Coordinator(Agent):
     """
-    Coordinator Agent - 系统协调中心（增强版）
+    Coordinator Agent - 系统协调中心（v2.0）
 
     职责：
     1. 管理所有Agent的生命周期
@@ -52,6 +60,9 @@ class Coordinator(Agent):
     5. 处理错误和异常
     6. 协调Discussion/Review/Voting协作模式
     7. 智能任务分解和并行执行
+    8. 报告审批（原Director功能）
+    9. 任务优先级管理（原Director功能）
+    10. 质量门控调度
     """
 
     def __init__(self, config: Optional[AgentConfig] = None):
@@ -73,6 +84,23 @@ class Coordinator(Agent):
         # 工作流定义
         self._workflows: dict[str, list[WorkflowStep]] = self._define_workflows()
 
+        # 原 Director 的状态（合并）
+        self._pending_approvals: list[dict] = []
+        self._decisions_made: list[dict] = []
+
+        # 质量门控服务（延迟加载）
+        self._quality_gate = None
+
+    def _get_quality_gate(self):
+        """获取质量门控服务（延迟加载）"""
+        if self._quality_gate is None:
+            try:
+                from src.services.quality_gate import get_quality_gate_service
+                self._quality_gate = get_quality_gate_service()
+            except ImportError:
+                pass
+        return self._quality_gate
+
     @property
     def system_prompt(self) -> str:
         return """你是PaperAgent系统的协调者(Coordinator)。
@@ -84,16 +112,20 @@ class Coordinator(Agent):
 4. 协调Agent之间的协作
 5. 汇总结果返回给用户
 6. 管理Discussion/Review/Voting协作模式
+7. 报告审批和发布决策
+8. 任务优先级管理和资源分配
+9. 质量门控调度
 
 原则：
 - 确保任务分配合理，发挥每个Agent的专长
-- 质量优先：重要结果需要经过Critic审核
+- 质量优先：重要结果需要经过质量门控检查
 - 及时响应：异常情况快速处理
 - 并行执行：无依赖的任务并行处理以提高效率
+- 审慎决策：重要报告需审批后发布
 """
 
     def _define_workflows(self) -> dict[str, list[WorkflowStep]]:
-        """定义标准工作流"""
+        """定义标准工作流（v2.0 - 使用质量门控替代 Director/Editor）"""
         return {
             # 论文分析工作流
             "paper_analysis": [
@@ -113,24 +145,23 @@ class Coordinator(Agent):
                 WorkflowStep("evaluate", AgentRole.EVALUATOR, "final_evaluation", ["synthesize"]),
             ],
 
-            # 报告生成工作流
+            # 报告生成工作流（v2.0 - 移除 EDITOR/DIRECTOR，使用质量门控）
             "report_generation": [
                 WorkflowStep("write", AgentRole.WRITER, "generate_report"),
-                WorkflowStep("edit", AgentRole.EDITOR, "review_report", ["write"]),
-                WorkflowStep("approve", AgentRole.DIRECTOR, "approve_report", ["edit"]),
-                WorkflowStep("publish", AgentRole.PUBLISHER, "publish_report", ["approve"]),
+                WorkflowStep("quality_check", AgentRole.COORDINATOR, "report_quality_gate", ["write"]),
+                WorkflowStep("publish", AgentRole.PUBLISHER, "publish_report", ["quality_check"]),
             ],
 
-            # 每日摘要工作流
+            # 每日摘要工作流（v2.0 简化版）
             "daily_digest": [
-                WorkflowStep("crawl", AgentRole.SCOUT, "crawl_all_sources", parallel=True),
+                WorkflowStep("crawl", AgentRole.COLLECTOR, "crawl_all_sources", parallel=True),
                 WorkflowStep("filter", AgentRole.READER, "quick_filter", ["crawl"]),
                 WorkflowStep("analyze_batch", AgentRole.ANALYST, "batch_analyze", ["filter"], parallel=True),
                 WorkflowStep("rank", AgentRole.EVALUATOR, "rank_papers", ["analyze_batch"]),
                 WorkflowStep("trend", AgentRole.SYNTHESIZER, "identify_trends", ["analyze_batch"]),
                 WorkflowStep("write_digest", AgentRole.WRITER, "write_daily_digest", ["rank", "trend"]),
-                WorkflowStep("edit_digest", AgentRole.EDITOR, "review_digest", ["write_digest"]),
-                WorkflowStep("publish_digest", AgentRole.PUBLISHER, "publish_daily", ["edit_digest"]),
+                WorkflowStep("quality_check", AgentRole.COORDINATOR, "report_quality_gate", ["write_digest"]),
+                WorkflowStep("publish_digest", AgentRole.PUBLISHER, "publish_daily", ["quality_check"]),
             ],
         }
 
@@ -324,6 +355,13 @@ class Coordinator(Agent):
             # 特殊处理协作模式步骤
             if step.action == "discussion_mode":
                 result = await self._execute_discussion_step(step, context, results)
+            # 特殊处理质量门控步骤
+            elif step.action == "report_quality_gate":
+                result = await self._execute_quality_gate_step(step, context, results)
+            elif step.action == "data_quality_gate":
+                result = await self._execute_data_quality_gate(context, results)
+            elif step.action == "analysis_quality_gate":
+                result = await self._execute_analysis_quality_gate(context, results)
             else:
                 # 创建任务并分配
                 sub_task = Task(
@@ -403,6 +441,104 @@ class Coordinator(Agent):
 
         result = await self._start_discussion_internal(discussion_config)
         return result
+
+    async def _execute_quality_gate_step(
+        self,
+        step: WorkflowStep,
+        context: dict,
+        previous_results: dict,
+    ) -> dict[str, Any]:
+        """执行报告质量门控步骤"""
+        # 从前置步骤获取报告内容
+        report_content = ""
+        report_type = context.get("report_type", "general")
+
+        # 查找写作步骤的结果
+        for step_name in ["write", "write_digest", "write_report"]:
+            if step_name in previous_results:
+                step_result = previous_results[step_name]
+                if isinstance(step_result, dict):
+                    report_content = step_result.get("content", "")
+                    report_type = step_result.get("report_type", report_type)
+                break
+
+        # 执行质量门控检查
+        gate_result = await self.run_quality_gate(
+            "report",
+            {"content": report_content, "report_type": report_type},
+            context,
+        )
+
+        # 如果检查未通过，处理异常
+        if not gate_result.get("passed", True):
+            await self.handle_escalation({
+                "type": "quality_failure",
+                "severity": "major",
+                "details": gate_result,
+            })
+
+        return {
+            "step": step.name,
+            "gate_result": gate_result,
+            "passed": gate_result.get("passed", True),
+        }
+
+    async def _execute_data_quality_gate(
+        self,
+        context: dict,
+        previous_results: dict,
+    ) -> dict[str, Any]:
+        """执行数据质量门控步骤"""
+        # 从爬虫步骤获取数据
+        papers = []
+        for step_name in ["crawl", "crawl_all_sources"]:
+            if step_name in previous_results:
+                step_result = previous_results[step_name]
+                if isinstance(step_result, dict):
+                    papers = step_result.get("papers", [])
+                break
+
+        gate_result = await self.run_quality_gate(
+            "data",
+            {"papers": papers},
+            context,
+        )
+
+        return {
+            "step": "data_quality_gate",
+            "gate_result": gate_result,
+            "passed": gate_result.get("passed", True),
+            "filtered_count": len([
+                p for p in papers
+                if p.get("title") and p.get("abstract")
+            ]),
+        }
+
+    async def _execute_analysis_quality_gate(
+        self,
+        context: dict,
+        previous_results: dict,
+    ) -> dict[str, Any]:
+        """执行分析质量门控步骤"""
+        # 从分析步骤获取结果
+        analysis_data = {}
+        for step_name in ["analyze", "analyze_batch", "technical_analysis"]:
+            if step_name in previous_results:
+                analysis_data = previous_results[step_name]
+                break
+
+        gate_result = await self.run_quality_gate(
+            "analysis",
+            analysis_data,
+            context,
+        )
+
+        return {
+            "step": "analysis_quality_gate",
+            "gate_result": gate_result,
+            "passed": gate_result.get("passed", True),
+            "needs_critic": gate_result.get("details", {}).get("needs_critic", False),
+        }
 
     async def _start_discussion(self, task: Task) -> dict[str, Any]:
         """启动讨论模式"""
@@ -646,3 +782,273 @@ class Coordinator(Agent):
     def get_task_result(self, task_id: str) -> Optional[dict]:
         """获取任务结果"""
         return self._task_results.get(task_id)
+
+    # ==================== 原 Director 功能迁移 ====================
+
+    async def approve_report(
+        self,
+        report: dict[str, Any],
+        report_type: str = "daily",
+    ) -> dict[str, Any]:
+        """
+        报告审批（原 Director 功能）
+
+        Args:
+            report: 报告内容
+            report_type: 报告类型 (daily, weekly, monthly, special)
+
+        Returns:
+            审批结果
+        """
+        quality_gate = self._get_quality_gate()
+
+        # 首先通过质量门控检查
+        if quality_gate:
+            from src.services.quality_gate import GateType
+            check_result = quality_gate.check(
+                GateType.PUBLISH,
+                {
+                    "quality_score": report.get("quality_score", 0.0),
+                    "report_type": report_type,
+                    "is_important": report_type in ["special", "research"],
+                },
+            )
+
+            if check_result.result.value == "fail":
+                decision = {
+                    "approved": False,
+                    "report_type": report_type,
+                    "quality_score": check_result.score,
+                    "decision_time": datetime.now().isoformat(),
+                    "issues": [
+                        {"dimension": i.dimension, "description": i.description}
+                        for i in check_result.issues
+                    ],
+                    "notes": "报告质量未达标准，请修改后重新提交。",
+                }
+            elif check_result.result.value == "review":
+                # 需要人工审核
+                self._pending_approvals.append({
+                    "report": report,
+                    "report_type": report_type,
+                    "check_result": check_result,
+                    "timestamp": datetime.now().isoformat(),
+                })
+                decision = {
+                    "approved": None,
+                    "report_type": report_type,
+                    "quality_score": check_result.score,
+                    "decision_time": datetime.now().isoformat(),
+                    "notes": "重要报告，等待人工审核。",
+                    "pending": True,
+                }
+            else:
+                decision = {
+                    "approved": True,
+                    "report_type": report_type,
+                    "quality_score": check_result.score,
+                    "decision_time": datetime.now().isoformat(),
+                    "notes": "报告质量符合发布标准，批准发布。",
+                }
+        else:
+            # 无质量门控时的简单审批逻辑
+            approval_thresholds = {
+                "daily": 0.6,
+                "weekly": 0.7,
+                "monthly": 0.8,
+                "special": 0.85,
+            }
+            threshold = approval_thresholds.get(report_type, 0.7)
+            quality_score = report.get("quality_score", 0.0)
+            approved = quality_score >= threshold
+
+            decision = {
+                "approved": approved,
+                "report_type": report_type,
+                "quality_score": quality_score,
+                "threshold": threshold,
+                "decision_time": datetime.now().isoformat(),
+                "notes": "报告质量符合发布标准，批准发布。" if approved
+                        else "报告质量未达标准，请修改后重新提交。",
+            }
+
+        self._decisions_made.append({
+            "type": "report_approval",
+            "decision": decision,
+            "timestamp": datetime.now().isoformat(),
+        })
+
+        return {
+            "status": "approved" if decision.get("approved") else
+                     "pending" if decision.get("pending") else "rejected",
+            "decision": decision,
+            "confidence": 0.9 if decision.get("approved") else 0.7,
+        }
+
+    async def handle_escalation(
+        self,
+        issue: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        处理升级的异常情况（原 Director 功能）
+
+        Args:
+            issue: 问题信息，包含 type 和 severity
+
+        Returns:
+            处理决策
+        """
+        issue_type = issue.get("type", "unknown")
+        severity = issue.get("severity", "medium")
+
+        resolution_map = {
+            "quality_failure": {
+                "action": "request_reanalysis",
+                "instructions": "请重新分析，提高分析深度和准确性",
+                "confidence": 0.8,
+            },
+            "resource_exhausted": {
+                "action": "reduce_scope",
+                "instructions": "降低分析深度或减少处理数量",
+                "confidence": 0.85,
+            },
+            "agent_error": {
+                "action": "retry_with_fallback",
+                "instructions": "使用备用Agent或简化处理流程重试",
+                "confidence": 0.75,
+            },
+            "conflict": {
+                "action": "initiate_discussion",
+                "instructions": "启动讨论模式，让相关Agent达成共识",
+                "confidence": 0.7,
+            },
+            "low_confidence": {
+                "action": "trigger_critic",
+                "instructions": "触发Critic Agent进行评审",
+                "confidence": 0.8,
+            },
+        }
+
+        resolution = resolution_map.get(issue_type, {
+            "action": "log_and_continue",
+            "instructions": "记录问题，继续执行",
+            "confidence": 0.6,
+        })
+
+        # 记录决策
+        self._decisions_made.append({
+            "type": "escalation_handling",
+            "issue": issue,
+            "resolution": resolution,
+            "timestamp": datetime.now().isoformat(),
+        })
+
+        return {
+            "issue_type": issue_type,
+            "severity": severity,
+            "resolution": resolution,
+            "escalation_handled": True,
+            "confidence": resolution.get("confidence", 0.7),
+        }
+
+    async def run_quality_gate(
+        self,
+        gate_type: str,
+        data: dict[str, Any],
+        context: Optional[dict] = None,
+    ) -> dict[str, Any]:
+        """
+        执行质量门控检查
+
+        Args:
+            gate_type: 门控类型 (data, analysis, report, publish)
+            data: 待检查数据
+            context: 上下文信息
+
+        Returns:
+            检查结果
+        """
+        quality_gate = self._get_quality_gate()
+        if not quality_gate:
+            return {
+                "error": "质量门控服务未配置",
+                "passed": True,  # 默认通过
+            }
+
+        from src.services.quality_gate import GateType
+
+        gate_type_map = {
+            "data": GateType.DATA,
+            "analysis": GateType.ANALYSIS,
+            "report": GateType.REPORT,
+            "publish": GateType.PUBLISH,
+        }
+
+        gate = gate_type_map.get(gate_type)
+        if not gate:
+            return {"error": f"未知的门控类型: {gate_type}"}
+
+        result = quality_gate.check(gate, data, context)
+
+        # 如果是分析质量检查且需要触发Critic
+        if (gate_type == "analysis" and
+            result.details.get("needs_critic", False)):
+            # 自动触发Critic评审
+            critics = self.get_agents_by_role(AgentRole.CRITIC)
+            if critics:
+                critic_task = Task(
+                    name="critic_review",
+                    description="低置信度分析触发的Critic评审",
+                    assigned_to=critics[0].id,
+                    assigned_by=self.id,
+                    input_data={
+                        "type": "review",
+                        "subject": data,
+                        "trigger": "low_confidence",
+                    },
+                )
+                await self.assign_task(critic_task, agent_id=critics[0].id)
+
+        return {
+            "gate_type": gate_type,
+            "result": result.result.value,
+            "score": result.score,
+            "passed": result.result.value in ["pass", "review"],
+            "issues": [
+                {"dimension": i.dimension, "description": i.description, "severity": i.severity}
+                for i in result.issues
+            ],
+            "suggestions": result.suggestions,
+            "details": result.details,
+        }
+
+    def get_pending_approvals(self) -> list[dict]:
+        """获取待审批项"""
+        return self._pending_approvals
+
+    def get_decisions_history(self, limit: int = 10) -> list[dict]:
+        """获取决策历史"""
+        return self._decisions_made[-limit:]
+
+    def manual_approve(self, index: int, approved: bool, notes: str = "") -> dict:
+        """人工审批待审批项"""
+        if index < 0 or index >= len(self._pending_approvals):
+            return {"error": "无效的审批索引"}
+
+        pending = self._pending_approvals.pop(index)
+        decision = {
+            "approved": approved,
+            "report_type": pending.get("report_type"),
+            "decision_time": datetime.now().isoformat(),
+            "notes": notes or ("人工批准发布" if approved else "人工拒绝发布"),
+            "manual_review": True,
+        }
+
+        self._decisions_made.append({
+            "type": "manual_approval",
+            "decision": decision,
+            "original_pending": pending,
+            "timestamp": datetime.now().isoformat(),
+        })
+
+        return {"status": "approved" if approved else "rejected", "decision": decision}

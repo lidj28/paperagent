@@ -1,9 +1,27 @@
-"""Editor Agent - 编辑，负责报告内容质量把控"""
+"""Editor Agent - 编辑，负责报告内容质量把控
+
+.. deprecated::
+    EditorAgent 已废弃。其功能已迁移到 QualityGateService：
+    - 质量检查: QualityGateService.check()
+    - 维度评分: QualityGateService._check_dimension()
+    - 术语规范: QualityGateService.TERMINOLOGY
+
+    请使用 src.services.quality_gate.QualityGateService 代替本类。
+"""
+import warnings
 from datetime import datetime
 from typing import Any, Optional
 
 from src.agents.base import Agent, AgentConfig, AgentRole, QualityControlMixin
 from src.models.message import Task
+
+# 发出废弃警告
+warnings.warn(
+    "EditorAgent 已废弃，功能已迁移到 QualityGateService。"
+    "请改用 src.services.quality_gate.QualityGateService。",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 
 class EditorAgent(Agent, QualityControlMixin):
