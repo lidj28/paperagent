@@ -12,6 +12,7 @@ from src.agents.crawlers.huggingface import HuggingFaceAdapter
 from src.agents.crawlers.dblp import DBLPAdapter
 from src.agents.crawlers.openreview import OpenReviewAdapter
 from src.agents.crawlers.acl_anthology import ACLAnthologyAdapter
+from src.agents.crawlers.cvf import CVFAdapter
 
 
 # ==================== 废弃的爬虫类 ====================
@@ -67,6 +68,7 @@ __all__ = [
     "DBLPAdapter",
     "OpenReviewAdapter",
     "ACLAnthologyAdapter",
+    "CVFAdapter",
     # 废弃的爬虫类 (仍可用但会发出警告)
     "ArxivCrawler",
     "SemanticScholarCrawler",

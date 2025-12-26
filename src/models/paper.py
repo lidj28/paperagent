@@ -15,6 +15,7 @@ class PaperSource(str, Enum):
     GOOGLE_SCHOLAR = "google_scholar"
     OPENREVIEW = "openreview"
     ACL_ANTHOLOGY = "acl_anthology"
+    CVF = "cvf"  # CVPR/ICCV/ECCV
     OTHER = "other"
 
 

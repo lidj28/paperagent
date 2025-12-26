@@ -84,7 +84,7 @@ class SourceAdapter(ABC):
 class CrawlerConfig(BaseModel):
     """Crawler配置"""
     default_sources: list[str] = Field(
-        default_factory=lambda: ["arxiv", "semantic_scholar", "dblp"]
+        default_factory=lambda: ["arxiv", "semantic_scholar", "dblp", "openreview", "acl_anthology", "cvf"]
     )
     default_limit: int = 50
     parallel_fetch: bool = True
@@ -599,6 +599,12 @@ def create_default_crawler() -> Crawler:
     try:
         from src.agents.crawlers.acl_anthology import ACLAnthologyAdapter
         crawler.register_adapter(ACLAnthologyAdapter())
+    except ImportError:
+        pass
+
+    try:
+        from src.agents.crawlers.cvf import CVFAdapter
+        crawler.register_adapter(CVFAdapter())
     except ImportError:
         pass
 
