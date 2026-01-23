@@ -1,0 +1,7 @@
+"""Web Routes Package
+
+Phase 2 重构：从 app.py 提取的路由模块。
+"""
+from src.web.routes import health
+
+__all__ = ["health"]
