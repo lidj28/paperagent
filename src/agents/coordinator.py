@@ -6,10 +6,22 @@
 - 资源分配
 - 异常处理
 - 质量抽检
+
+v2.0增强：
+- 任务复杂度分级（QUICK/STANDARD/DEEP/RESEARCH）
+- 快速路径支持
+- 自动复杂度判断
+- Pipeline集成（单向数据流）
+
+v2.1增强：
+- 批量处理器集成（BatchProcessor）
+- 并发控制和进度回调
+- 结果缓存
 """
 import asyncio
+import logging
 from datetime import datetime
-from typing import Any, Optional, Callable
+from typing import Any, Optional, Callable, TYPE_CHECKING
 from enum import Enum
 
 from src.agents.base import Agent, AgentConfig, AgentRole, AgentState
@@ -17,35 +29,31 @@ from src.agents.collaboration import (
     CollaborationMode,
     CollaborationOrchestrator,
     get_collaboration_orchestrator,
+    SimpleCollaboration,
+    get_simple_collaboration,
+    COLLABORATION_TRIGGERS,
+)
+from src.agents.coordinator_types import (
+    TaskPriority,
+    TaskComplexity,
+    WorkflowStep,
+    TASK_PIPELINES,
+    COMPLEXITY_THRESHOLDS,
 )
 from src.models.message import AgentMessage, MessageType, Task, TaskStatus
+from src.services.batch_processor import (
+    BatchProcessor,
+    BatchResult,
+    PaperBatchProcessor,
+    get_paper_processor,
+)
 
+if TYPE_CHECKING:
+    from src.services.pipeline import PaperAnalysisPipeline, PipelineConfig
+    from src.models.paper import Paper
+    from src.models.contracts import FinalEvaluation
 
-class TaskPriority(int, Enum):
-    """任务优先级"""
-    CRITICAL = 1
-    HIGH = 2
-    NORMAL = 3
-    LOW = 4
-
-
-class WorkflowStep:
-    """工作流步骤"""
-    def __init__(
-        self,
-        name: str,
-        agent_role: AgentRole,
-        action: str,
-        depends_on: Optional[list[str]] = None,
-        parallel: bool = False,
-    ):
-        self.name = name
-        self.agent_role = agent_role
-        self.action = action
-        self.depends_on = depends_on or []
-        self.parallel = parallel
-        self.status = "pending"
-        self.result: Optional[dict] = None
+logger = logging.getLogger(__name__)
 
 
 class Coordinator(Agent):
@@ -63,6 +71,8 @@ class Coordinator(Agent):
     8. 报告审批（原Director功能）
     9. 任务优先级管理（原Director功能）
     10. 质量门控调度
+    11. 任务复杂度自动判断（v2.0新增）
+    12. 快速路径执行（v2.0新增）
     """
 
     def __init__(self, config: Optional[AgentConfig] = None):
@@ -91,6 +101,82 @@ class Coordinator(Agent):
         # 质量门控服务（延迟加载）
         self._quality_gate = None
 
+        # v3.0: 简化协作接口
+        self._simple_collaboration: SimpleCollaboration = get_simple_collaboration()
+
+        # v2.0: Pipeline服务（延迟加载）
+        self._pipeline: Optional["PaperAnalysisPipeline"] = None
+        self._pipeline_config: Optional["PipelineConfig"] = None
+
+        # v2.0: 任务复杂度统计
+        self._complexity_stats: dict[str, int] = {
+            "quick": 0, "standard": 0, "deep": 0, "research": 0
+        }
+
+    def determine_complexity(
+        self,
+        task: Task,
+        paper_data: Optional[dict] = None
+    ) -> TaskComplexity:
+        """
+        自动判断任务复杂度 (v2.0新增)
+
+        判断依据：
+        1. 用户显式指定
+        2. 论文长度
+        3. 论文数量
+        4. 重要性评分
+        5. 用户偏好设置
+        """
+        # 1. 用户显式指定
+        explicit = task.input_data.get("complexity")
+        if explicit:
+            try:
+                return TaskComplexity(explicit)
+            except ValueError:
+                pass
+
+        # 2. 基于任务类型判断
+        task_type = task.input_data.get("type", "")
+        if task_type in ["quick_scan", "daily_digest_item"]:
+            return TaskComplexity.QUICK
+        if task_type in ["deep_analyze", "research_report"]:
+            return TaskComplexity.DEEP
+        if task_type in ["comparative_study", "literature_review"]:
+            return TaskComplexity.RESEARCH
+
+        # 3. 基于论文数据判断
+        if paper_data:
+            # 多论文 -> RESEARCH
+            papers = task.input_data.get("papers", [])
+            if len(papers) >= COMPLEXITY_THRESHOLDS["multi_paper_threshold"]:
+                return TaskComplexity.RESEARCH
+
+            # 论文长度判断
+            content_length = len(paper_data.get("abstract", ""))
+            if task.input_data.get("pdf_content"):
+                content_length += len(task.input_data.get("pdf_content", ""))
+
+            if content_length < COMPLEXITY_THRESHOLDS["paper_length_quick"]:
+                return TaskComplexity.QUICK
+            elif content_length > COMPLEXITY_THRESHOLDS["paper_length_deep"]:
+                return TaskComplexity.DEEP
+
+            # 重要性判断
+            importance = paper_data.get("importance", 0.5)
+            if importance >= COMPLEXITY_THRESHOLDS["importance_deep_threshold"]:
+                return TaskComplexity.DEEP
+
+        # 4. 默认标准模式
+        return TaskComplexity.STANDARD
+
+    def get_pipeline_for_complexity(
+        self,
+        complexity: TaskComplexity
+    ) -> list[tuple[str, str]]:
+        """获取复杂度对应的处理管道"""
+        return TASK_PIPELINES.get(complexity, TASK_PIPELINES[TaskComplexity.STANDARD])
+
     def _get_quality_gate(self):
         """获取质量门控服务（延迟加载）"""
         if self._quality_gate is None:
@@ -100,6 +186,264 @@ class Coordinator(Agent):
             except ImportError:
                 pass
         return self._quality_gate
+
+    def _get_pipeline(self) -> "PaperAnalysisPipeline":
+        """获取Pipeline服务（延迟加载）"""
+        if self._pipeline is None:
+            from src.services.pipeline import PaperAnalysisPipeline, PipelineConfig
+            config = self._pipeline_config or PipelineConfig()
+            self._pipeline = PaperAnalysisPipeline(config)
+        return self._pipeline
+
+    def _get_pipeline_for_complexity(
+        self,
+        complexity: TaskComplexity
+    ) -> "PaperAnalysisPipeline":
+        """获取特定复杂度的Pipeline（带缓存）
+
+        为不同复杂度使用预配置的Pipeline实例，避免重复创建。
+        使用注册的Agent实例，确保状态追踪正确。
+        """
+        # 使用复杂度作为缓存键
+        cache_key = f"_pipeline_{complexity.value}"
+
+        # 检查缓存（确保缓存的Pipeline有正确的Agent引用）
+        cached = getattr(self, cache_key, None)
+        if cached is not None:
+            # 验证缓存的Pipeline是否有正确的Agent
+            if cached._reader is not None or "reader_main" not in self._agents:
+                return cached
+            # Agent已注册但缓存的Pipeline没有，需要重建
+            logger.debug(f"Rebuilding pipeline cache for {complexity.value} with registered agents")
+
+        # 创建新实例
+        from src.services.pipeline import PaperAnalysisPipeline, PipelineConfig
+
+        if complexity == TaskComplexity.QUICK:
+            config = PipelineConfig(
+                enable_critic=False,
+                stage_timeout=60.0,
+            )
+        elif complexity == TaskComplexity.DEEP:
+            config = PipelineConfig(
+                enable_critic=True,
+                critic_threshold=1.0,  # 总是触发
+                stage_timeout=180.0,
+            )
+        else:
+            # STANDARD 和 RESEARCH 使用默认配置
+            config = self._pipeline_config or PipelineConfig()
+
+        # 从注册的Agent中获取实例（确保状态追踪正确）
+        reader = self._agents.get("reader_main")
+        analyst = self._agents.get("analyst_main")
+        critic = self._agents.get("critic_main")
+        evaluator = self._agents.get("evaluator_main")
+
+        pipeline = PaperAnalysisPipeline(
+            config=config,
+            reader=reader,
+            analyst=analyst,
+            critic=critic,
+            evaluator=evaluator,
+        )
+
+        # 缓存实例
+        setattr(self, cache_key, pipeline)
+        logger.debug(f"Created and cached pipeline for complexity: {complexity.value}")
+
+        return pipeline
+
+    def configure_pipeline(self, config: "PipelineConfig") -> None:
+        """配置Pipeline参数"""
+        self._pipeline_config = config
+        self._pipeline = None  # 重置以使用新配置
+
+    async def analyze_paper_with_pipeline(
+        self,
+        paper: "Paper",
+        pdf_content: Optional[str] = None,
+        pdf_path: Optional[str] = None,
+        user_weights: Optional[dict[str, float]] = None,
+        user_preferences: Optional[dict[str, Any]] = None,
+        complexity: Optional[TaskComplexity] = None,
+    ) -> dict[str, Any]:
+        """使用Pipeline分析论文（v2.0新增）
+
+        这是推荐的论文分析入口，使用Pipeline保证单向数据流。
+
+        Args:
+            paper: 待分析论文
+            pdf_content: 已提取的PDF文本内容（可选）
+            pdf_path: PDF文件路径（可选，优先于pdf_content）
+            user_weights: 用户自定义评分权重
+            user_preferences: 用户偏好设置
+            complexity: 任务复杂度（可选，不指定则自动判断）
+
+        Returns:
+            分析结果，包含FinalEvaluation或错误信息
+        """
+        from src.services.error_handling import Result
+
+        # 自动判断复杂度
+        if complexity is None:
+            dummy_task = Task(
+                name="analyze_paper",
+                description="Paper analysis",
+                assigned_to=self.id,
+                assigned_by=self.id,
+                input_data={
+                    "paper_id": paper.id,
+                    "pdf_content": pdf_content,
+                    "pdf_path": pdf_path,
+                }
+            )
+            paper_data = {
+                "abstract": paper.abstract or "",
+                "importance": getattr(paper, "importance", 0.5),
+            }
+            complexity = self.determine_complexity(dummy_task, paper_data)
+
+        # 更新复杂度统计
+        self._complexity_stats[complexity.value] += 1
+        logger.info(f"分析论文 {paper.id}，复杂度: {complexity.value}，PDF: {bool(pdf_path)}")
+
+        # 获取对应复杂度的Pipeline（使用缓存）
+        pipeline = self._get_pipeline_for_complexity(complexity)
+
+        # 执行Pipeline
+        result: Result = await pipeline.execute(
+            paper=paper,
+            pdf_content=pdf_content,
+            pdf_path=pdf_path,
+            user_weights=user_weights,
+            user_preferences=user_preferences,
+        )
+
+        if result.success:
+            evaluation = result.value
+
+            # 获取中间结果用于前端显示
+            intermediate_data = {}
+
+            # 从 Pipeline 上下文获取中间结果（如果可用）
+            if hasattr(pipeline, '_last_context') and pipeline._last_context:
+                ctx = pipeline._last_context
+
+                # ReadingNote 数据
+                if ctx.reading_note:
+                    rn = ctx.reading_note
+                    # 从 main_contributions 提取摘要
+                    contributions_text = ""
+                    if hasattr(rn, 'main_contributions') and rn.main_contributions:
+                        contributions_text = "; ".join([
+                            c.claim if hasattr(c, 'claim') else str(c)
+                            for c in rn.main_contributions[:3]
+                        ])
+
+                    # 从 methodology 提取方法论摘要
+                    methodology_summary = ""
+                    if hasattr(rn, 'methodology') and rn.methodology:
+                        m = rn.methodology
+                        methodology_summary = getattr(m, 'approach', '') or getattr(m, 'description', '') or ''
+
+                    intermediate_data["reader_output"] = {
+                        "summary": rn.problem_statement if hasattr(rn, 'problem_statement') else '',
+                        "paper_type": rn.paper_type.value if hasattr(rn.paper_type, 'value') else str(rn.paper_type),
+                        "problem_statement": getattr(rn, 'problem_statement', ''),
+                        "main_contributions": contributions_text,
+                        "methodology_summary": methodology_summary,
+                        "key_references": getattr(rn, 'key_references', []) or [],
+                        "code_available": getattr(rn, 'code_available', False),
+                        "code_url": getattr(rn, 'code_url', ''),
+                    }
+
+                # TechnicalAnalysis 数据
+                if ctx.technical_analysis:
+                    ta = ctx.technical_analysis
+                    intermediate_data["analyst_output"] = {
+                        "summary": ta.technical_depth[:500] if ta.technical_depth else '',
+                        "technical_depth": ta.technical_depth if ta.technical_depth else '',
+                        "key_insights": ta.key_insights or [],
+                        "potential_issues": ta.potential_issues or [],
+                        "innovation": ta.innovation.model_dump() if hasattr(ta.innovation, 'model_dump') else {},
+                        "rigor": ta.rigor.model_dump() if hasattr(ta.rigor, 'model_dump') else {},
+                        "scores": {k: v.model_dump() for k, v in ta.scores.items()} if ta.scores else {},
+                        "analysis_confidence": ta.analysis_confidence,
+                        "compared_to": ta.compared_to if hasattr(ta, 'compared_to') else [],
+                    }
+
+                # CriticReport 数据
+                if ctx.critic_report:
+                    cr = ctx.critic_report
+                    intermediate_data["critic_output"] = {
+                        "summary": getattr(cr, 'summary', '') or '',
+                        "issues": [i.model_dump() for i in getattr(cr, 'issues', [])] if hasattr(cr, 'issues') else [],
+                        "score_adjustments": getattr(cr, 'score_adjustments', {}) or {},
+                    }
+
+            return {
+                "status": "success",
+                "paper_id": paper.id,
+                "complexity": complexity.value,
+                "evaluation": evaluation.model_dump() if hasattr(evaluation, "model_dump") else evaluation,
+                "final_score": evaluation.final_score,
+                "recommendation": evaluation.recommendation.value,
+                "execution_stats": pipeline.get_execution_stats(),
+                # 添加中间结果
+                **intermediate_data,
+            }
+        else:
+            error = result.error
+            return {
+                "status": "error",
+                "paper_id": paper.id,
+                "complexity": complexity.value,
+                "error": {
+                    "category": error.category.value if error else "unknown",
+                    "message": error.message if error else "Unknown error",
+                    "agent_id": error.agent_id if error else "",
+                },
+                "execution_stats": pipeline.get_execution_stats(),
+            }
+
+    async def analyze_papers_batch_with_pipeline(
+        self,
+        papers: list["Paper"],
+        pdf_contents: Optional[dict[str, str]] = None,
+        user_weights: Optional[dict[str, float]] = None,
+        user_preferences: Optional[dict[str, Any]] = None,
+    ) -> list[dict[str, Any]]:
+        """批量使用Pipeline分析论文
+
+        Args:
+            papers: 论文列表
+            pdf_contents: 论文ID到PDF内容的映射
+            user_weights: 用户自定义评分权重
+            user_preferences: 用户偏好设置
+
+        Returns:
+            分析结果列表
+        """
+        pipeline = self._get_pipeline()
+        pdf_contents = pdf_contents or {}
+
+        results = await pipeline.execute_batch(
+            papers=papers,
+            pdf_contents=pdf_contents,
+            user_weights=user_weights,
+            user_preferences=user_preferences,
+        )
+
+        return [
+            {
+                "status": "success" if r.success else "error",
+                "paper_id": papers[i].id,
+                "evaluation": r.value.model_dump() if r.success and hasattr(r.value, "model_dump") else None,
+                "error": r.error.to_dict() if r.error else None,
+            }
+            for i, r in enumerate(results)
+        ]
 
     @property
     def system_prompt(self) -> str:
@@ -268,6 +612,8 @@ class Coordinator(Agent):
             "start_review": self._start_review,
             "start_voting": self._start_voting,
             "run_workflow": self._run_workflow,
+            "pipeline_analyze": self._run_pipeline_analysis,
+            "pipeline_analyze_batch": self._run_pipeline_batch_analysis,
         }
 
         handler = handlers.get(task_type)
@@ -275,6 +621,65 @@ class Coordinator(Agent):
             return await handler(task)
 
         return {"status": "unknown_task_type", "type": task_type}
+
+    async def _run_pipeline_analysis(self, task: Task) -> dict[str, Any]:
+        """通过Pipeline执行论文分析"""
+        from src.models.paper import Paper
+
+        paper_data = task.input_data.get("paper", {})
+        pdf_content = task.input_data.get("pdf_content")
+        user_weights = task.input_data.get("user_weights")
+        user_preferences = task.input_data.get("user_preferences")
+        complexity_str = task.input_data.get("complexity")
+
+        # 构建Paper对象
+        paper = Paper(**paper_data) if isinstance(paper_data, dict) else paper_data
+
+        # 解析复杂度
+        complexity = None
+        if complexity_str:
+            try:
+                complexity = TaskComplexity(complexity_str)
+            except ValueError:
+                pass
+
+        return await self.analyze_paper_with_pipeline(
+            paper=paper,
+            pdf_content=pdf_content,
+            user_weights=user_weights,
+            user_preferences=user_preferences,
+            complexity=complexity,
+        )
+
+    async def _run_pipeline_batch_analysis(self, task: Task) -> dict[str, Any]:
+        """通过Pipeline批量执行论文分析"""
+        from src.models.paper import Paper
+
+        papers_data = task.input_data.get("papers", [])
+        pdf_contents = task.input_data.get("pdf_contents", {})
+        user_weights = task.input_data.get("user_weights")
+        user_preferences = task.input_data.get("user_preferences")
+
+        # 构建Paper对象列表
+        papers = [
+            Paper(**p) if isinstance(p, dict) else p
+            for p in papers_data
+        ]
+
+        results = await self.analyze_papers_batch_with_pipeline(
+            papers=papers,
+            pdf_contents=pdf_contents,
+            user_weights=user_weights,
+            user_preferences=user_preferences,
+        )
+
+        return {
+            "status": "success",
+            "total": len(papers),
+            "successful": sum(1 for r in results if r.get("status") == "success"),
+            "failed": sum(1 for r in results if r.get("status") == "error"),
+            "results": results,
+        }
 
     async def _run_daily_crawl(self, task: Task) -> dict[str, Any]:
         """Orchestrate daily paper crawl workflow"""
@@ -1052,3 +1457,389 @@ class Coordinator(Agent):
         })
 
         return {"status": "approved" if approved else "rejected", "decision": decision}
+
+    # ==================== 批量处理器集成 (v2.1) ====================
+
+    async def analyze_papers_with_batch_processor(
+        self,
+        papers: list["Paper"],
+        pdf_contents: Optional[dict[str, str]] = None,
+        user_weights: Optional[dict[str, float]] = None,
+        user_preferences: Optional[dict[str, Any]] = None,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        max_concurrency: int = 5,
+    ) -> BatchResult:
+        """使用批量处理器分析论文（v2.1新增）
+
+        相比 analyze_papers_batch_with_pipeline，提供：
+        - 并发控制（Semaphore）
+        - 进度回调
+        - 结果缓存
+        - 重试和错误处理
+
+        Args:
+            papers: 论文列表
+            pdf_contents: 论文ID到PDF内容的映射
+            user_weights: 用户自定义评分权重
+            user_preferences: 用户偏好设置
+            progress_callback: 进度回调函数 (completed, total, current_paper_id)
+            max_concurrency: 最大并发数
+
+        Returns:
+            BatchResult 包含处理统计和结果
+        """
+        from src.models.paper import Paper as PaperModel
+
+        pdf_contents = pdf_contents or {}
+
+        # 创建批量处理器
+        processor: BatchProcessor[PaperModel, dict] = BatchProcessor(
+            max_concurrency=max_concurrency,
+            batch_size=10,
+            max_retries=2,
+            retry_delay=2.0,
+            timeout=180.0,  # 3分钟超时
+        )
+
+        if progress_callback:
+            processor.set_progress_callback(progress_callback)
+
+        # 定义单篇论文处理函数
+        async def process_single_paper(paper: PaperModel) -> dict:
+            """处理单篇论文"""
+            pdf_content = pdf_contents.get(paper.id)
+
+            result = await self.analyze_paper_with_pipeline(
+                paper=paper,
+                pdf_content=pdf_content,
+                user_weights=user_weights,
+                user_preferences=user_preferences,
+            )
+            return result
+
+        # 执行批量处理
+        logger.info(f"开始批量处理 {len(papers)} 篇论文，最大并发: {max_concurrency}")
+        batch_result = await processor.process(
+            items=papers,
+            processor=process_single_paper,
+            item_id_fn=lambda p: p.id,
+            use_cache=True,
+        )
+
+        logger.info(
+            f"批量处理完成: 成功 {batch_result.successful}/{batch_result.total}, "
+            f"失败 {batch_result.failed}, 耗时 {batch_result.duration:.2f}s, "
+            f"速度 {batch_result.tasks_per_second:.2f}/s"
+        )
+
+        return batch_result
+
+    async def daily_analyze_with_batch_processor(
+        self,
+        papers: list["Paper"],
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    ) -> dict[str, Any]:
+        """每日论文分析（使用批量处理器）
+
+        优化目标：50篇论文 < 5分钟
+
+        Args:
+            papers: 当日论文列表
+            progress_callback: 进度回调
+
+        Returns:
+            分析结果摘要
+        """
+        import time
+        start_time = time.time()
+
+        # 使用批量处理器
+        batch_result = await self.analyze_papers_with_batch_processor(
+            papers=papers,
+            progress_callback=progress_callback,
+            max_concurrency=5,  # 控制并发避免API限流
+        )
+
+        # 按评分排序结果
+        successful_results = [r for r in batch_result.results if r.get("status") == "success"]
+        sorted_results = sorted(
+            successful_results,
+            key=lambda r: r.get("final_score", 0),
+            reverse=True,
+        )
+
+        # 生成摘要
+        total_time = time.time() - start_time
+        return {
+            "status": "success",
+            "summary": {
+                "total_papers": len(papers),
+                "successful": batch_result.successful,
+                "failed": batch_result.failed,
+                "duration_seconds": total_time,
+                "papers_per_second": len(papers) / total_time if total_time > 0 else 0,
+            },
+            "top_papers": sorted_results[:10],  # 前10篇高分论文
+            "errors": batch_result.errors,
+            "performance_stats": {
+                "target_met": total_time < 300,  # 5分钟目标
+                "efficiency": batch_result.tasks_per_second,
+            },
+        }
+
+    def get_batch_processor_stats(self) -> dict:
+        """获取批量处理器统计信息"""
+        paper_processor = get_paper_processor()
+        return {
+            "cache_stats": paper_processor.processor.get_cache_stats(),
+            "complexity_stats": self._complexity_stats,
+        }
+
+    # ==================== 简化协作接口 (v3.0) ====================
+
+    def should_trigger_critic(
+        self,
+        confidence: float,
+        threshold: Optional[float] = None,
+    ) -> bool:
+        """判断是否应触发Critic评审
+
+        Args:
+            confidence: 分析置信度
+            threshold: 触发阈值（默认使用COLLABORATION_TRIGGERS配置）
+
+        Returns:
+            是否应触发评审
+        """
+        return self._simple_collaboration.should_trigger_review(confidence, threshold)
+
+    def should_trigger_discussion(
+        self,
+        score_variance: float,
+        importance: float = 0.5,
+        threshold: Optional[float] = None,
+    ) -> bool:
+        """判断是否应触发讨论
+
+        Args:
+            score_variance: 评分方差
+            importance: 论文重要性
+            threshold: 触发阈值
+
+        Returns:
+            是否应触发讨论
+        """
+        return self._simple_collaboration.should_trigger_discussion(
+            score_variance, importance, threshold
+        )
+
+    async def trigger_peer_review(
+        self,
+        analysis_result: dict,
+        reviewer_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """触发Critic同行评审
+
+        Args:
+            analysis_result: Analyst的分析结果
+            reviewer_id: 评审者Agent ID（默认选择第一个Critic）
+
+        Returns:
+            评审结果
+        """
+        # 选择评审者
+        if reviewer_id is None:
+            critics = self.get_agents_by_role(AgentRole.CRITIC)
+            if not critics:
+                return {"error": "没有可用的Critic Agent", "skipped": True}
+            reviewer_id = critics[0].id
+
+        # 定义获取评审结果的回调
+        async def get_review_fn(agent, subject, subject_type):
+            review_task = Task(
+                name="peer_review",
+                description="同行评审分析结果",
+                assigned_to=agent.id,
+                assigned_by=self.id,
+                input_data={
+                    "type": "peer_review",
+                    "subject": subject,
+                    "subject_type": subject_type,
+                },
+            )
+            try:
+                result = await agent.process_task(review_task)
+                return result
+            except Exception as e:
+                logger.warning(f"Peer review failed: {e}")
+                return {
+                    "decision": "neutral",
+                    "score": 5.0,
+                    "comments": f"评审失败: {str(e)}",
+                    "confidence": 0.0,
+                }
+
+        # 执行评审
+        result = await self._simple_collaboration.peer_review(
+            subject=analysis_result,
+            reviewer_id=reviewer_id,
+            get_review_fn=get_review_fn,
+        )
+
+        logger.info(f"Peer review completed: {result.get('status', 'unknown')}")
+        return result
+
+    async def trigger_quick_discussion(
+        self,
+        topic: str,
+        analysis_results: list[dict],
+        participant_roles: Optional[list[AgentRole]] = None,
+    ) -> dict[str, Any]:
+        """触发快速讨论解决分歧
+
+        Args:
+            topic: 讨论主题
+            analysis_results: 多个分析结果（存在分歧）
+            participant_roles: 参与者角色（默认Analyst + Critic）
+
+        Returns:
+            讨论结果
+        """
+        # 确定参与者
+        participant_roles = participant_roles or [AgentRole.ANALYST, AgentRole.CRITIC]
+        participants = []
+
+        for role in participant_roles:
+            agents = self.get_agents_by_role(role)
+            if agents:
+                participants.append(agents[0].id)
+
+        if len(participants) < 2:
+            return {"error": "参与者不足，需要至少2个Agent", "skipped": True}
+
+        # 定义获取响应的回调
+        async def get_response_fn(agent, topic, context):
+            discussion_task = Task(
+                name="quick_discussion",
+                description=f"参与讨论: {topic}",
+                assigned_to=agent.id,
+                assigned_by=self.id,
+                input_data={
+                    "type": "discussion_response",
+                    "topic": topic,
+                    "context": context,
+                },
+            )
+            try:
+                result = await agent.process_task(discussion_task)
+                return {
+                    "type": result.get("response_type", "opinion"),
+                    "content": result.get("content", ""),
+                    "references": result.get("references", []),
+                }
+            except Exception as e:
+                logger.warning(f"Discussion response failed: {e}")
+                return None
+
+        # 执行讨论
+        result = await self._simple_collaboration.quick_discussion(
+            topic=topic,
+            participants=participants,
+            initial_context={
+                "description": "以下分析结果存在分歧，请讨论并达成共识。",
+                "analyses": analysis_results,
+            },
+            get_response_fn=get_response_fn,
+            max_rounds=2,
+        )
+
+        logger.info(f"Quick discussion completed: {result.get('status', 'unknown')}")
+        return result
+
+    async def resolve_analysis_disagreement(
+        self,
+        analysis_results: list[dict],
+    ) -> dict[str, Any]:
+        """解决分析分歧
+
+        当多个分析结果存在显著分歧时调用。
+
+        Args:
+            analysis_results: 多个分析结果
+
+        Returns:
+            共识结果
+        """
+        # 计算分歧程度
+        scores = [r.get("score", 5.0) for r in analysis_results if "score" in r]
+        if not scores or len(scores) < 2:
+            return {"error": "需要至少2个分析结果", "skipped": True}
+
+        avg_score = sum(scores) / len(scores)
+        variance = sum((s - avg_score) ** 2 for s in scores) / len(scores)
+        max_diff = max(scores) - min(scores)
+
+        # 判断是否需要讨论
+        importance = analysis_results[0].get("importance", 0.5)
+        if not self.should_trigger_discussion(variance, importance):
+            return {
+                "status": "no_discussion_needed",
+                "variance": variance,
+                "max_difference": max_diff,
+                "consensus": {"average_score": avg_score},
+            }
+
+        # 确定参与者
+        participants = []
+        for role in [AgentRole.ANALYST, AgentRole.CRITIC]:
+            agents = self.get_agents_by_role(role)
+            if agents:
+                participants.append(agents[0].id)
+
+        # 使用简化协作解决分歧
+        async def get_response_fn(agent, topic, context):
+            task = Task(
+                name="resolve_disagreement",
+                description="解决分析分歧",
+                assigned_to=agent.id,
+                assigned_by=self.id,
+                input_data={
+                    "type": "resolve_disagreement",
+                    "topic": topic,
+                    "context": context,
+                    "analyses": analysis_results,
+                },
+            )
+            try:
+                result = await agent.process_task(task)
+                return {
+                    "type": result.get("response_type", "opinion"),
+                    "content": result.get("content", ""),
+                    "references": result.get("references", []),
+                }
+            except Exception:
+                return None
+
+        result = await self._simple_collaboration.resolve_disagreement(
+            analysis_results=analysis_results,
+            participants=participants,
+            get_response_fn=get_response_fn,
+        )
+
+        return result
+
+    def get_collaboration_stats(self) -> dict[str, Any]:
+        """获取协作统计信息"""
+        return {
+            "triggers": {
+                name: {
+                    "condition": trigger.condition,
+                    "threshold": trigger.threshold,
+                    "max_rounds": trigger.max_rounds,
+                }
+                for name, trigger in COLLABORATION_TRIGGERS.items()
+            },
+            "discussion_rooms": len(self._collaboration.discussion_manager._rooms),
+            "review_sessions": len(self._collaboration.review_manager._sessions),
+            "voting_sessions": len(self._collaboration.voting_manager._sessions),
+        }
