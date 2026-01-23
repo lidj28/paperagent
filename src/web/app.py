@@ -5,15 +5,24 @@ from pathlib import Path
 from typing import Optional
 import uuid
 
-from fastapi import FastAPI, Request, Query, HTTPException, BackgroundTasks
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, Request, Query, HTTPException, BackgroundTasks, UploadFile, File, Form
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from fastapi.middleware.cors import CORSMiddleware
+
+# Phase 1: API 输入验证
+from src.web.request_models import (
+    CrawlRequest,
+    SearchRequest,
+    ReportRequest,
+)
 
 # 路径配置
 BASE_DIR = Path(__file__).parent
 TEMPLATES_DIR = BASE_DIR / "templates"
 STATIC_DIR = BASE_DIR / "static"
+FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
 # 创建FastAPI应用
 app = FastAPI(
@@ -22,8 +31,26 @@ app = FastAPI(
     version="1.0.0",
 )
 
+# CORS 中间件（开发环境）
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",  # Vite dev server
+        "http://127.0.0.1:3000",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 # 挂载静态文件
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+# 挂载 Vue 前端构建产物（如果存在）
+if FRONTEND_DIST.exists():
+    app.mount("/app/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="vue-assets")
 
 # 模板引擎
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -174,7 +201,36 @@ def get_agents_status() -> list:
         status = system.coordinator.get_system_status()
 
         agents_list = []
-        for agent_id, agent_status in status.get("agents", {}).items():
+        agents_dict = status.get("agents", {})
+
+        # 如果没有注册的 agents，从 system 直接获取
+        if not agents_dict:
+            # 直接从 system 获取 agent 状态
+            for agent in [
+                system.crawler,
+                system.reader,
+                system.analyst,
+                system.critic,
+                system.evaluator,
+                system.reporter,
+                system.publisher,
+            ]:
+                agent_status = agent.get_status()
+                name = agent.id.replace("_main", "").replace("_", " ").title()
+                if "crawler" in agent.id.lower():
+                    name = "Crawler"
+
+                agents_list.append({
+                    "id": agent.id,
+                    "name": name,
+                    "role": agent_status.get("role", "unknown"),
+                    "status": agent_status.get("state", "idle"),
+                    "tasks_completed": agent_status.get("tasks_completed", 0),
+                    "last_active": agent_status.get("last_active"),
+                })
+            return agents_list
+
+        for agent_id, agent_status in agents_dict.items():
             # 提取友好的名称
             name = agent_id.replace("_main", "").replace("_", " ").title()
             if "arxiv" in agent_id.lower():
@@ -183,6 +239,8 @@ def get_agents_status() -> list:
                 name = "Semantic Scholar Crawler"
             elif "huggingface" in agent_id.lower() or "hf_" in agent_id.lower():
                 name = "HuggingFace Crawler"
+            elif "crawler" in agent_id.lower():
+                name = "Crawler"
 
             agents_list.append({
                 "id": agent_id,
@@ -190,11 +248,13 @@ def get_agents_status() -> list:
                 "role": agent_status.get("role", "unknown"),
                 "status": agent_status.get("state", "idle"),
                 "tasks_completed": agent_status.get("tasks_completed", 0),
+                "last_active": agent_status.get("last_active"),
             })
 
         return agents_list if agents_list else _get_default_agents_status()
 
-    except Exception:
+    except Exception as e:
+        print(f"[ERROR] get_agents_status: {e}")
         return _get_default_agents_status()
 
 
@@ -438,60 +498,148 @@ async def do_analyze_task(task_id: str, paper_id: str):
         # 使用 system.analyze_paper - 只使用缓存，不下载PDF
         result = await system.analyze_paper(paper, depth="standard")
 
-        # 从分析结果中提取详细信息
-        analyst_result = result.get("analyst", {})
-        structured = analyst_result.get("structured", {})
-        evaluation = structured.get("evaluation", {})
+        # Pipeline v2.0 返回格式处理
+        # result 包含: evaluation, score, recommendation, has_full_text, pipeline_version
+        # 以及中间结果: reader_output, analyst_output, critic_output
+        pipeline_result = result.get("evaluation", {})
 
-        # 计算综合评分
-        innovation = evaluation.get("innovation_score", 5)
-        rigor = evaluation.get("rigor_score", 5)
-        clarity = evaluation.get("clarity_score", 5)
-        practicality = evaluation.get("practicality_score", 5)
-        avg_score = (innovation + rigor + clarity + practicality) / 4
+        # 从 pipeline_result 中提取评分（FinalEvaluation 格式）
+        # FinalEvaluation.aggregated_scores 格式
+        aggregated_scores = pipeline_result.get("aggregated_scores", {})
+        innovation = aggregated_scores.get("innovation", {}).get("final_score", 5)
+        rigor = aggregated_scores.get("rigor", {}).get("final_score", 5)
+        clarity = aggregated_scores.get("clarity", {}).get("final_score", 5)
+        practicality = aggregated_scores.get("practicality", {}).get("final_score", 5)
 
-        # 使用 critic 的置信度作为参考
-        critic_confidence = result.get("critic", {}).get("confidence", 0.5)
-        final_score = round(avg_score * 0.7 + critic_confidence * 10 * 0.3, 1)
+        # 使用 Pipeline 返回的评分和推荐
+        final_score = result.get("score", 5.0)
+        recommendation = result.get("recommendation", "optional")
 
-        recommendation = "must_read" if final_score >= 7.5 else "recommended" if final_score >= 5.5 else "optional"
+        # 从 result 顶层获取中间结果（coordinator 添加的）
+        analyst_output = result.get("analyst_output", {})
+        reader_output = result.get("reader_output", {})
+        critic_output = result.get("critic_output", {})
 
-        # 构建详细分析结果
-        critic_data = result.get("critic", {})
-        critic_review_text = critic_data.get("review", "")
-        # 如果 review 是字典，转为空字符串（避免显示原始字典）
-        if isinstance(critic_review_text, dict):
-            critic_review_text = ""
+        # 构建详细分析结果（兼容前端期望的格式）
+        # 从 analyst_output 获取 summary（technical_depth）
+        one_sentence_summary = ""
+        if analyst_output.get("summary"):
+            one_sentence_summary = analyst_output["summary"]
+        elif analyst_output.get("technical_depth"):
+            one_sentence_summary = analyst_output["technical_depth"][:500]
+        elif reader_output.get("problem_statement"):
+            one_sentence_summary = reader_output["problem_statement"]
+
+        # 提取关键要点
+        key_takeaways = analyst_output.get("key_insights") or []
+
+        # 提取创新性分析
+        innovation_data = analyst_output.get("innovation", {})
+        rigor_data = analyst_output.get("rigor", {})
+
+        # 提取批判性分析（从 potential_issues 和 innovation 构建）
+        potential_issues = analyst_output.get("potential_issues", [])
+
+        # 从 innovation 和 rigor 提取优势和劣势
+        strengths = []
+        weaknesses = potential_issues.copy() if potential_issues else []
+
+        if innovation_data:
+            novelty = innovation_data.get("novelty_description", "")
+            if novelty:
+                strengths.append(f"创新性: {novelty[:200]}")
+            innovation_type = innovation_data.get("innovation_type", "")
+            if innovation_type:
+                strengths.append(f"创新类型: {innovation_type}")
+
+        if rigor_data:
+            methodology_sound = rigor_data.get("methodology_sound", False)
+            if methodology_sound:
+                strengths.append("方法论严谨")
+            reproducibility = rigor_data.get("reproducibility_score", 0)
+            if reproducibility and reproducibility >= 0.7:
+                strengths.append(f"可复现性良好 ({reproducibility:.0%})")
+
+        critical_analysis = {
+            "strengths": strengths,
+            "weaknesses": weaknesses,
+        }
+
+        # 提取详细分析
+        core_contribution = reader_output.get("main_contributions", "")
+        if not core_contribution and innovation_data:
+            core_contribution = innovation_data.get("novelty_description", "")
+
+        technical_approach = ""
+        if analyst_output.get("technical_depth"):
+            technical_approach = analyst_output["technical_depth"][:1000]
 
         detailed_analysis = {
-            "one_sentence_summary": structured.get("one_sentence_summary", ""),
-            # 新增：详细分析
-            "detailed_analysis": structured.get("detailed_analysis", {}),
-            # 方法论
-            "methodology": structured.get("methodology", {}),
-            # 实验
-            "experiments": structured.get("experiments", {}),
-            # 批判性分析
-            "critical_analysis": structured.get("critical_analysis", {}),
-            # 评分
-            "evaluation": evaluation,
-            # 实用价值
-            "practical_value": structured.get("practical_value", {}),
-            # 向后兼容字段
-            "limitations": structured.get("limitations", structured.get("critical_analysis", {}).get("weaknesses", [])),
-            "potential_applications": structured.get("potential_applications", structured.get("practical_value", {}).get("applications", [])),
-            "key_takeaways": structured.get("key_takeaways", []),
-            "related_work_comparison": structured.get("related_work_comparison", ""),
+            "problem_background": reader_output.get("problem_statement", ""),
+            "core_contribution": core_contribution,
+            "technical_approach": technical_approach,
+            "key_insights": key_takeaways,
+        }
+
+        # 从 analyst_output.scores 获取评分详情
+        scores_data = analyst_output.get("scores", {})
+        if scores_data:
+            innovation = scores_data.get("innovation", {}).get("score", innovation)
+            rigor = scores_data.get("rigor", {}).get("score", rigor)
+            clarity = scores_data.get("clarity", {}).get("score", clarity)
+            practicality = scores_data.get("practicality", {}).get("score", practicality)
+
+        # Critic 评审
+        critic_review_text = ""
+        if critic_output:
+            if isinstance(critic_output, dict):
+                critic_review_text = critic_output.get("summary", "")
+                # 添加问题列表
+                issues = critic_output.get("issues", [])
+                if issues:
+                    issue_texts = [f"- {i.get('description', str(i)) if isinstance(i, dict) else str(i)}" for i in issues[:5]]
+                    if issue_texts:
+                        critic_review_text += "\n\n发现的问题:\n" + "\n".join(issue_texts)
+            elif isinstance(critic_output, str):
+                critic_review_text = critic_output
+
+        detailed_analysis_result = {
+            "one_sentence_summary": one_sentence_summary,
+            "detailed_analysis": detailed_analysis,
+            "methodology": {
+                "summary": reader_output.get("methodology_summary", ""),
+            },
+            "experiments": {},
+            "critical_analysis": critical_analysis,
+            "evaluation": {
+                "innovation_score": innovation,
+                "rigor_score": rigor,
+                "clarity_score": clarity,
+                "practicality_score": practicality,
+            },
+            "practical_value": {
+                "applications": [],
+                "code_available": reader_output.get("code_available", False),
+                "code_url": reader_output.get("code_url", ""),
+            },
+            "limitations": weaknesses,
+            "potential_applications": [],
+            "key_takeaways": key_takeaways,
+            "related_work_comparison": "",
             "critic_review": critic_review_text,
             "based_on_full_text": result.get("has_full_text", False),
             "analyzed_at": datetime.now().isoformat(),
+            # 保留原始数据供调试
+            "_pipeline_version": result.get("pipeline_version", "unknown"),
+            "_analyst_output": analyst_output,
+            "_reader_output": reader_output,
         }
 
         # 保存分析结果到数据库
         if storage:
             storage.update_paper_analysis(
                 paper_id=paper_id,
-                analysis=detailed_analysis,
+                analysis=detailed_analysis_result,
                 score=final_score,
                 recommendation=recommendation,
             )
@@ -504,8 +652,8 @@ async def do_analyze_task(task_id: str, paper_id: str):
                 "score": final_score,
                 "recommendation": recommendation,
                 "used_fulltext": result.get("has_full_text", False),
-                "summary": structured.get("one_sentence_summary", "")[:200],
-                "key_takeaways": structured.get("key_takeaways", [])[:3],
+                "summary": one_sentence_summary[:200] if one_sentence_summary else "",
+                "key_takeaways": key_takeaways[:3] if key_takeaways else [],
                 "innovation_score": innovation,
                 "practicality_score": practicality,
             }
@@ -514,8 +662,8 @@ async def do_analyze_task(task_id: str, paper_id: str):
         if obs:
             obs.track_task_complete("analyst", task_id, True, 0)
             obs.track_agent_state_change("analyst", "working", "idle")
-            summary_text = structured.get("one_sentence_summary", "")[:60]
-            obs.log(EventType.AGENT_COMPLETED, f"分析完成: {paper_data.title[:40]}... [{recommendation}] {summary_text}", source="analyst", data={"score": final_score, "recommendation": recommendation})
+            summary_text = one_sentence_summary[:60] if one_sentence_summary else ""
+            obs.log(EventType.TASK_COMPLETED, f"分析完成: {paper_data.title[:40]}... [{recommendation}] {summary_text}", source="analyst", data={"score": final_score, "recommendation": recommendation})
 
     except Exception as e:
         import traceback
@@ -883,6 +1031,140 @@ async def settings_page(request: Request):
 
 # ==================== API路由 ====================
 
+# ==================== 健康检查端点 ====================
+
+@app.get("/health")
+async def health_check():
+    """基础健康检查（K8s liveness probe）"""
+    return {"status": "alive", "timestamp": datetime.now().isoformat()}
+
+
+@app.get("/health/ready")
+async def readiness_check():
+    """就绪检查（K8s readiness probe）"""
+    try:
+        from src.services.health import get_health_endpoint
+        endpoint = get_health_endpoint()
+        return await endpoint.readiness()
+    except Exception as e:
+        return {"status": "not_ready", "error": str(e)}
+
+
+@app.get("/health/full")
+async def full_health_check():
+    """完整健康检查报告"""
+    try:
+        from src.services.health import get_health_endpoint
+        endpoint = get_health_endpoint()
+        return await endpoint.full_health()
+    except Exception as e:
+        return {"error": str(e), "status": "unknown"}
+
+
+# ==================== Prometheus 指标端点 ====================
+
+@app.get("/metrics")
+async def prometheus_metrics():
+    """Prometheus 指标端点
+
+    供 Prometheus 服务器抓取指标数据。
+    安装可观测性依赖: pip install paperagent[observability]
+    """
+    from fastapi.responses import Response
+
+    try:
+        from src.services.observability import get_observability_service
+        obs = get_observability_service()
+        return Response(
+            content=obs.get_prometheus_metrics(),
+            media_type=obs.get_prometheus_content_type(),
+        )
+    except Exception as e:
+        return Response(
+            content=f"# Error: {e}\n".encode(),
+            media_type="text/plain",
+        )
+
+
+@app.get("/api/health")
+async def api_health():
+    """健康检查API - 返回详细的系统健康状态"""
+    try:
+        from src.services.health import get_health_checker, HealthStatus
+        checker = get_health_checker()
+        health = await checker.check_all()
+
+        return {
+            "status": health.status.value,
+            "timestamp": health.timestamp.isoformat(),
+            "uptime_seconds": health.uptime_seconds,
+            "components": {c.name: c.to_dict() for c in health.components},
+            "summary": {
+                "total": len(health.components),
+                "healthy": sum(1 for c in health.components if c.status == HealthStatus.HEALTHY),
+                "degraded": sum(1 for c in health.components if c.status == HealthStatus.DEGRADED),
+                "unhealthy": sum(1 for c in health.components if c.status == HealthStatus.UNHEALTHY),
+            }
+        }
+    except Exception as e:
+        return {"error": str(e), "status": "unknown"}
+
+
+@app.get("/api/health/llm")
+async def api_health_llm():
+    """LLM服务健康检查 - 包含熔断器状态"""
+    try:
+        from src.services.llm import get_llm_service
+        from src.services.health import get_health_checker
+
+        llm = get_llm_service()
+        checker = get_health_checker()
+
+        # 获取LLM组件健康状态
+        llm_health = await checker.check_component("llm")
+
+        # 获取熔断器统计
+        circuit_stats = llm.get_circuit_stats()
+
+        return {
+            "status": llm_health.status.value,
+            "message": llm_health.message,
+            "latency_ms": llm_health.latency_ms,
+            "mode": "cli" if llm.use_cli else "sdk",
+            "circuit_breaker": circuit_stats.get("circuit_breaker", {}),
+            "call_stats": {
+                "total_calls": circuit_stats.get("total_calls", 0),
+                "successful_calls": circuit_stats.get("successful_calls", 0),
+                "failed_calls": circuit_stats.get("failed_calls", 0),
+                "circuit_open_count": circuit_stats.get("circuit_open_count", 0),
+            }
+        }
+    except Exception as e:
+        return {"error": str(e), "status": "unknown"}
+
+
+@app.get("/api/health/resilience")
+async def api_health_resilience():
+    """可靠性基础设施状态"""
+    try:
+        from src.services.resilience import get_circuit_registry
+
+        registry = get_circuit_registry()
+        stats = registry.get_all_stats()
+
+        return {
+            "status": "healthy",
+            "circuit_breakers": stats,
+            "summary": {
+                "total_breakers": len(stats),
+                "open_breakers": sum(1 for s in stats.values() if s.get("state") == "open"),
+                "half_open_breakers": sum(1 for s in stats.values() if s.get("state") == "half_open"),
+            }
+        }
+    except Exception as e:
+        return {"error": str(e), "status": "unknown"}
+
+
 @app.get("/api/stats")
 async def api_stats():
     """获取统计数据API"""
@@ -931,16 +1213,16 @@ async def api_papers(
 
 
 @app.post("/api/crawl")
-async def api_start_crawl(background_tasks: BackgroundTasks, source: str = "all", max_results: int = 20):
+async def api_start_crawl(request: CrawlRequest, background_tasks: BackgroundTasks):
     """触发爬取API
 
-    Args:
-        source: 数据源，可选值：all, arxiv, semantic_scholar, huggingface, papers_with_code, dblp
-        max_results: 每个源的最大获取数量
+    使用 Pydantic 模型验证输入：
+    - source: 数据源白名单 (all, arxiv, semantic_scholar, huggingface, papers_with_code, dblp)
+    - max_results: 1-100 限制，防止资源耗尽
     """
     task_id = str(uuid.uuid4())[:8]
-    background_tasks.add_task(do_crawl_task, task_id, source, max_results)
-    return {"status": "started", "task_id": task_id, "message": "开始爬取论文..."}
+    background_tasks.add_task(do_crawl_task, task_id, request.source, request.max_results)
+    return {"status": "started", "task_id": task_id, "source": request.source, "message": "开始爬取论文..."}
 
 
 @app.get("/api/sources")
@@ -1045,26 +1327,21 @@ async def api_cleanup_cache():
 
 
 @app.post("/api/search")
-async def api_search_papers(
-    background_tasks: BackgroundTasks,
-    query: str,
-    sources: str = "all",
-    max_results: int = 20
-):
+async def api_search_papers(request: SearchRequest, background_tasks: BackgroundTasks):
     """搜索论文API
 
-    Args:
-        query: 搜索关键词
-        sources: 逗号分隔的数据源列表，或 "all"
-        max_results: 每个源的最大获取数量
+    使用 Pydantic 模型验证输入：
+    - query: 1-500 字符限制
+    - sources: 逗号分隔的数据源列表，或 'all'
+    - max_results: 1-100 限制
     """
     task_id = str(uuid.uuid4())[:8]
 
     # 解析 sources
-    source_list = None if sources == "all" else [s.strip() for s in sources.split(",")]
+    source_list = None if request.sources == "all" else [s.strip() for s in request.sources.split(",")]
 
-    background_tasks.add_task(do_search_task, task_id, query, source_list, max_results)
-    return {"status": "started", "task_id": task_id, "query": query, "message": "开始搜索论文..."}
+    background_tasks.add_task(do_search_task, task_id, request.query, source_list, request.max_results)
+    return {"status": "started", "task_id": task_id, "query": request.query, "message": "开始搜索论文..."}
 
 
 @app.post("/api/analyze/{paper_id}")
@@ -1088,11 +1365,15 @@ async def api_analyze_paper(paper_id: str):
 
 
 @app.post("/api/report/generate")
-async def api_generate_report(background_tasks: BackgroundTasks, report_type: str = "daily"):
-    """生成报告API"""
+async def api_generate_report(request: ReportRequest, background_tasks: BackgroundTasks):
+    """生成报告API
+
+    使用 Pydantic 模型验证输入：
+    - report_type: 白名单 (daily, weekly, digest, summary, trend)
+    """
     task_id = str(uuid.uuid4())[:8]
-    background_tasks.add_task(do_generate_report, task_id, report_type)
-    return {"status": "started", "task_id": task_id, "type": report_type, "message": "开始生成报告..."}
+    background_tasks.add_task(do_generate_report, task_id, request.report_type)
+    return {"status": "started", "task_id": task_id, "type": request.report_type, "message": "开始生成报告..."}
 
 
 @app.get("/api/task/{task_id}")
@@ -1325,6 +1606,41 @@ async def api_get_agent(agent_id: str):
         raise
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+
+@app.get("/api/settings")
+async def api_get_settings():
+    """获取设置API"""
+    try:
+        from src.services.scheduler import get_scheduler
+        scheduler = get_scheduler()
+        scheduler_status = scheduler.get_status()
+
+        # 默认设置
+        return {
+            "sources": {
+                "arxiv": True,
+                "semantic_scholar": True,
+                "huggingface": False,
+                "dblp": True,
+                "openreview": True,
+                "acl_anthology": True,
+                "cvf": True,
+                "papers_with_code": False,
+            },
+            "scheduler": {
+                "crawl_time": "08:00",
+                "report_time": "18:00",
+                "enabled": scheduler_status.get("running", False),
+            },
+            "notifications": {
+                "email": False,
+                "desktop": True,
+                "webhook": "",
+            },
+        }
+    except Exception as e:
+        return {"error": str(e)}
 
 
 @app.post("/api/settings")
@@ -1837,6 +2153,488 @@ async def cleanup_crawler_cache():
         return {"success": True, "cleaned": count}
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+
+# ==================== 论文精讲 API ====================
+
+@app.get("/lecture", response_class=HTMLResponse)
+async def lecture_page(request: Request):
+    """精讲页面"""
+    storage = get_storage()
+    lectures = storage.get_lectures(limit=20) if storage else []
+
+    return templates.TemplateResponse("lecture.html", {
+        "request": request,
+        "page": "lecture",
+        "lectures": lectures,
+    })
+
+
+@app.get("/lecture/{lecture_id}", response_class=HTMLResponse)
+async def lecture_detail_page(request: Request, lecture_id: str):
+    """精讲详情页"""
+    storage = get_storage()
+    lecture = storage.get_lecture(lecture_id) if storage else None
+
+    if not lecture:
+        raise HTTPException(status_code=404, detail="Lecture not found")
+
+    return templates.TemplateResponse("lecture_detail.html", {
+        "request": request,
+        "page": "lecture",
+        "lecture": lecture,
+    })
+
+
+@app.post("/api/lecture/upload")
+async def api_upload_pdf(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    title: str = Form(None),
+    auto_generate: bool = Form(False),
+):
+    """上传PDF文件并创建精讲任务
+
+    与爬取的论文使用相同的处理流程：
+    - 提取arXiv ID（如果有）
+    - 去重检查（按arXiv ID或标题）
+    - 如果是已有论文，更新PDF信息并关联
+    - 如果是新论文，创建新记录
+
+    Args:
+        file: PDF文件
+        title: 论文标题（可选，不提供则从PDF提取）
+        auto_generate: 是否自动生成精讲
+    """
+    import uuid as uuid_module
+    import re
+    from pathlib import Path
+
+    # 1. 验证文件类型
+    if not file.filename or not file.filename.lower().endswith('.pdf'):
+        return {"success": False, "error": "请上传PDF文件"}
+
+    # 读取文件内容
+    content = await file.read()
+
+    # 检查PDF magic bytes
+    if not content.startswith(b'%PDF'):
+        return {"success": False, "error": "无效的PDF文件格式"}
+
+    # 限制文件大小 (50MB)
+    if len(content) > 50 * 1024 * 1024:
+        return {"success": False, "error": "文件过大，最大支持50MB"}
+
+    # 2. 临时保存文件用于提取
+    upload_dir = Path("data/uploads")
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    temp_id = uuid_module.uuid4().hex[:12]
+    safe_filename = file.filename.replace(" ", "_").replace("/", "_").replace("\\", "_")
+    temp_pdf_path = upload_dir / f"temp_{temp_id}_{safe_filename}"
+
+    try:
+        with open(temp_pdf_path, "wb") as f:
+            f.write(content)
+    except Exception as e:
+        return {"success": False, "error": f"文件保存失败: {str(e)}"}
+
+    # 3. 提取PDF文本和元数据
+    full_text = ""
+    page_count = 0
+    extracted_title = title or ""
+    arxiv_id = None
+    authors = []
+
+    try:
+        from src.agents.pdf_specialist import PDFSpecialist
+        pdf_specialist = PDFSpecialist()
+        extract_result = pdf_specialist.extract_text_from_pdf(temp_pdf_path)
+
+        if extract_result.get("success"):
+            full_text = extract_result.get("text", "")
+            page_count = extract_result.get("page_count", 0)
+
+            # 尝试提取arXiv ID
+            arxiv_patterns = [
+                r'arXiv:(\d{4}\.\d{4,5}(?:v\d+)?)',
+                r'arxiv\.org/abs/(\d{4}\.\d{4,5}(?:v\d+)?)',
+                r'arxiv\.org/pdf/(\d{4}\.\d{4,5}(?:v\d+)?)',
+            ]
+            for pattern in arxiv_patterns:
+                match = re.search(pattern, full_text[:5000], re.IGNORECASE)
+                if match:
+                    arxiv_id = match.group(1)
+                    # 移除版本号进行匹配
+                    arxiv_id = re.sub(r'v\d+$', '', arxiv_id)
+                    break
+
+            # 尝试从PDF内容提取标题（如果未提供）
+            if not extracted_title and full_text:
+                lines = full_text.strip().split('\n')[:10]
+                for line in lines:
+                    line = line.strip()
+                    # 跳过arXiv标识行
+                    if 'arxiv' in line.lower():
+                        continue
+                    if len(line) > 15 and len(line) < 250:
+                        extracted_title = line
+                        break
+
+    except Exception as e:
+        # 文本提取失败不阻止上传
+        pass
+
+    if not extracted_title:
+        extracted_title = file.filename.replace('.pdf', '').replace('_', ' ')
+
+    # 4. 去重检查
+    storage = get_storage()
+    existing_paper = None
+    is_duplicate = False
+
+    if storage:
+        existing_paper = storage.find_duplicate(extracted_title, arxiv_id)
+        if existing_paper:
+            is_duplicate = True
+            paper_id = existing_paper.id
+
+            # 重命名PDF文件使用已存在的paper_id
+            final_pdf_path = upload_dir / f"{paper_id.replace(':', '_')}_{safe_filename}"
+            try:
+                import shutil
+                if temp_pdf_path != final_pdf_path:
+                    shutil.move(str(temp_pdf_path), str(final_pdf_path))
+            except Exception:
+                final_pdf_path = temp_pdf_path
+
+            # 更新PDF信息
+            storage.update_paper_pdf(paper_id, str(final_pdf_path), full_text)
+
+    # 5. 如果不是重复，创建新论文记录
+    if not is_duplicate:
+        if arxiv_id:
+            paper_id = f"arxiv:{arxiv_id}"
+        else:
+            paper_id = f"uploaded:{uuid_module.uuid4().hex[:12]}"
+
+        # 重命名临时文件
+        final_pdf_path = upload_dir / f"{paper_id.replace(':', '_')}_{safe_filename}"
+        try:
+            import shutil
+            if temp_pdf_path != final_pdf_path:
+                shutil.move(str(temp_pdf_path), str(final_pdf_path))
+        except Exception:
+            final_pdf_path = temp_pdf_path
+
+        if storage:
+            from src.services.storage import StoredPaper
+            from datetime import datetime
+
+            paper = StoredPaper(
+                id=paper_id,
+                title=extracted_title,
+                authors=authors,
+                abstract=full_text[:1500] if full_text else "",
+                source="arxiv" if arxiv_id else "upload",
+                url=f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else "",
+                pdf_url=str(final_pdf_path),
+                published_date=datetime.now().strftime("%Y-%m-%d"),
+                full_text=full_text,
+                pdf_local_path=str(final_pdf_path),
+                pdf_downloaded=True,
+            )
+            storage.add_paper(paper)
+    else:
+        final_pdf_path = upload_dir / f"{paper_id.replace(':', '_')}_{safe_filename}"
+
+    result = {
+        "success": True,
+        "paper_id": paper_id,
+        "title": extracted_title,
+        "filename": file.filename,
+        "page_count": page_count,
+        "text_length": len(full_text),
+        "pdf_path": str(final_pdf_path),
+        "is_duplicate": is_duplicate,
+        "arxiv_id": arxiv_id,
+    }
+
+    if is_duplicate:
+        result["message"] = f"论文已存在，已关联到现有记录: {paper_id}"
+
+    # 6. 可选：自动触发精讲生成
+    if auto_generate:
+        task_id = str(uuid_module.uuid4())[:8]
+
+        async def do_generate():
+            running_tasks[task_id] = {
+                "status": "running",
+                "progress": 0,
+                "message": "正在生成精讲...",
+                "current_section": None,
+            }
+            try:
+                from src.agents.lecture import LectureAgent
+                lecture_agent = LectureAgent()
+
+                # 定义进度回调函数
+                def progress_callback(progress: int, message: str, section: str | None):
+                    running_tasks[task_id].update({
+                        "progress": progress,
+                        "message": message,
+                        "current_section": section,
+                    })
+
+                report = await lecture_agent.generate_lecture(
+                    paper_id=paper_id,
+                    title=extracted_title,
+                    abstract=full_text[:1000] if full_text else "",
+                    pdf_content=full_text,
+                    progress_callback=progress_callback,
+                )
+
+                if storage:
+                    storage.add_lecture(report.model_dump())
+
+                running_tasks[task_id] = {
+                    "status": "completed",
+                    "progress": 100,
+                    "message": "精讲生成完成",
+                    "result": {"lecture_id": report.id}
+                }
+            except Exception as e:
+                import traceback
+                running_tasks[task_id] = {
+                    "status": "failed",
+                    "message": f"生成失败: {str(e)}",
+                    "error": str(e),
+                }
+
+        asyncio.create_task(do_generate())
+        result["task_id"] = task_id
+        result["auto_generate"] = True
+
+    return result
+
+
+@app.post("/api/lecture/generate/{paper_id}")
+async def api_generate_lecture(paper_id: str, background_tasks: BackgroundTasks):
+    """为指定论文生成精讲"""
+    task_id = str(uuid.uuid4())[:8]
+
+    async def do_generate():
+        running_tasks[task_id] = {
+            "status": "running",
+            "progress": 0,
+            "message": "正在生成精讲...",
+            "current_section": None,
+        }
+        try:
+            storage = get_storage()
+            paper = storage.get_paper(paper_id) if storage else None
+
+            if not paper:
+                running_tasks[task_id] = {"status": "failed", "message": f"论文 {paper_id} 不存在"}
+                return
+
+            from src.agents.lecture import LectureAgent
+            lecture_agent = LectureAgent()
+
+            # 定义进度回调函数
+            def progress_callback(progress: int, message: str, section: str | None):
+                running_tasks[task_id].update({
+                    "progress": progress,
+                    "message": message,
+                    "current_section": section,
+                })
+
+            # 获取PDF内容（如果有）
+            pdf_content = paper.full_text if hasattr(paper, 'full_text') else ""
+
+            report = await lecture_agent.generate_lecture(
+                paper_id=paper_id,
+                title=paper.title,
+                abstract=paper.abstract,
+                pdf_content=pdf_content,
+                progress_callback=progress_callback,
+            )
+
+            # 保存到数据库
+            if storage:
+                storage.add_lecture(report.model_dump())
+
+            running_tasks[task_id] = {
+                "status": "completed",
+                "progress": 100,
+                "message": "精讲生成完成",
+                "result": {"lecture_id": report.id}
+            }
+
+        except Exception as e:
+            import traceback
+            running_tasks[task_id] = {
+                "status": "failed",
+                "message": f"生成失败: {str(e)}",
+                "error": str(e),
+                "trace": traceback.format_exc()
+            }
+
+    import asyncio
+    asyncio.create_task(do_generate())
+    return {"status": "started", "task_id": task_id, "paper_id": paper_id}
+
+
+@app.get("/api/lecture/{lecture_id}")
+async def api_get_lecture(lecture_id: str):
+    """获取精讲报告"""
+    storage = get_storage()
+    lecture = storage.get_lecture(lecture_id) if storage else None
+
+    if not lecture:
+        raise HTTPException(status_code=404, detail="Lecture not found")
+
+    return {"success": True, "lecture": lecture}
+
+
+@app.get("/api/lectures")
+async def api_get_lectures(limit: int = 20, paper_id: str = None):
+    """获取精讲列表"""
+    storage = get_storage()
+    lectures = storage.get_lectures(limit=limit, paper_id=paper_id) if storage else []
+    return {"success": True, "lectures": lectures, "total": len(lectures)}
+
+
+@app.delete("/api/lecture/{lecture_id}")
+async def api_delete_lecture(lecture_id: str):
+    """删除精讲报告"""
+    storage = get_storage()
+    if not storage:
+        return {"success": False, "error": "存储服务不可用"}
+
+    if storage.delete_lecture(lecture_id):
+        return {"success": True, "message": f"精讲 {lecture_id} 已删除"}
+    return {"success": False, "error": "删除失败"}
+
+
+@app.post("/api/lecture/{lecture_id}/qa")
+async def api_lecture_qa(lecture_id: str, request: Request):
+    """精讲问答"""
+    try:
+        data = await request.json()
+        question = data.get("question", "")
+        session_id = data.get("session_id")
+
+        if not question:
+            return {"success": False, "error": "问题不能为空"}
+
+        storage = get_storage()
+        lecture = storage.get_lecture(lecture_id) if storage else None
+
+        if not lecture:
+            raise HTTPException(status_code=404, detail="Lecture not found")
+
+        # 获取或创建会话
+        session = None
+        if session_id:
+            session = storage.get_qa_session(session_id)
+
+        if not session:
+            # 创建新会话
+            session_id = f"qa_{uuid.uuid4().hex[:8]}"
+            paper = storage.get_paper(lecture['paper_id'])
+            paper_context = paper.abstract if paper else ""
+            if paper and hasattr(paper, 'full_text') and paper.full_text:
+                paper_context = paper.full_text[:8000]
+
+            session = {
+                "id": session_id,
+                "lecture_id": lecture_id,
+                "messages": [],
+                "paper_context": paper_context,
+            }
+            storage.add_qa_session(session)
+
+        # 添加用户问题
+        from datetime import datetime
+        user_msg = {
+            "role": "user",
+            "content": question,
+            "timestamp": datetime.now().isoformat(),
+            "references": []
+        }
+        session["messages"].append(user_msg)
+
+        # 生成回答
+        from src.agents.lecture import LectureAgent
+        lecture_agent = LectureAgent()
+
+        from src.models.lecture import QAMessage
+        history = [QAMessage(**m) for m in session["messages"][:-1]]
+
+        answer = await lecture_agent.answer_question(
+            lecture_id=lecture_id,
+            question=question,
+            paper_context=session.get("paper_context", ""),
+            history=history,
+        )
+
+        # 添加助手回答
+        assistant_msg = answer.model_dump()
+        assistant_msg["timestamp"] = assistant_msg["timestamp"].isoformat() if hasattr(assistant_msg["timestamp"], "isoformat") else str(assistant_msg["timestamp"])
+        session["messages"].append(assistant_msg)
+
+        # 更新会话
+        storage.update_qa_session(session_id, session["messages"])
+
+        return {
+            "success": True,
+            "session_id": session_id,
+            "answer": assistant_msg,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        import traceback
+        return {"success": False, "error": str(e), "trace": traceback.format_exc()}
+
+
+@app.get("/api/lecture/{lecture_id}/qa/history")
+async def api_get_qa_history(lecture_id: str, session_id: str = None):
+    """获取问答历史"""
+    storage = get_storage()
+
+    if session_id:
+        session = storage.get_qa_session(session_id)
+        if session:
+            return {"success": True, "session": session}
+        return {"success": False, "error": "会话不存在"}
+
+    # 返回该精讲的所有会话（简化实现）
+    return {"success": True, "sessions": []}
+
+
+# ==================== PDF Chat 路由 ====================
+
+from src.web.pdf_chat_routes import router as pdf_chat_router
+app.include_router(pdf_chat_router, prefix="/api/pdf-chat", tags=["PDF Chat"])
+
+
+# ==================== Vue SPA 支持 ====================
+
+@app.get("/app", response_class=HTMLResponse)
+@app.get("/app/{full_path:path}", response_class=HTMLResponse)
+async def serve_vue_spa(request: Request, full_path: str = ""):
+    """Serve Vue SPA for /app routes"""
+    index_html = FRONTEND_DIST / "index.html"
+    if index_html.exists():
+        return HTMLResponse(content=index_html.read_text(encoding="utf-8"))
+    # Fallback to Jinja2 dashboard during transition
+    return templates.TemplateResponse(
+        "dashboard.html",
+        {"request": request, "page": "dashboard"}
+    )
 
 
 # ==================== 启动入口 ====================

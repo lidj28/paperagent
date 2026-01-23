@@ -1,16 +1,53 @@
-"""LLM Service - 支持 Claude CLI 和 Anthropic SDK 两种模式"""
+"""LLM Service - 支持 Claude CLI 和 Anthropic SDK 两种模式
+
+集成可靠性基础设施：
+- 熔断器保护：防止级联故障
+- 智能重试：指数退避 + 抖动
+- 超时控制：防止无限等待
+- Provider 抽象：支持多 Provider 切换
+- 预算管理：context/vision/tool 预算控制
+- 审计服务：3 天保留的调用记录
+"""
 import asyncio
 import json
 import logging
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from enum import Enum
 from pathlib import Path
+from typing import Optional
 
 from src.config import get_settings
+from src.services.resilience import (
+    CircuitBreaker,
+    CircuitBreakerConfig,
+    CircuitBreakerError,
+    RetryConfig,
+    RetryExhaustedError,
+    retry_async,
+    with_timeout,
+    TimeoutError as ResilienceTimeoutError,
+)
+
+# 导入 Provider 和审计服务
+from src.services.llm_provider import (
+    ModelTier as ProviderModelTier,
+    ProviderCapability,
+    BudgetConfig,
+    BudgetManager,
+    CallContext,
+    Message,
+    ContentBlock,
+    ContentType,
+    get_provider_manager,
+    estimate_tokens,
+)
+from src.services.llm_audit import get_llm_audit_service
 
 # 设置日志
 logger = logging.getLogger(__name__)
@@ -75,6 +112,32 @@ def _get_api_key_from_helper() -> str | None:
     return None
 
 
+def _get_claude_path() -> str:
+    """获取 Claude CLI 的完整路径
+
+    在 Windows 上，subprocess 可能无法直接找到 PATH 中的命令，
+    需要使用完整路径或 .cmd 扩展名。
+    """
+    # 尝试使用 shutil.which 查找
+    claude_path = shutil.which("claude")
+    if claude_path:
+        return claude_path
+
+    # Windows 特殊处理：尝试 .cmd 扩展名
+    if sys.platform == "win32":
+        claude_cmd = shutil.which("claude.cmd")
+        if claude_cmd:
+            return claude_cmd
+
+        # 常见安装位置
+        npm_path = Path(os.environ.get("APPDATA", "")) / "npm" / "claude.cmd"
+        if npm_path.exists():
+            return str(npm_path)
+
+    # 回退到默认命令名（可能会失败）
+    return "claude"
+
+
 def _init_env() -> None:
     """初始化环境变量"""
     settings = _load_claude_settings()
@@ -98,12 +161,91 @@ _init_env()
 
 
 class LLMService:
-    """LLM 服务 - 支持 CLI 和 SDK 两种模式"""
+    """LLM 服务 - 支持 CLI 和 SDK 两种模式
 
-    def __init__(self):
+    集成可靠性机制：
+    - 熔断器：5次连续失败后熔断，60秒后尝试恢复
+    - 重试：指数退避重试，最多3次
+    - 超时：单次调用120秒超时
+    - Provider 抽象：支持 Anthropic SDK / CLI 切换
+    - 预算管理：token/image/tool 预算控制
+    - 审计服务：记录所有调用，3天保留
+    """
+
+    # 熔断器配置
+    CIRCUIT_CONFIG = CircuitBreakerConfig(
+        failure_threshold=5,      # 5次失败后熔断
+        recovery_timeout=60.0,    # 60秒后尝试恢复
+        success_threshold=2,      # 2次成功后关闭熔断
+        half_open_max_calls=3,    # 半开状态最多3次测试
+    )
+
+    # 重试配置
+    RETRY_CONFIG = RetryConfig(
+        max_attempts=3,
+        initial_delay=2.0,
+        max_delay=30.0,
+        exponential_base=2.0,
+        jitter=True,
+    )
+
+    # 超时配置
+    CALL_TIMEOUT = 120.0  # 单次调用超时（秒）
+    STREAM_TIMEOUT = 60   # 流式响应无数据超时（秒）
+
+    def __init__(self, budget_config: Optional[BudgetConfig] = None):
         self.settings = get_settings()
         self.use_cli = USE_CLI_MODE
         _init_env()
+
+        # 初始化熔断器
+        self._circuit_breaker = CircuitBreaker(
+            "llm_service",
+            self.CIRCUIT_CONFIG,
+            on_state_change=self._on_circuit_state_change,
+        )
+
+        # 初始化 Provider 管理器和审计服务
+        self._provider_manager = get_provider_manager()
+        self._audit_service = get_llm_audit_service()
+
+        # 初始化预算管理器
+        self._budget_manager = BudgetManager(budget_config or BudgetConfig.standard())
+
+        # 统计信息
+        self._stats = {
+            "total_calls": 0,
+            "successful_calls": 0,
+            "failed_calls": 0,
+            "circuit_open_count": 0,
+        }
+
+    def set_budget(self, config: BudgetConfig) -> None:
+        """设置预算配置"""
+        self._budget_manager = BudgetManager(config)
+
+    def reset_budget(self) -> None:
+        """重置预算使用统计"""
+        self._budget_manager.reset()
+
+    def get_budget_status(self) -> dict:
+        """获取预算使用状态"""
+        return self._budget_manager.to_dict()
+
+    def _on_circuit_state_change(self, old_state, new_state) -> None:
+        """熔断器状态变化回调"""
+        from src.services.resilience import CircuitState
+        logger.warning(f"LLM服务熔断器状态变化: {old_state.value} → {new_state.value}")
+        if new_state == CircuitState.OPEN:
+            self._stats["circuit_open_count"] += 1
+            logger.error("LLM服务已熔断！将在60秒后尝试恢复。")
+
+    def get_circuit_stats(self) -> dict:
+        """获取熔断器统计信息"""
+        return {
+            **self._stats,
+            "circuit_breaker": self._circuit_breaker.get_stats(),
+        }
 
     def _get_model_name(self, tier: ModelTier) -> str:
         """Get model name from tier"""
@@ -121,26 +263,41 @@ class LLMService:
         max_tokens: int | None = None,
         max_retries: int = 3,
     ) -> str:
-        """通过 Claude CLI 调用（自动处理代理和认证）- 流式输出，支持断流重试"""
-        import sys
-        import select
+        """通过 Claude CLI 调用（自动处理代理和认证）- 流式输出，支持断流重试
 
-        for attempt in range(max_retries):
-            try:
-                result = await self._call_cli_once(prompt, system_prompt, max_tokens, attempt + 1)
-                return result
-            except TimeoutError as e:
-                if attempt < max_retries - 1:
-                    print(f"\n    [LLM] 响应超时，重试 ({attempt + 2}/{max_retries})...")
-                else:
-                    raise RuntimeError(f"Claude CLI 多次超时: {e}")
-            except Exception as e:
-                if attempt < max_retries - 1 and "timeout" in str(e).lower():
-                    print(f"\n    [LLM] 连接中断，重试 ({attempt + 2}/{max_retries})...")
-                else:
-                    raise
+        集成可靠性机制：
+        - 熔断器保护：防止级联故障
+        - 智能重试：指数退避 + 抖动
+        """
+        self._stats["total_calls"] += 1
 
-        raise RuntimeError("Claude CLI 调用失败")
+        async def _execute_call():
+            """实际执行调用（被熔断器保护）"""
+            return await self._call_cli_once(prompt, system_prompt, max_tokens, 1)
+
+        try:
+            # 通过熔断器执行，带重试
+            result = await retry_async(
+                lambda: self._circuit_breaker.execute(_execute_call),
+                self.RETRY_CONFIG,
+            )
+            self._stats["successful_calls"] += 1
+            return result
+
+        except CircuitBreakerError as e:
+            self._stats["failed_calls"] += 1
+            logger.error(f"LLM服务熔断中，拒绝请求: {e}")
+            raise RuntimeError(f"LLM服务暂时不可用（熔断中），请稍后重试") from e
+
+        except RetryExhaustedError as e:
+            self._stats["failed_calls"] += 1
+            logger.error(f"LLM调用重试耗尽: {e.last_error}")
+            raise RuntimeError(f"LLM调用失败，已重试{e.attempts}次: {e.last_error}") from e
+
+        except Exception as e:
+            self._stats["failed_calls"] += 1
+            logger.error(f"LLM调用异常: {e}")
+            raise
 
     async def _call_cli_once(
         self,
@@ -152,7 +309,8 @@ class LLMService:
         """单次 CLI 调用"""
         # 构建命令 - 使用流式输出
         # 注意: --output-format stream-json 配合 -p 需要 --verbose
-        cmd = ["claude", "-p", "--verbose", "--output-format", "stream-json"]
+        claude_path = _get_claude_path()
+        cmd = [claude_path, "-p", "--verbose", "--output-format", "stream-json"]
 
         if system_prompt:
             cmd.extend(["--append-system-prompt", system_prompt])
@@ -281,8 +439,9 @@ class LLMService:
         # claude 支持直接读取文件
         full_prompt = f"请分析以下文件：{file_path}\n\n{prompt}"
 
+        claude_path = _get_claude_path()
         cmd = [
-            "claude", "-p", full_prompt,
+            claude_path, "-p", full_prompt,
             "--output-format", "text",
             "--allowed-tools", "Read",  # 只允许读取文件
         ]
@@ -316,29 +475,106 @@ class LLMService:
         tier: ModelTier = ModelTier.SONNET,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        job_id: str | None = None,
+        paper_id: str | None = None,
     ) -> str:
-        """生成文本 - 自动选择 CLI 或 SDK 模式"""
-        if self.use_cli:
-            return await self._call_cli(prompt, system_prompt, max_tokens)
+        """生成文本 - 自动选择 CLI 或 SDK 模式
 
-        # SDK 模式
-        import anthropic
+        CLI模式已集成熔断器，SDK模式也添加熔断器保护。
+        集成审计服务和预算管理。
+        """
+        # 预算检查
+        estimated_tokens = estimate_tokens(prompt)
+        if not self._budget_manager.check_context_budget(estimated_tokens):
+            warnings = self._budget_manager.get_warnings()
+            logger.warning(f"Context budget warning: {warnings}")
+            # 继续执行但记录警告
 
-        # 检查是否需要分块
-        if len(prompt) > CHUNK_SIZE_CHARS:
-            return await self._generate_chunked(prompt, system_prompt, tier, max_tokens)
-
-        client = anthropic.Anthropic()
-        model = self._get_model_name(tier)
-
-        response = client.messages.create(
-            model=model,
-            max_tokens=max_tokens or 8192,
-            system=system_prompt or self.settings.llm.default_system_prompt,
-            messages=[{"role": "user", "content": prompt}],
+        # 开始审计
+        provider_tier = ProviderModelTier(tier.value)
+        audit_context = self._audit_service.start_call(
+            provider="cli" if self.use_cli else "anthropic",
+            model=self._get_model_name(tier),
+            tier=provider_tier,
+            capability=ProviderCapability.TEXT,
+            job_id=job_id,
+            paper_id=paper_id,
         )
+        audit_context.prompt_tokens = estimated_tokens
 
-        return response.content[0].text if response.content else ""
+        try:
+            if self.use_cli:
+                result = await self._call_cli(prompt, system_prompt, max_tokens)
+            else:
+                result = await self._generate_sdk(prompt, system_prompt, tier, max_tokens, temperature)
+
+            # 记录 token 使用
+            output_tokens = estimate_tokens(result)
+            audit_context.output_tokens = output_tokens
+            self._budget_manager.record_input_tokens(estimated_tokens)
+            self._budget_manager.record_output_tokens(output_tokens)
+
+            # 结束审计
+            self._audit_service.end_call(audit_context, success=True)
+
+            return result
+
+        except Exception as e:
+            self._audit_service.end_call(audit_context, success=False, error=str(e))
+            raise
+
+    async def _generate_sdk(
+        self,
+        prompt: str,
+        system_prompt: str | None = None,
+        tier: ModelTier = ModelTier.SONNET,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+    ) -> str:
+        """SDK 模式生成（带熔断器保护）"""
+        self._stats["total_calls"] += 1
+
+        async def _sdk_call():
+            import anthropic
+
+            # 检查是否需要分块
+            if len(prompt) > CHUNK_SIZE_CHARS:
+                return await self._generate_chunked(prompt, system_prompt, tier, max_tokens)
+
+            client = anthropic.Anthropic()
+            model = self._get_model_name(tier)
+
+            response = client.messages.create(
+                model=model,
+                max_tokens=max_tokens or 8192,
+                system=system_prompt or self.settings.llm.default_system_prompt,
+                messages=[{"role": "user", "content": prompt}],
+            )
+
+            return response.content[0].text if response.content else ""
+
+        try:
+            result = await retry_async(
+                lambda: self._circuit_breaker.execute(_sdk_call),
+                self.RETRY_CONFIG,
+            )
+            self._stats["successful_calls"] += 1
+            return result
+
+        except CircuitBreakerError as e:
+            self._stats["failed_calls"] += 1
+            logger.error(f"LLM服务熔断中，拒绝请求: {e}")
+            raise RuntimeError(f"LLM服务暂时不可用（熔断中），请稍后重试") from e
+
+        except RetryExhaustedError as e:
+            self._stats["failed_calls"] += 1
+            logger.error(f"LLM调用重试耗尽: {e.last_error}")
+            raise RuntimeError(f"LLM调用失败，已重试{e.attempts}次: {e.last_error}") from e
+
+        except Exception as e:
+            self._stats["failed_calls"] += 1
+            logger.error(f"LLM调用异常: {e}")
+            raise
 
     async def _generate_chunked(
         self,
@@ -510,32 +746,31 @@ class LLMService:
         """分块分析大 PDF 文件"""
         import fitz  # PyMuPDF
 
-        doc = fitz.open(pdf_path)
-        total_pages = len(doc)
+        # Phase 1 修复：使用上下文管理器防止资源泄漏
+        with fitz.open(pdf_path) as doc:
+            total_pages = len(doc)
 
-        # 按页分组，每组不超过 CHUNK_SIZE
-        chunks = []
-        current_chunk_pages = []
-        current_chunk_size = 0
+            # 按页分组，每组不超过 CHUNK_SIZE
+            chunks = []
+            current_chunk_pages = []
+            current_chunk_size = 0
 
-        for page_num in range(total_pages):
-            page = doc[page_num]
-            # 估算页面大小（文本+图像）
-            page_text = page.get_text()
-            page_size = len(page_text.encode('utf-8')) + 50000  # 额外预留图像空间
+            for page_num in range(total_pages):
+                page = doc[page_num]
+                # 估算页面大小（文本+图像）
+                page_text = page.get_text()
+                page_size = len(page_text.encode('utf-8')) + 50000  # 额外预留图像空间
 
-            if current_chunk_size + page_size > CHUNK_SIZE_BYTES and current_chunk_pages:
+                if current_chunk_size + page_size > CHUNK_SIZE_BYTES and current_chunk_pages:
+                    chunks.append(current_chunk_pages)
+                    current_chunk_pages = []
+                    current_chunk_size = 0
+
+                current_chunk_pages.append(page_num)
+                current_chunk_size += page_size
+
+            if current_chunk_pages:
                 chunks.append(current_chunk_pages)
-                current_chunk_pages = []
-                current_chunk_size = 0
-
-            current_chunk_pages.append(page_num)
-            current_chunk_size += page_size
-
-        if current_chunk_pages:
-            chunks.append(current_chunk_pages)
-
-        doc.close()
 
         # 分块处理
         chunk_results = []
@@ -566,77 +801,111 @@ class LLMService:
         import fitz
         import io
 
-        src_doc = fitz.open(pdf_path)
-        new_doc = fitz.open()
+        # Phase 1 修复：使用上下文管理器防止资源泄漏
+        with fitz.open(pdf_path) as src_doc:
+            with fitz.open() as new_doc:
+                for page_num in page_nums:
+                    new_doc.insert_pdf(src_doc, from_page=page_num, to_page=page_num)
 
-        for page_num in page_nums:
-            new_doc.insert_pdf(src_doc, from_page=page_num, to_page=page_num)
-
-        output = io.BytesIO()
-        new_doc.save(output)
-        result = output.getvalue()
-
-        new_doc.close()
-        src_doc.close()
-
-        return result
+                output = io.BytesIO()
+                new_doc.save(output)
+                return output.getvalue()
 
     async def analyze_image(
         self,
         image_path: Path,
         prompt: str,
         tier: ModelTier = ModelTier.SONNET,
+        job_id: str | None = None,
+        document_id: str | None = None,
     ) -> str:
-        """分析图像"""
+        """分析图像
+
+        集成 vision 预算管理和审计服务。
+        """
         if not image_path.exists():
             return f"Error: Image not found: {image_path}"
 
-        if self.use_cli:
-            # CLI 模式：让 Claude 读取图像文件
-            return await self._call_cli_with_file(image_path, prompt)
+        # 检查图片预算
+        image_size = image_path.stat().st_size
+        if not self._budget_manager.check_image_budget(1, image_size):
+            logger.warning(f"Image budget warning: {self._budget_manager.get_warnings()}")
+            # 继续执行但记录警告
 
-        # SDK 模式
-        import base64
-        import anthropic
-
-        # 读取图像并转换为 base64
-        image_content = image_path.read_bytes()
-        image_base64 = base64.standard_b64encode(image_content).decode("utf-8")
-
-        # 确定媒体类型
-        suffix = image_path.suffix.lower()
-        media_type_map = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".gif": "image/gif",
-            ".webp": "image/webp",
-        }
-        media_type = media_type_map.get(suffix, "image/png")
-
-        client = anthropic.Anthropic()
-        model = self._get_model_name(tier)
-
-        response = client.messages.create(
-            model=model,
-            max_tokens=4096,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": media_type,
-                            "data": image_base64,
-                        },
-                    },
-                    {"type": "text", "text": prompt}
-                ],
-            }],
+        # 开始审计
+        provider_tier = ProviderModelTier(tier.value)
+        audit_context = self._audit_service.start_call(
+            provider="cli" if self.use_cli else "anthropic",
+            model=self._get_model_name(tier),
+            tier=provider_tier,
+            capability=ProviderCapability.VISION,
+            job_id=job_id,
+            document_id=document_id,
         )
+        audit_context.image_count = 1
 
-        return response.content[0].text if response.content else ""
+        try:
+            if self.use_cli:
+                # CLI 模式：让 Claude 读取图像文件
+                result = await self._call_cli_with_file(image_path, prompt)
+            else:
+                # SDK 模式
+                import base64
+                import anthropic
+
+                # 读取图像并转换为 base64
+                image_content = image_path.read_bytes()
+                image_base64 = base64.standard_b64encode(image_content).decode("utf-8")
+
+                # 确定媒体类型
+                suffix = image_path.suffix.lower()
+                media_type_map = {
+                    ".png": "image/png",
+                    ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg",
+                    ".gif": "image/gif",
+                    ".webp": "image/webp",
+                }
+                media_type = media_type_map.get(suffix, "image/png")
+
+                client = anthropic.Anthropic()
+                model = self._get_model_name(tier)
+
+                response = client.messages.create(
+                    model=model,
+                    max_tokens=4096,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": image_base64,
+                                },
+                            },
+                            {"type": "text", "text": prompt}
+                        ],
+                    }],
+                )
+
+                result = response.content[0].text if response.content else ""
+
+            # 记录使用
+            output_tokens = estimate_tokens(result)
+            audit_context.output_tokens = output_tokens
+            self._budget_manager.record_images(1)
+            self._budget_manager.record_output_tokens(output_tokens)
+
+            # 结束审计
+            self._audit_service.end_call(audit_context, success=True)
+
+            return result
+
+        except Exception as e:
+            self._audit_service.end_call(audit_context, success=False, error=str(e))
+            raise
 
     async def chat(
         self,
@@ -684,6 +953,148 @@ class LLMService:
         )
 
         return response.content[0].text if response.content else ""
+
+    async def generate_with_tools(
+        self,
+        prompt: str,
+        tools: list[dict],
+        system_prompt: str | None = None,
+        tier: ModelTier = ModelTier.SONNET,
+        max_tokens: int | None = None,
+        max_tool_rounds: int = 5,
+        job_id: str | None = None,
+        paper_id: str | None = None,
+    ) -> tuple[str, list[dict]]:
+        """带工具调用的生成
+
+        Args:
+            prompt: 用户提示
+            tools: 工具定义列表（Claude API格式）
+            system_prompt: 系统提示
+            tier: 模型层级
+            max_tokens: 最大token数
+            max_tool_rounds: 最大工具调用轮数
+            job_id: 任务ID（用于审计）
+            paper_id: 论文ID（用于审计）
+
+        Returns:
+            (final_response, tool_calls_history)
+        """
+        import anthropic
+        from src.services.tools import get_tool_executor
+
+        # 预算检查
+        estimated_tokens = estimate_tokens(prompt)
+        if not self._budget_manager.check_context_budget(estimated_tokens):
+            logger.warning(f"Context budget warning: {self._budget_manager.get_warnings()}")
+
+        # 开始审计
+        provider_tier = ProviderModelTier(tier.value)
+        audit_context = self._audit_service.start_call(
+            provider="anthropic",
+            model=self._get_model_name(tier),
+            tier=provider_tier,
+            capability=ProviderCapability.TOOLS,
+            job_id=job_id,
+            paper_id=paper_id,
+        )
+        audit_context.prompt_tokens = estimated_tokens
+
+        try:
+            client = anthropic.Anthropic()
+            model = self._get_model_name(tier)
+            tool_executor = get_tool_executor()
+
+            messages = [{"role": "user", "content": prompt}]
+            tool_calls_history = []
+            start_time = time.time()
+
+            for round_num in range(max_tool_rounds):
+                # 检查工具预算
+                elapsed = time.time() - start_time
+                if not self._budget_manager.check_tool_budget(round_num + 1, elapsed):
+                    logger.warning(f"Tool budget warning: {self._budget_manager.get_warnings()}")
+                    break
+
+                response = client.messages.create(
+                    model=model,
+                    max_tokens=max_tokens or 8192,
+                    system=system_prompt or self.settings.llm.default_system_prompt,
+                    tools=tools,
+                    messages=messages,
+                )
+
+                # 检查是否有工具调用
+                tool_use_blocks = [
+                    block for block in response.content
+                    if block.type == "tool_use"
+                ]
+
+                if not tool_use_blocks:
+                    # 没有工具调用，返回最终响应
+                    text_blocks = [
+                        block.text for block in response.content
+                        if block.type == "text"
+                    ]
+                    result = "".join(text_blocks)
+
+                    # 记录 token 使用和审计
+                    output_tokens = estimate_tokens(result)
+                    audit_context.output_tokens = output_tokens
+                    audit_context.tool_calls = tool_calls_history
+                    self._budget_manager.record_input_tokens(estimated_tokens)
+                    self._budget_manager.record_output_tokens(output_tokens)
+                    self._audit_service.end_call(audit_context, success=True)
+
+                    return result, tool_calls_history
+
+                # 执行工具调用
+                tool_calls = [
+                    {"id": block.id, "name": block.name, "input": block.input}
+                    for block in tool_use_blocks
+                ]
+                tool_calls_history.extend(tool_calls)
+
+                # 记录工具调用
+                logger.info(f"Tool calls (round {round_num + 1}): {[c['name'] for c in tool_calls]}")
+
+                # 记录工具调用到审计
+                for tc in tool_calls:
+                    self._audit_service.record_tool_call(
+                        request_id=audit_context.request_id,
+                        tool_name=tc["name"],
+                        tool_input=tc["input"],
+                    )
+
+                # 记录工具轮次
+                round_duration = time.time() - start_time
+                self._budget_manager.record_tool_round(round_duration)
+
+                # 执行工具并获取结果
+                tool_results = await tool_executor.execute_tool_calls(tool_calls)
+
+                # 构建下一轮消息
+                messages.append({"role": "assistant", "content": response.content})
+                messages.append({"role": "user", "content": tool_results})
+
+            # 达到最大轮数，返回最后的响应
+            text_blocks = [
+                block.text for block in response.content
+                if block.type == "text"
+            ]
+            result = "".join(text_blocks)
+
+            # 记录审计
+            output_tokens = estimate_tokens(result)
+            audit_context.output_tokens = output_tokens
+            audit_context.tool_calls = tool_calls_history
+            self._audit_service.end_call(audit_context, success=True)
+
+            return result, tool_calls_history
+
+        except Exception as e:
+            self._audit_service.end_call(audit_context, success=False, error=str(e))
+            raise
 
 
 # Prompt templates
