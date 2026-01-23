@@ -1,11 +1,31 @@
 """Agent Memory System - 记忆机制
 
+⚠️ DEPRECATED: 此模块已废弃，请使用 memory_v2.py
+Phase 2 重构：统一使用 MemorySystemV2
+
+迁移指南:
+    # 旧代码
+    from src.services.memory import MemorySystem, get_memory_system
+
+    # 新代码（推荐）
+    from src.services.memory_v2 import MemorySystem, get_memory_system
+    # 或使用 v2 显式名称
+    from src.services.memory_v2 import MemorySystemV2, get_memory_system_v2
+
 让Agent具备记忆能力：
 1. 短期记忆 - 当前会话上下文
 2. 工作记忆 - 当前任务状态
 3. 长期记忆 - 持久化的经验和知识
 4. 情景记忆 - 特定事件和交互记录
 """
+import warnings
+
+warnings.warn(
+    "src.services.memory 已废弃，请使用 src.services.memory_v2",
+    DeprecationWarning,
+    stacklevel=2,
+)
+
 import json
 from datetime import datetime
 from pathlib import Path
