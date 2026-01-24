@@ -30,6 +30,7 @@ from src.web.helpers.storage import (
     get_obs,
 )
 from src.web.routes import health as health_routes
+from src.web.routes import agents as agents_routes
 
 # 路径配置
 BASE_DIR = Path(__file__).parent
@@ -73,6 +74,7 @@ running_tasks: dict[str, dict] = {}
 
 # Phase 2: 注册拆分的路由模块
 app.include_router(health_routes.router)
+app.include_router(agents_routes.router)
 
 
 # ==================== 后台任务 ====================
@@ -810,18 +812,6 @@ async def reports_list(request: Request):
     })
 
 
-@app.get("/agents", response_class=HTMLResponse)
-async def agents_status(request: Request):
-    """Agent状态页"""
-    agents = get_agents_status()
-
-    return templates.TemplateResponse("agents.html", {
-        "request": request,
-        "page": "agents",
-        "agents": agents,
-    })
-
-
 @app.get("/settings", response_class=HTMLResponse)
 async def settings_page(request: Request):
     """设置页"""
@@ -1052,13 +1042,6 @@ async def api_task_status(task_id: str):
     return {"status": "not_found", "message": "任务不存在"}
 
 
-@app.get("/api/agents")
-async def api_agents():
-    """获取Agent状态API"""
-    agents = get_agents_status()
-    return {"agents": agents}
-
-
 @app.get("/api/reports")
 async def api_reports(
     limit: int = Query(20, ge=1, le=100),
@@ -1215,61 +1198,6 @@ async def api_delete_report(report_id: str):
             return {"success": True, "message": f"报告 {report_id} 已删除"}
         else:
             return {"success": False, "error": "删除失败"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-
-@app.post("/api/agent/{agent_id}/restart")
-async def api_restart_agent(agent_id: str):
-    """重启Agent"""
-    try:
-        from src.main import get_system
-        system = get_system()
-
-        # 尝试重启agent
-        if hasattr(system.coordinator, 'restart_agent'):
-            result = await system.coordinator.restart_agent(agent_id)
-            return {"success": True, "agent_id": agent_id, "message": f"Agent {agent_id} 已重启"}
-        else:
-            # 简单的重置状态
-            return {"success": True, "agent_id": agent_id, "message": f"Agent {agent_id} 状态已重置"}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-
-@app.get("/api/agent/{agent_id}")
-async def api_get_agent(agent_id: str):
-    """获取单个Agent详情"""
-    try:
-        from src.main import get_system
-        system = get_system()
-
-        status = system.coordinator.get_system_status()
-        agent_status = status.get("agents", {}).get(agent_id)
-
-        if not agent_status:
-            # 检查默认列表
-            for agent in _get_default_agents_status():
-                if agent["id"] == agent_id:
-                    return {"success": True, "agent": agent}
-            raise HTTPException(status_code=404, detail="Agent not found")
-
-        name = agent_id.replace("_main", "").replace("_", " ").title()
-
-        return {
-            "success": True,
-            "agent": {
-                "id": agent_id,
-                "name": name,
-                "role": agent_status.get("role", "unknown"),
-                "status": agent_status.get("state", "idle"),
-                "tasks_completed": agent_status.get("tasks_completed", 0),
-                "current_task": agent_status.get("current_task"),
-                "last_active": agent_status.get("last_active"),
-            }
-        }
     except HTTPException:
         raise
     except Exception as e:
