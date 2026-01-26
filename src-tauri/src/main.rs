@@ -16,6 +16,8 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, State,
 };
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_store::StoreExt;
 
 // Backend process state
 struct BackendState {
@@ -116,7 +118,7 @@ async fn delete_api_key(provider: String) -> Result<(), String> {
     let entry = keyring::Entry::new("paperagent", &provider)
         .map_err(|e| format!("Failed to create keyring entry: {}", e))?;
     entry
-        .delete_credential()
+        .delete_password()
         .map_err(|e| format!("Failed to delete API key: {}", e))?;
     Ok(())
 }
