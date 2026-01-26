@@ -36,6 +36,7 @@ from src.web.routes import scheduler as scheduler_routes
 from src.web.routes import observability as observability_routes
 from src.web.routes import lectures as lectures_routes
 from src.web.routes import tools as tools_routes
+from src.web.routes import knowledge as knowledge_routes
 
 # 路径配置
 BASE_DIR = Path(__file__).parent
@@ -85,6 +86,7 @@ app.include_router(scheduler_routes.router)
 app.include_router(observability_routes.router)
 app.include_router(lectures_routes.router)
 app.include_router(tools_routes.router)
+app.include_router(knowledge_routes.router)
 
 
 # ==================== 后台任务 ====================
