@@ -20,9 +20,9 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
     throw new Error('Tauri not available');
   }
 
-  // @ts-ignore - Tauri types
-  const { invoke: tauriInvoke } = await import('@tauri-apps/api/core');
-  return tauriInvoke<T>(cmd, args);
+  // @ts-ignore - Tauri module only available at runtime
+  const module = await import(/* @vite-ignore */ '@tauri-apps/api/core');
+  return module.invoke(cmd, args) as Promise<T>;
 }
 
 // ============ Types ============
@@ -151,8 +151,9 @@ export async function onBackendStartupProgress(
 ): Promise<(() => void) | null> {
   if (!isTauri()) return null;
   try {
-    const { listen } = await import('@tauri-apps/api/event');
-    const unlisten = await listen<BackendStartupProgress>('backend-startup-progress', (event) => {
+    // @ts-ignore - Tauri module only available at runtime
+    const { listen } = await import(/* @vite-ignore */ '@tauri-apps/api/event');
+    const unlisten = await listen('backend-startup-progress', (event: { payload: BackendStartupProgress }) => {
       callback(event.payload);
     });
     return unlisten;
@@ -169,8 +170,9 @@ export async function onBackendReady(
 ): Promise<(() => void) | null> {
   if (!isTauri()) return null;
   try {
-    const { listen } = await import('@tauri-apps/api/event');
-    const unlisten = await listen<BackendReadyEvent>('backend-ready', (event) => {
+    // @ts-ignore - Tauri module only available at runtime
+    const { listen } = await import(/* @vite-ignore */ '@tauri-apps/api/event');
+    const unlisten = await listen('backend-ready', (event: { payload: BackendReadyEvent }) => {
       callback(event.payload);
     });
     return unlisten;
@@ -187,8 +189,9 @@ export async function onBackendFailed(
 ): Promise<(() => void) | null> {
   if (!isTauri()) return null;
   try {
-    const { listen } = await import('@tauri-apps/api/event');
-    const unlisten = await listen<BackendFailedEvent>('backend-startup-failed', (event) => {
+    // @ts-ignore - Tauri module only available at runtime
+    const { listen } = await import(/* @vite-ignore */ '@tauri-apps/api/event');
+    const unlisten = await listen('backend-startup-failed', (event: { payload: BackendFailedEvent }) => {
       callback(event.payload);
     });
     return unlisten;
@@ -289,11 +292,15 @@ export async function getPlatformInfo(): Promise<{ os: string; arch: string; ver
     return { os: 'web', arch: 'unknown', version: '0.0.0' };
   }
 
-  // @ts-ignore - Tauri types
-  const { platform, arch, version } = await import('@tauri-apps/plugin-os');
-  return {
-    os: await platform(),
-    arch: await arch(),
-    version: await version(),
-  };
+  try {
+    // @ts-ignore - Tauri module only available at runtime
+    const { platform, arch, version } = await import(/* @vite-ignore */ '@tauri-apps/plugin-os');
+    return {
+      os: await platform(),
+      arch: await arch(),
+      version: await version(),
+    };
+  } catch {
+    return { os: 'web', arch: 'unknown', version: '0.0.0' };
+  }
 }
