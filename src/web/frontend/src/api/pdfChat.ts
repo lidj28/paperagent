@@ -8,7 +8,8 @@ import type {
   SessionDetailResponse,
   MessageListResponse,
   DeleteResponse,
-  SSEEvent
+  SSEEvent,
+  AnswerCitation
 } from '@/types/pdfChat'
 
 const BASE_URL = '/pdf-chat'
@@ -79,12 +80,13 @@ export const pdfChatApi = {
     options: {
       selection?: SelectionContext
       onChunk: (content: string) => void
-      onReferences?: (chunks: string[]) => void
+      onCitations?: (citations: AnswerCitation[]) => void
+      onIntent?: (intent: string) => void
       onDone?: (messageId: string) => void
       onError?: (error: string) => void
     }
   ): Promise<void> {
-    const { selection, onChunk, onReferences, onDone, onError } = options
+    const { selection, onChunk, onCitations, onIntent, onDone, onError } = options
 
     const response = await fetch(`/api${BASE_URL}/sessions/${sessionId}/chat`, {
       method: 'POST',
@@ -127,8 +129,11 @@ export const pdfChatApi = {
               case 'chunk':
                 onChunk(data.content)
                 break
-              case 'references':
-                onReferences?.(data.chunks)
+              case 'citations':
+                onCitations?.(data.citations)
+                break
+              case 'intent':
+                onIntent?.(data.intent)
                 break
               case 'done':
                 onDone?.(data.message_id)

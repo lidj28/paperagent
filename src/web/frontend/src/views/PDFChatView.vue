@@ -99,7 +99,32 @@
                 </n-tag>
               </div>
               <div class="message-text" v-html="renderMarkdown(msg.content)"></div>
-              <div v-if="msg.references?.length > 0" class="message-references">
+
+              <!-- Citations 引用标注 -->
+              <div v-if="msg.citations && msg.citations.length > 0" class="message-citations">
+                <div class="citations-header">
+                  <n-icon size="14"><link-icon /></n-icon>
+                  <span>引用来源</span>
+                </div>
+                <div class="citations-list">
+                  <div
+                    v-for="(citation, idx) in msg.citations"
+                    :key="idx"
+                    class="citation-item"
+                    @click="scrollToPdfPage(citation.page_index)"
+                  >
+                    <n-tag size="small" :type="getCitationTagType(citation.confidence)">
+                      第 {{ citation.page_index + 1 }} 页
+                    </n-tag>
+                    <span class="citation-snippet" v-if="citation.snippet">
+                      {{ truncateText(citation.snippet, 50) }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Legacy references 兼容 -->
+              <div v-if="msg.references?.length > 0 && !msg.citations?.length" class="message-references">
                 <n-collapse>
                   <n-collapse-item title="参考内容" name="refs">
                     <div v-for="(ref, idx) in msg.references" :key="idx" class="reference-item">
@@ -249,6 +274,7 @@ const ClearIcon = { render: () => h(Icon, { icon: 'lucide:refresh-cw' }) }
 const MenuIcon = { render: () => h(Icon, { icon: 'lucide:panel-left' }) }
 const QuoteIcon = { render: () => h(Icon, { icon: 'lucide:quote' }) }
 const CloseIcon = { render: () => h(Icon, { icon: 'lucide:x' }) }
+const LinkIcon = { render: () => h(Icon, { icon: 'lucide:link' }) }
 
 const store = usePdfChatStore()
 const message = useMessage()
@@ -397,6 +423,13 @@ function renderMarkdown(text: string): string {
   } catch {
     return text
   }
+}
+
+// 引用标注样式类型
+function getCitationTagType(confidence: number): 'success' | 'warning' | 'info' {
+  if (confidence >= 0.8) return 'success'
+  if (confidence >= 0.5) return 'warning'
+  return 'info'
 }
 
 // 截断文本
@@ -621,6 +654,50 @@ function scrollToBottom() {
   margin-bottom: 6px;
   font-size: 12px;
   color: #666;
+}
+
+/* 引用标注 */
+.message-citations {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.citations-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #999;
+  margin-bottom: 6px;
+}
+
+.citations-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.citation-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.citation-item:hover {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+.citation-snippet {
+  font-size: 11px;
+  color: #666;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .streaming .message-content {

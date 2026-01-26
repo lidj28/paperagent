@@ -20,7 +20,7 @@ import threading
 import time
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import AsyncGenerator, Optional
 
 from src.config import get_settings
 from src.services.resilience import (
@@ -1094,6 +1094,85 @@ class LLMService:
 
         except Exception as e:
             self._audit_service.end_call(audit_context, success=False, error=str(e))
+            raise
+
+
+    async def generate_stream(
+        self,
+        prompt: str,
+        system_prompt: str | None = None,
+        tier: ModelTier = ModelTier.SONNET,
+        max_tokens: int | None = None,
+        job_id: str | None = None,
+        paper_id: str | None = None,
+    ) -> AsyncGenerator[str, None]:
+        """流式生成文本
+
+        Args:
+            prompt: 用户提示
+            system_prompt: 系统提示
+            tier: 模型层级
+            max_tokens: 最大token数
+            job_id: 任务ID（用于审计）
+            paper_id: 论文ID（用于审计）
+
+        Yields:
+            文本块
+        """
+        import anthropic
+
+        # 预算检查
+        estimated_tokens = estimate_tokens(prompt)
+        if not self._budget_manager.check_context_budget(estimated_tokens):
+            warnings = self._budget_manager.get_warnings()
+            logger.warning(f"Context budget warning: {warnings}")
+
+        # 开始审计
+        provider_tier = ProviderModelTier(tier.value)
+        audit_context = self._audit_service.start_call(
+            provider="anthropic",
+            model=self._get_model_name(tier),
+            tier=provider_tier,
+            capability=ProviderCapability.TEXT,
+            job_id=job_id,
+            paper_id=paper_id,
+        )
+        audit_context.prompt_tokens = estimated_tokens
+
+        self._stats["total_calls"] += 1
+
+        try:
+            # 使用异步客户端
+            client = anthropic.AsyncAnthropic()
+            model = self._get_model_name(tier)
+
+            full_response = ""
+
+            # 使用异步流式 API
+            async with client.messages.stream(
+                model=model,
+                max_tokens=max_tokens or 8192,
+                system=system_prompt or self.settings.llm.default_system_prompt,
+                messages=[{"role": "user", "content": prompt}],
+            ) as stream:
+                async for text in stream.text_stream:
+                    full_response += text
+                    yield text
+
+            # 记录 token 使用
+            output_tokens = estimate_tokens(full_response)
+            audit_context.output_tokens = output_tokens
+            self._budget_manager.record_input_tokens(estimated_tokens)
+            self._budget_manager.record_output_tokens(output_tokens)
+
+            # 结束审计
+            self._audit_service.end_call(audit_context, success=True)
+            self._stats["successful_calls"] += 1
+
+        except Exception as e:
+            self._stats["failed_calls"] += 1
+            self._audit_service.end_call(audit_context, success=False, error=str(e))
+            logger.error(f"Stream generation error: {e}")
             raise
 
 

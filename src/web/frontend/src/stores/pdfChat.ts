@@ -8,7 +8,8 @@ import type { SelectionContext } from '@/api/pdfChat'
 import type {
   PDFChatSessionInfo,
   PDFChatSession,
-  PDFChatMessage
+  PDFChatMessage,
+  AnswerCitation
 } from '@/types/pdfChat'
 
 export const usePdfChatStore = defineStore('pdfChat', () => {
@@ -28,7 +29,8 @@ export const usePdfChatStore = defineStore('pdfChat', () => {
 
   // 当前流式响应
   const streamingContent = ref('')
-  const streamingReferences = ref<string[]>([])
+  const streamingCitations = ref<AnswerCitation[]>([])
+  const streamingIntent = ref('')
 
   // 错误状态
   const error = ref<string | null>(null)
@@ -118,7 +120,8 @@ export const usePdfChatStore = defineStore('pdfChat', () => {
 
     isStreaming.value = true
     streamingContent.value = ''
-    streamingReferences.value = []
+    streamingCitations.value = []
+    streamingIntent.value = ''
     error.value = null
 
     // 如果没有传入selection，使用当前选区
@@ -131,8 +134,8 @@ export const usePdfChatStore = defineStore('pdfChat', () => {
       role: 'user',
       content: message,
       references: [],
+      selection: selectionToUse,
       timestamp: new Date().toISOString(),
-      selection: selectionToUse
     }
     messages.value.push(userMessage)
 
@@ -148,8 +151,11 @@ export const usePdfChatStore = defineStore('pdfChat', () => {
           onChunk: (content) => {
             streamingContent.value += content
           },
-          onReferences: (chunks) => {
-            streamingReferences.value = chunks
+          onCitations: (citations) => {
+            streamingCitations.value = citations
+          },
+          onIntent: (intent) => {
+            streamingIntent.value = intent
           },
           onDone: (messageId) => {
             // 添加助手消息到列表
@@ -158,14 +164,16 @@ export const usePdfChatStore = defineStore('pdfChat', () => {
               session_id: currentSessionId.value!,
               role: 'assistant',
               content: streamingContent.value,
-              references: streamingReferences.value,
+              references: [],
+              citations: streamingCitations.value,
               timestamp: new Date().toISOString()
             }
             messages.value.push(assistantMessage)
 
             // 重置流式状态
             streamingContent.value = ''
-            streamingReferences.value = []
+            streamingCitations.value = []
+            streamingIntent.value = ''
           },
           onError: (errorMsg) => {
             error.value = errorMsg
@@ -249,7 +257,8 @@ export const usePdfChatStore = defineStore('pdfChat', () => {
     isStreaming,
     uploadProgress,
     streamingContent,
-    streamingReferences,
+    streamingCitations,
+    streamingIntent,
     error,
 
     // 计算属性

@@ -11,10 +11,11 @@
 use serde::{Deserialize, Serialize};
 use std::process::{Child, Command};
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State,
+    AppHandle, Emitter, Manager, State,
 };
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_store::StoreExt;
@@ -23,6 +24,30 @@ use tauri_plugin_store::StoreExt;
 struct BackendState {
     process: Mutex<Option<Child>>,
     port: u16,
+}
+
+// Detailed health response
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthInfo {
+    pub status: String,
+    pub backend_running: bool,
+    pub api_reachable: bool,
+    pub uptime_seconds: Option<f64>,
+    pub components: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+impl Default for HealthInfo {
+    fn default() -> Self {
+        Self {
+            status: "unknown".to_string(),
+            backend_running: false,
+            api_reachable: false,
+            uptime_seconds: None,
+            components: None,
+            error: None,
+        }
+    }
 }
 
 // Settings structure
@@ -83,12 +108,146 @@ async fn stop_backend(state: State<'_, BackendState>) -> Result<String, String> 
 }
 
 #[tauri::command]
-async fn check_backend_health(state: State<'_, BackendState>) -> Result<bool, String> {
+async fn check_backend_health(state: State<'_, BackendState>) -> Result<HealthInfo, String> {
+    let mut health = HealthInfo::default();
+
+    // Check if process is running
+    {
+        let process_guard = state.process.lock().map_err(|e| e.to_string())?;
+        health.backend_running = process_guard.is_some();
+    }
+
+    // Check API endpoint
+    let url = format!("http://localhost:{}/api/health", state.port);
+    match reqwest::Client::new()
+        .get(&url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            if resp.status().is_success() {
+                health.api_reachable = true;
+                // Try to parse detailed health info
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    health.status = json.get("status")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("alive")
+                        .to_string();
+                    health.uptime_seconds = json.get("uptime_seconds")
+                        .and_then(|u| u.as_f64());
+                    health.components = json.get("components").cloned();
+                } else {
+                    health.status = "alive".to_string();
+                }
+            } else {
+                health.status = "unhealthy".to_string();
+                health.error = Some(format!("HTTP {}", resp.status()));
+            }
+        }
+        Err(e) => {
+            health.api_reachable = false;
+            health.status = "unreachable".to_string();
+            health.error = Some(e.to_string());
+        }
+    }
+
+    Ok(health)
+}
+
+#[tauri::command]
+async fn check_backend_health_simple(state: State<'_, BackendState>) -> Result<bool, String> {
     let url = format!("http://localhost:{}/health", state.port);
-    match reqwest::get(&url).await {
+    match reqwest::Client::new()
+        .get(&url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    {
         Ok(resp) => Ok(resp.status().is_success()),
         Err(_) => Ok(false),
     }
+}
+
+#[tauri::command]
+async fn wait_for_backend_ready(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    max_retries: Option<u32>,
+    initial_delay_ms: Option<u64>,
+) -> Result<HealthInfo, String> {
+    let max_retries = max_retries.unwrap_or(30);
+    let initial_delay = initial_delay_ms.unwrap_or(500);
+    let url = format!("http://localhost:{}/health/ready", state.port);
+
+    for attempt in 0..max_retries {
+        // Exponential backoff: 500ms, 750ms, 1125ms, ... capped at 5s
+        let delay = std::cmp::min(
+            initial_delay * (3_u64.pow(attempt) / 2_u64.pow(attempt)),
+            5000,
+        );
+
+        // Emit progress event
+        let _ = app.emit("backend-startup-progress", serde_json::json!({
+            "attempt": attempt + 1,
+            "max_retries": max_retries,
+            "delay_ms": delay,
+        }));
+
+        match reqwest::Client::new()
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                // Backend is ready
+                let _ = app.emit("backend-ready", serde_json::json!({
+                    "status": "ready",
+                    "attempts": attempt + 1,
+                }));
+
+                // Get full health info
+                let health_url = format!("http://localhost:{}/api/health", state.port);
+                if let Ok(health_resp) = reqwest::get(&health_url).await {
+                    if let Ok(json) = health_resp.json::<serde_json::Value>().await {
+                        return Ok(HealthInfo {
+                            status: json.get("status")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("healthy")
+                                .to_string(),
+                            backend_running: true,
+                            api_reachable: true,
+                            uptime_seconds: json.get("uptime_seconds").and_then(|u| u.as_f64()),
+                            components: json.get("components").cloned(),
+                            error: None,
+                        });
+                    }
+                }
+
+                return Ok(HealthInfo {
+                    status: "healthy".to_string(),
+                    backend_running: true,
+                    api_reachable: true,
+                    uptime_seconds: None,
+                    components: None,
+                    error: None,
+                });
+            }
+            _ => {
+                // Wait before next attempt
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+        }
+    }
+
+    // Timeout - emit failure event
+    let _ = app.emit("backend-startup-failed", serde_json::json!({
+        "status": "timeout",
+        "attempts": max_retries,
+    }));
+
+    Err(format!("Backend not ready after {} attempts", max_retries))
 }
 
 // API Key management using Windows Credential Manager
@@ -243,11 +402,61 @@ fn main() {
                 })
                 .build(app)?;
 
-            // Auto-start backend
+            // Auto-start backend and wait for readiness
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let _ = app_handle.emit("backend-startup-progress", serde_json::json!({
+                    "attempt": 0,
+                    "max_retries": 30,
+                    "status": "starting",
+                }));
+
                 if let Some(state) = app_handle.try_state::<BackendState>() {
-                    let _ = start_backend_internal(&state).await;
+                    match start_backend_internal(&state).await {
+                        Ok(_) => {
+                            // Wait for backend to be ready with exponential backoff
+                            let port = state.port;
+                            let url = format!("http://localhost:{}/health", port);
+
+                            for attempt in 0..30u32 {
+                                let delay = std::cmp::min(500 * (3u64.pow(attempt) / 2u64.pow(attempt)), 5000);
+
+                                let _ = app_handle.emit("backend-startup-progress", serde_json::json!({
+                                    "attempt": attempt + 1,
+                                    "max_retries": 30,
+                                    "status": "waiting",
+                                }));
+
+                                if let Ok(resp) = reqwest::Client::new()
+                                    .get(&url)
+                                    .timeout(Duration::from_secs(3))
+                                    .send()
+                                    .await
+                                {
+                                    if resp.status().is_success() {
+                                        let _ = app_handle.emit("backend-ready", serde_json::json!({
+                                            "status": "ready",
+                                            "attempts": attempt + 1,
+                                        }));
+                                        return;
+                                    }
+                                }
+
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                            }
+
+                            let _ = app_handle.emit("backend-startup-failed", serde_json::json!({
+                                "status": "timeout",
+                                "error": "Backend did not become ready",
+                            }));
+                        }
+                        Err(e) => {
+                            let _ = app_handle.emit("backend-startup-failed", serde_json::json!({
+                                "status": "start_failed",
+                                "error": e,
+                            }));
+                        }
+                    }
                 }
             });
 
@@ -257,6 +466,8 @@ fn main() {
             start_backend,
             stop_backend,
             check_backend_health,
+            check_backend_health_simple,
+            wait_for_backend_ready,
             store_api_key,
             get_api_key,
             delete_api_key,

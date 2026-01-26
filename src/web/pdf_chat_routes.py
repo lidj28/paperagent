@@ -225,7 +225,7 @@ async def chat(session_id: str, request: ChatRequest):
 
     async def event_generator():
         try:
-            async for chunk in service.chat(session_id, request.message):
+            async for chunk in service.chat(session_id, request.message, selection=request.selection):
                 # 格式化为SSE
                 data = json.dumps(chunk, ensure_ascii=False)
                 yield f"data: {data}\n\n"

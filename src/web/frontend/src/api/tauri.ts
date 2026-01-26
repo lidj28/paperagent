@@ -37,6 +37,32 @@ export interface AppSettings {
   recommend_threshold: number;
 }
 
+export interface HealthInfo {
+  status: string;
+  backend_running: boolean;
+  api_reachable: boolean;
+  uptime_seconds: number | null;
+  components: Record<string, unknown> | null;
+  error: string | null;
+}
+
+export interface BackendStartupProgress {
+  attempt: number;
+  max_retries: number;
+  status: string;
+  delay_ms?: number;
+}
+
+export interface BackendReadyEvent {
+  status: string;
+  attempts: number;
+}
+
+export interface BackendFailedEvent {
+  status: string;
+  error?: string;
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   provider: 'anthropic',
   model: 'claude-3-sonnet-20240229',
@@ -64,26 +90,111 @@ export async function stopBackend(): Promise<string> {
 }
 
 /**
- * Check if backend is healthy
+ * Check backend health - returns detailed info
  */
-export async function checkBackendHealth(): Promise<boolean> {
+export async function checkBackendHealth(): Promise<HealthInfo> {
   try {
-    return await invoke<boolean>('check_backend_health');
+    return await invoke<HealthInfo>('check_backend_health');
+  } catch {
+    return {
+      status: 'unknown',
+      backend_running: false,
+      api_reachable: false,
+      uptime_seconds: null,
+      components: null,
+      error: 'Tauri not available',
+    };
+  }
+}
+
+/**
+ * Quick boolean health check
+ */
+export async function checkBackendAlive(): Promise<boolean> {
+  try {
+    return await invoke<boolean>('check_backend_health_simple');
   } catch {
     return false;
   }
 }
 
 /**
- * Wait for backend to be ready with retries
+ * Wait for backend to be ready with retries (Tauri-native with exponential backoff)
+ */
+export async function waitForBackendReady(
+  maxRetries?: number,
+  initialDelayMs?: number
+): Promise<HealthInfo> {
+  return invoke<HealthInfo>('wait_for_backend_ready', {
+    maxRetries: maxRetries ?? 30,
+    initialDelayMs: initialDelayMs ?? 500,
+  });
+}
+
+/**
+ * Wait for backend to be ready with retries (frontend fallback for non-Tauri)
  */
 export async function waitForBackend(maxRetries = 30, intervalMs = 1000): Promise<boolean> {
   for (let i = 0; i < maxRetries; i++) {
-    const healthy = await checkBackendHealth();
-    if (healthy) return true;
+    const health = await checkBackendHealth();
+    if (health.api_reachable) return true;
     await new Promise(resolve => setTimeout(resolve, intervalMs));
   }
   return false;
+}
+
+/**
+ * Listen for backend startup events (Tauri only)
+ */
+export async function onBackendStartupProgress(
+  callback: (progress: BackendStartupProgress) => void
+): Promise<(() => void) | null> {
+  if (!isTauri()) return null;
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    const unlisten = await listen<BackendStartupProgress>('backend-startup-progress', (event) => {
+      callback(event.payload);
+    });
+    return unlisten;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Listen for backend ready event (Tauri only)
+ */
+export async function onBackendReady(
+  callback: (event: BackendReadyEvent) => void
+): Promise<(() => void) | null> {
+  if (!isTauri()) return null;
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    const unlisten = await listen<BackendReadyEvent>('backend-ready', (event) => {
+      callback(event.payload);
+    });
+    return unlisten;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Listen for backend startup failure (Tauri only)
+ */
+export async function onBackendFailed(
+  callback: (event: BackendFailedEvent) => void
+): Promise<(() => void) | null> {
+  if (!isTauri()) return null;
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    const unlisten = await listen<BackendFailedEvent>('backend-startup-failed', (event) => {
+      callback(event.payload);
+    });
+    return unlisten;
+  } catch {
+    return null;
+  }
 }
 
 // ============ API Key Management ============
