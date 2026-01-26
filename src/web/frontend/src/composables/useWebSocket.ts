@@ -33,7 +33,7 @@ export function useWebSocket(options: UseWebSocketOptions = {}): UseWebSocketRet
   function getWebSocketUrl(): string {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     // 开发模式下连接后端服务器（与 vite.config.ts 代理配置一致）
-    const host = import.meta.env.DEV ? 'localhost:8000' : window.location.host
+    const host = import.meta.env.DEV ? 'localhost:8080' : window.location.host
     return `${protocol}//${host}/ws/observability`
   }
 
