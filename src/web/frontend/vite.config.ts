@@ -44,6 +44,9 @@ export default defineConfig({
       external: [
         '@tauri-apps/api',
         '@tauri-apps/api/core',
+        '@tauri-apps/api/event',
+        '@tauri-apps/api/window',
+        '@tauri-apps/api/path',
         '@tauri-apps/plugin-os',
         '@tauri-apps/plugin-notification',
         '@tauri-apps/plugin-shell',
