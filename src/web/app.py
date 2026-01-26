@@ -55,6 +55,8 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:3000",  # Vite dev server
         "http://127.0.0.1:3000",
+        "http://localhost:8000",  # Backend default
+        "http://127.0.0.1:8000",
         "http://localhost:8080",
         "http://127.0.0.1:8080",
     ],
@@ -1153,7 +1155,7 @@ async def serve_vue_spa(request: Request, full_path: str = ""):
 
 # ==================== 启动入口 ====================
 
-def run_server(host: str = "127.0.0.1", port: int = 8080):
+def run_server(host: str = "127.0.0.1", port: int = 8000):
     """运行Web服务器"""
     import uvicorn
     uvicorn.run(app, host=host, port=port)
