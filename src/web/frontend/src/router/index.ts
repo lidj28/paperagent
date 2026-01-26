@@ -77,7 +77,7 @@ const routes: RouteRecordRaw[] = [
 ]
 
 const router = createRouter({
-  history: createWebHistory('/app/'),
+  history: createWebHistory('/'),
   routes
 })
 

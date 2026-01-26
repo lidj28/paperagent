@@ -8,7 +8,6 @@ import uuid
 from fastapi import FastAPI, Request, Query, HTTPException, BackgroundTasks, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
 
 # Phase 1: API 输入验证
@@ -40,7 +39,6 @@ from src.web.routes import knowledge as knowledge_routes
 
 # 路径配置
 BASE_DIR = Path(__file__).parent
-TEMPLATES_DIR = BASE_DIR / "templates"
 STATIC_DIR = BASE_DIR / "static"
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
@@ -70,10 +68,7 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # 挂载 Vue 前端构建产物（如果存在）
 if FRONTEND_DIST.exists():
-    app.mount("/app/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="vue-assets")
-
-# 模板引擎
-templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="vue-assets")
 
 # 任务状态追踪
 running_tasks: dict[str, dict] = {}
@@ -586,244 +581,6 @@ async def do_generate_report(task_id: str, report_type: str = "daily"):
             obs.log(EventType.TASK_FAILED, f"报告生成失败: {str(e)}", source="reporter", level=LogLevel.ERROR)
 
 
-# ==================== 页面路由 ====================
-
-@app.get("/", response_class=HTMLResponse)
-async def dashboard(request: Request):
-    """首页仪表盘"""
-    stats = get_real_stats()
-    papers = get_real_papers(limit=5)
-    reports = get_real_reports()[:3]
-    agents = get_agents_status()
-
-    return templates.TemplateResponse("dashboard.html", {
-        "request": request,
-        "page": "dashboard",
-        "stats": stats,
-        "papers": papers,
-        "reports": reports,
-        "agents": agents,
-    })
-
-
-@app.get("/papers", response_class=HTMLResponse)
-async def papers_list(
-    request: Request,
-    page: int = Query(1, ge=1),
-    filter: str = Query("all"),
-    search: str = Query(""),
-    source: str = Query(""),
-    sort: str = Query("date"),
-):
-    """论文列表页"""
-    per_page = 20
-    offset = (page - 1) * per_page
-
-    # 获取论文总数和当前页论文
-    total_count = get_paper_count(filter_type=filter)
-    papers = get_real_papers(limit=per_page, offset=offset, filter_type=filter)
-
-    # 来源过滤
-    if source:
-        papers = [p for p in papers if p.get("source", "").lower() == source.lower()]
-
-    # 搜索过滤
-    if search:
-        search_lower = search.lower()
-        papers = [p for p in papers if search_lower in p.get("title", "").lower()]
-
-    # 计算分页信息
-    total_pages = max(1, (total_count + per_page - 1) // per_page)
-
-    return templates.TemplateResponse("papers.html", {
-        "request": request,
-        "page": "papers",
-        "papers": papers,
-        "current_page": page,
-        "total_pages": total_pages,
-        "total_count": total_count,
-        "filter": filter,
-        "search": search,
-        "source": source,
-        "sort": sort,
-    })
-
-
-@app.get("/papers/{paper_id}", response_class=HTMLResponse)
-async def paper_detail(request: Request, paper_id: str):
-    """论文详情页"""
-
-    def _extract_critic_review(review_data) -> str:
-        """从critic_review数据中提取有效的评审文本"""
-        if not review_data:
-            return ""
-        if isinstance(review_data, str):
-            # 如果是字符串且看起来像JSON/dict，返回空
-            if review_data.strip().startswith('{'):
-                return ""
-            return review_data
-        if isinstance(review_data, dict):
-            # 如果是字典，尝试提取有意义的文本
-            # 优先使用 review 或 summary 字段
-            for key in ['review', 'summary', 'conclusion', 'overall']:
-                if key in review_data and isinstance(review_data[key], str):
-                    return review_data[key]
-            return ""
-        return ""
-
-    paper = get_real_paper(paper_id)
-
-    if not paper:
-        raise HTTPException(status_code=404, detail="Paper not found")
-
-    # 获取原始分析结果
-    raw_analysis = paper.get("analysis") or {}
-
-    # 检查是否是新格式的分析结果（直接存储的详细分析）
-    if "one_sentence_summary" in raw_analysis:
-        # 新格式：直接使用存储的详细分析
-        methodology = raw_analysis.get("methodology", {})
-        experiments = raw_analysis.get("experiments", {})
-        evaluation = raw_analysis.get("evaluation", {})
-        detailed = raw_analysis.get("detailed_analysis", {})
-        critical = raw_analysis.get("critical_analysis", {})
-        practical = raw_analysis.get("practical_value", {})
-
-        analysis = {
-            "summary": raw_analysis.get("one_sentence_summary", "该论文尚未分析，请点击下方按钮开始分析。"),
-            # 详细分析（新增）
-            "detailed_analysis": {
-                "problem_background": detailed.get("problem_background", ""),
-                "core_contribution": detailed.get("core_contribution", ""),
-                "technical_approach": detailed.get("technical_approach", ""),
-                "key_insights": detailed.get("key_insights", ""),
-            },
-            # 方法论
-            "key_innovations": methodology.get("innovation_points", []),
-            "methodology": methodology.get("technical_details", ""),
-            "core_method": methodology.get("core_method", ""),
-            "key_components": methodology.get("key_components", []),
-            # 实验
-            "experiments": {
-                "datasets": experiments.get("datasets", []),
-                "baselines": experiments.get("baselines", []),
-                "results": experiments.get("main_results", ""),
-                "ablation": experiments.get("ablation_findings", ""),
-                "has_code": experiments.get("has_code", False),
-                "reproducibility": experiments.get("reproducibility", ""),
-            },
-            # 批判性分析（新增）
-            "critical_analysis": {
-                "strengths": critical.get("strengths", []),
-                "weaknesses": critical.get("weaknesses", []),
-                "assumptions": critical.get("assumptions", ""),
-                "open_questions": critical.get("open_questions", ""),
-            },
-            # 评分
-            "evaluation": {
-                "innovation_score": evaluation.get("innovation_score", 0),
-                "rigor_score": evaluation.get("rigor_score", 0),
-                "clarity_score": evaluation.get("clarity_score", 0),
-                "practicality_score": evaluation.get("practicality_score", 0),
-                "score_reasons": evaluation.get("score_reasons", {}),
-            },
-            # 实用价值（新增）
-            "practical_value": {
-                "applications": practical.get("applications", []),
-                "implementation_difficulty": practical.get("implementation_difficulty", ""),
-                "prerequisites": practical.get("prerequisites", ""),
-            },
-            # 向后兼容
-            "limitations": raw_analysis.get("limitations", critical.get("weaknesses", [])),
-            "potential_applications": raw_analysis.get("potential_applications", practical.get("applications", [])),
-            "key_takeaways": raw_analysis.get("key_takeaways", []),
-            "related_work_comparison": raw_analysis.get("related_work_comparison", ""),
-            "critic_review": {
-                "strengths": critical.get("strengths", []),
-                "weaknesses": critical.get("weaknesses", raw_analysis.get("limitations", [])),
-                "score": paper.get("score", 0),
-                "review": _extract_critic_review(raw_analysis.get("critic_review", ""))
-            },
-            "has_full_text": raw_analysis.get("based_on_full_text", False),
-            "analyzed_at": raw_analysis.get("analyzed_at", ""),
-        }
-    else:
-        # 旧格式：从 reader/analyst/critic 结构提取
-        analysis = {
-            "summary": raw_analysis.get("reader", {}).get("summary", "该论文尚未分析，请点击下方按钮开始分析。"),
-            # 详细分析（空）
-            "detailed_analysis": {
-                "problem_background": "",
-                "core_contribution": "",
-                "technical_approach": "",
-                "key_insights": "",
-            },
-            "key_innovations": [],
-            "methodology": raw_analysis.get("analyst", {}).get("analysis", ""),
-            "core_method": "",
-            "key_components": [],
-            "experiments": {
-                "datasets": [],
-                "baselines": [],
-                "results": "",
-                "ablation": "",
-                "has_code": False,
-                "reproducibility": "",
-            },
-            # 批判性分析（空）
-            "critical_analysis": {
-                "strengths": [],
-                "weaknesses": [],
-                "assumptions": "",
-                "open_questions": "",
-            },
-            "evaluation": {
-                "innovation_score": 0,
-                "rigor_score": 0,
-                "clarity_score": 0,
-                "practicality_score": 0,
-                "score_reasons": {},
-            },
-            # 实用价值（空）
-            "practical_value": {
-                "applications": [],
-                "implementation_difficulty": "",
-                "prerequisites": "",
-            },
-            "limitations": [],
-            "potential_applications": [],
-            "key_takeaways": [],
-            "related_work_comparison": "",
-            "critic_review": {
-                "strengths": [],
-                "weaknesses": [],
-                "score": raw_analysis.get("critic", {}).get("confidence", 0) * 10,
-                "review": raw_analysis.get("critic", {}).get("review", "")
-            },
-            "has_full_text": raw_analysis.get("has_full_text", False),
-            "analyzed_at": "",
-        }
-
-    return templates.TemplateResponse("paper_detail.html", {
-        "request": request,
-        "page": "papers",
-        "paper": paper,
-        "analysis": analysis,
-    })
-
-
-@app.get("/reports", response_class=HTMLResponse)
-async def reports_list(request: Request):
-    """报告列表页"""
-    reports = get_real_reports()
-
-    return templates.TemplateResponse("reports.html", {
-        "request": request,
-        "page": "reports",
-        "reports": reports,
-    })
-
-
 # ==================== API路由 ====================
 
 @app.get("/api/stats")
@@ -1207,32 +964,7 @@ async def api_delete_report(report_id: str):
         return {"success": False, "error": str(e)}
 
 
-# ==================== 爬虫监控 ====================
-
-@app.get("/crawler", response_class=HTMLResponse)
-async def crawler_page(request: Request):
-    """爬虫监控页面"""
-    try:
-        from src.agents.crawler import create_default_crawler
-        crawler = create_default_crawler()
-        sources = []
-        for name, adapter in crawler.adapters.items():
-            sources.append({
-                "name": name,
-                "display_name": adapter.display_name,
-                "available": adapter.is_available,
-            })
-        stats = crawler.get_fetch_stats()
-    except Exception as e:
-        sources = []
-        stats = {"error": str(e)}
-
-    return templates.TemplateResponse("crawler.html", {
-        "request": request,
-        "page": "crawler",
-        "sources": sources,
-        "stats": stats,
-    })
+# ==================== 爬虫监控 API ====================
 
 
 @app.get("/api/crawler/status")
@@ -1404,18 +1136,19 @@ app.include_router(pdf_chat_router, prefix="/api/pdf-chat", tags=["PDF Chat"])
 
 # ==================== Vue SPA 支持 ====================
 
-@app.get("/app", response_class=HTMLResponse)
-@app.get("/app/{full_path:path}", response_class=HTMLResponse)
+@app.get("/", response_class=HTMLResponse)
+@app.get("/{full_path:path}", response_class=HTMLResponse)
 async def serve_vue_spa(request: Request, full_path: str = ""):
-    """Serve Vue SPA for /app routes"""
+    """Serve Vue SPA for all frontend routes"""
+    # 排除 API 路由和静态资源
+    if full_path.startswith("api/") or full_path.startswith("static/") or full_path.startswith("assets/") or full_path.startswith("ws/"):
+        raise HTTPException(status_code=404, detail="Not found")
+
     index_html = FRONTEND_DIST / "index.html"
     if index_html.exists():
         return HTMLResponse(content=index_html.read_text(encoding="utf-8"))
-    # Fallback to Jinja2 dashboard during transition
-    return templates.TemplateResponse(
-        "dashboard.html",
-        {"request": request, "page": "dashboard"}
-    )
+    # 开发环境 fallback
+    return HTMLResponse(content="<h1>请先构建前端: cd src/web/frontend && npm run build</h1>")
 
 
 # ==================== 启动入口 ====================
