@@ -25,6 +25,19 @@ const saving = ref(false)
 const exportingDiagnostic = ref(false)
 const isInTauri = ref(false)
 
+// Scheduler state
+const schedulerTasks = ref<Array<{
+  id: string
+  name: string
+  type: string
+  enabled: boolean
+  last_run: string | null
+  next_run: string | null
+  last_status: string | null
+}>>([])
+const schedulerLoading = ref(false)
+const runningTaskId = ref<string | null>(null)
+
 // Tauri-specific settings
 const tauriSettings = ref<AppSettings>({
   provider: 'anthropic',
@@ -114,11 +127,78 @@ async function loadSettings() {
       tauriSettings.value = ts
       apiKeyStored.value = await hasApiKey(ts.provider)
     }
+
+    // Load scheduler tasks
+    await loadSchedulerTasks()
   } catch (e) {
     // Use defaults if no settings saved
   } finally {
     loading.value = false
   }
+}
+
+async function loadSchedulerTasks() {
+  schedulerLoading.value = true
+  try {
+    const status = await settingsApi.getSchedulerStatus()
+    schedulerTasks.value = status.tasks || []
+  } catch (e) {
+    console.error('Failed to load scheduler tasks:', e)
+  } finally {
+    schedulerLoading.value = false
+  }
+}
+
+async function handleToggleTask(taskId: string, enabled: boolean) {
+  try {
+    await settingsApi.toggleTask(taskId, enabled)
+    // Update local state
+    const task = schedulerTasks.value.find(t => t.id === taskId)
+    if (task) {
+      task.enabled = enabled
+    }
+    message.success(enabled ? '任务已启用' : '任务已禁用')
+    // Refresh to get updated next_run
+    await loadSchedulerTasks()
+  } catch (e) {
+    message.error('操作失败')
+  }
+}
+
+async function handleRunTask(taskId: string) {
+  runningTaskId.value = taskId
+  try {
+    const result = await settingsApi.runTask(taskId)
+    message.success('任务执行完成')
+    // Refresh to get updated last_run
+    await loadSchedulerTasks()
+  } catch (e) {
+    message.error('任务执行失败')
+  } finally {
+    runningTaskId.value = null
+  }
+}
+
+function formatTaskTime(isoString: string | null): string {
+  if (!isoString) return '-'
+  try {
+    const date = new Date(isoString)
+    return date.toLocaleString('zh-CN', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    })
+  } catch {
+    return isoString
+  }
+}
+
+const taskStatusBadge: Record<string, { type: 'success' | 'warning' | 'error' | 'default'; text: string }> = {
+  completed: { type: 'success', text: '成功' },
+  failed: { type: 'error', text: '失败' },
+  running: { type: 'warning', text: '运行中' },
+  pending: { type: 'default', text: '待运行' }
 }
 
 async function handleSave() {
@@ -378,6 +458,75 @@ onMounted(loadSettings)
                 :disabled="!scheduler.enabled"
                 class="w-full"
               />
+            </div>
+          </div>
+
+          <!-- Scheduler Tasks List -->
+          <div class="border-t border-slate-200 pt-4 mt-4">
+            <div class="flex items-center justify-between mb-3">
+              <h4 class="font-medium text-slate-700">任务列表</h4>
+              <NButton size="small" text :loading="schedulerLoading" @click="loadSchedulerTasks">
+                <template #icon>
+                  <Icon icon="lucide:refresh-cw" />
+                </template>
+                刷新
+              </NButton>
+            </div>
+
+            <div v-if="schedulerLoading" class="py-4 text-center text-slate-400">
+              加载中...
+            </div>
+
+            <div v-else-if="schedulerTasks.length === 0" class="py-4 text-center text-slate-400">
+              暂无定时任务
+            </div>
+
+            <div v-else class="space-y-3">
+              <div
+                v-for="task in schedulerTasks"
+                :key="task.id"
+                class="p-3 bg-slate-50 rounded-xl"
+              >
+                <div class="flex items-center justify-between">
+                  <div class="flex-1">
+                    <div class="flex items-center gap-2">
+                      <span class="font-medium text-slate-700">{{ task.name }}</span>
+                      <NTag
+                        v-if="task.last_status"
+                        :type="taskStatusBadge[task.last_status]?.type || 'default'"
+                        size="small"
+                      >
+                        {{ taskStatusBadge[task.last_status]?.text || task.last_status }}
+                      </NTag>
+                    </div>
+                    <div class="mt-1 text-xs text-slate-500 flex flex-wrap gap-x-4">
+                      <span v-if="task.last_run">
+                        上次运行: {{ formatTaskTime(task.last_run) }}
+                      </span>
+                      <span v-if="task.next_run && task.enabled">
+                        下次运行: {{ formatTaskTime(task.next_run) }}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <NButton
+                      size="small"
+                      :loading="runningTaskId === task.id"
+                      :disabled="runningTaskId !== null && runningTaskId !== task.id"
+                      @click="handleRunTask(task.id)"
+                    >
+                      <template #icon>
+                        <Icon icon="lucide:play" />
+                      </template>
+                      运行
+                    </NButton>
+                    <NSwitch
+                      :value="task.enabled"
+                      @update:value="handleToggleTask(task.id, $event)"
+                    />
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
