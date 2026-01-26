@@ -399,7 +399,8 @@ onMounted(loadSettings)
               <div class="font-medium text-slate-700">桌面通知</div>
               <div class="text-sm text-slate-500">{{ isInTauri ? '系统托盘通知' : '浏览器桌面通知' }}</div>
             </div>
-            <NSwitch v-model:value="isInTauri ? tauriSettings.notifications_enabled : notifications.desktop" />
+            <NSwitch v-if="isInTauri" v-model:value="tauriSettings.notifications_enabled" />
+            <NSwitch v-else v-model:value="notifications.desktop" />
           </div>
 
           <!-- Test notification button (Tauri only) -->
