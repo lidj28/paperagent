@@ -10,7 +10,9 @@ import aiohttp
 
 from src.agents.base import Agent, AgentConfig, AgentRole
 from src.models.message import Task
+from src.models.document import ParsedDocument, EvidenceCollection
 from src.services.llm import get_llm_service, ModelTier, ANALYSIS_PROMPTS
+from src.services.document_parser import get_document_parser, ParseStrategy
 from src.config import get_settings
 
 
@@ -91,6 +93,7 @@ class PDFSpecialist(Agent):
         )
         self.settings = get_settings()
         self.llm = get_llm_service()
+        self.parser = get_document_parser()
 
     @property
     def system_prompt(self) -> str:
@@ -108,6 +111,10 @@ class PDFSpecialist(Agent):
             return await self._extract_text_task(task)
         elif action == "extract_figures":
             return await self._extract_figures(task)
+        elif action == "parse_structured":
+            return await self._parse_structured_task(task)
+        elif action == "extract_evidence":
+            return await self._extract_evidence_task(task)
 
         return {"error": f"Unknown action: {action}"}
 
@@ -429,10 +436,28 @@ class PDFSpecialist(Agent):
         return {"success": False, "error": last_error or "Max retries exceeded"}
 
     async def _extract_figures(self, task: Task) -> dict[str, Any]:
-        """Extract and analyze figures from PDF"""
+        """Extract figures from PDF using Unstructured"""
+        pdf_path = task.input_data.get("pdf_path")
+        if not pdf_path:
+            return {"success": False, "error": "No PDF path provided", "figures": []}
+
+        path = Path(pdf_path)
+        if not path.exists():
+            return {"success": False, "error": f"PDF not found: {pdf_path}", "figures": []}
+
+        # Use Unstructured to extract figures
+        document = await self.parser.parse_pdf(
+            pdf_path=path,
+            strategy="hi_res",
+            extract_images=True,
+            extract_tables=False,
+        )
+
         return {
-            "figures": [],
-            "note": "Figure extraction not yet implemented",
+            "success": document.parse_success,
+            "figures": [fig.model_dump() for fig in document.figures],
+            "figure_count": document.figure_count,
+            "errors": document.parse_errors,
         }
 
     async def _get_page_count(self, pdf_path: Path) -> int:
@@ -533,3 +558,374 @@ class PDFSpecialist(Agent):
             return download_result
 
         return await self.analyze(download_result["path"], depth)
+
+    # ========================================================================
+    # Unstructured 结构化解析方法
+    # ========================================================================
+
+    async def parse_pdf_structured(
+        self,
+        pdf_path: str | Path,
+        strategy: str | ParseStrategy = ParseStrategy.AUTO,
+        extract_images: bool = True,
+        extract_tables: bool = True,
+    ) -> ParsedDocument:
+        """
+        使用 Unstructured 进行结构化解析
+
+        比 extract_text_from_pdf 更强大：
+        - 提取表格结构（HTML格式）
+        - 识别图表位置
+        - 支持 OCR（扫描件）
+        - 识别文档层级结构
+
+        Args:
+            pdf_path: PDF 文件路径
+            strategy: 解析策略
+                - fast: 快速文本提取（使用PyMuPDF）
+                - hi_res: 高精度（表格+图表+OCR）
+                - auto: 自动选择
+            extract_images: 是否提取图片
+            extract_tables: 是否提取表格
+
+        Returns:
+            ParsedDocument 包含结构化内容
+        """
+        pdf_path = Path(pdf_path)
+        if not pdf_path.exists():
+            return ParsedDocument(
+                source_path=str(pdf_path),
+                parse_success=False,
+                parse_errors=[f"File not found: {pdf_path}"],
+            )
+
+        return await self.parser.parse_pdf(
+            pdf_path=pdf_path,
+            strategy=strategy,
+            extract_images=extract_images,
+            extract_tables=extract_tables,
+        )
+
+    async def download_and_parse(
+        self,
+        url: str,
+        paper_id: str,
+        title: str = "",
+        strategy: str | ParseStrategy = ParseStrategy.AUTO,
+        extract_images: bool = True,
+        extract_tables: bool = True,
+    ) -> dict[str, Any]:
+        """
+        下载并结构化解析 PDF
+
+        Args:
+            url: PDF 下载链接
+            paper_id: 论文ID
+            title: 论文标题
+            strategy: 解析策略 (fast/hi_res/auto)
+            extract_images: 是否提取图片
+            extract_tables: 是否提取表格
+
+        Returns:
+            {
+                success: bool,
+                pdf_path: str,
+                document: ParsedDocument,
+                full_text: str,
+                tables: list[TableData],
+                figures: list[FigureData],
+                table_count: int,
+                figure_count: int,
+            }
+        """
+        # Step 1: 下载 PDF
+        download_task = Task(
+            name="download_pdf",
+            description=f"Download PDF for {paper_id}",
+            assigned_to=self.id,
+            assigned_by="direct_call",
+            input_data={
+                "url": url,
+                "paper_id": paper_id,
+                "title": title,
+                "action": "download",
+            },
+        )
+        download_result = await self.process_task(download_task)
+
+        if not download_result.get("success"):
+            return {
+                "success": False,
+                "error": download_result.get("error", "Download failed"),
+                "pdf_path": "",
+                "document": None,
+            }
+
+        pdf_path = Path(download_result["path"])
+
+        # Step 2: 结构化解析
+        document = await self.parse_pdf_structured(
+            pdf_path=pdf_path,
+            strategy=strategy,
+            extract_images=extract_images,
+            extract_tables=extract_tables,
+        )
+
+        if not document.parse_success:
+            return {
+                "success": False,
+                "error": "; ".join(document.parse_errors),
+                "pdf_path": str(pdf_path),
+                "document": document,
+            }
+
+        return {
+            "success": True,
+            "pdf_path": str(pdf_path),
+            "document": document,
+            "full_text": document.full_text,
+            "enhanced_text": document.to_enhanced_text(),
+            "tables": document.tables,
+            "figures": document.figures,
+            "table_count": document.table_count,
+            "figure_count": document.figure_count,
+            "page_count": document.page_count,
+            "char_count": document.char_count,
+            "parse_strategy": document.parse_strategy,
+        }
+
+    async def _parse_structured_task(self, task: Task) -> dict[str, Any]:
+        """Task wrapper for structured parsing"""
+        pdf_path = task.input_data.get("pdf_path")
+        if not pdf_path:
+            return {"success": False, "error": "No PDF path provided"}
+
+        path = Path(pdf_path)
+        if not path.exists():
+            return {"success": False, "error": f"PDF not found: {pdf_path}"}
+
+        strategy = task.input_data.get("strategy", "auto")
+        extract_images = task.input_data.get("extract_images", True)
+        extract_tables = task.input_data.get("extract_tables", True)
+
+        document = await self.parse_pdf_structured(
+            pdf_path=path,
+            strategy=strategy,
+            extract_images=extract_images,
+            extract_tables=extract_tables,
+        )
+
+        return {
+            "success": document.parse_success,
+            "document": document,
+            "summary": document.summary(),
+            "errors": document.parse_errors,
+        }
+
+    # ========================================================================
+    # 证据抽取方法 (Module B)
+    # ========================================================================
+
+    async def _extract_evidence_task(self, task: Task) -> dict[str, Any]:
+        """Task wrapper for evidence extraction"""
+        pdf_path = task.input_data.get("pdf_path")
+        document_id = task.input_data.get("document_id")
+        strategy = task.input_data.get("strategy", "auto")
+
+        if not pdf_path:
+            return {"success": False, "error": "No PDF path provided", "evidences": []}
+
+        if not document_id:
+            # 从路径生成 document_id
+            document_id = f"doc_{hashlib.sha1(pdf_path.encode()).hexdigest()[:16]}"
+
+        path = Path(pdf_path)
+        if not path.exists():
+            return {"success": False, "error": f"PDF not found: {pdf_path}", "evidences": []}
+
+        evidence_collection = await self.extract_evidence(
+            pdf_path=path,
+            document_id=document_id,
+            strategy=strategy,
+        )
+
+        return {
+            "success": evidence_collection.count > 0,
+            "document_id": document_id,
+            "evidence_count": evidence_collection.count,
+            "type_counts": evidence_collection.type_counts,
+            "extraction_confidence": evidence_collection.extraction_confidence,
+            "evidences": [ev.to_dict() for ev in evidence_collection.evidences],
+            "summary": evidence_collection.to_summary_dict(),
+            "analysis_input": evidence_collection.to_analysis_input(),
+        }
+
+    async def extract_evidence(
+        self,
+        pdf_path: str | Path,
+        document_id: str,
+        strategy: str | ParseStrategy = ParseStrategy.AUTO,
+    ) -> EvidenceCollection:
+        """
+        从 PDF 提取结构化证据
+
+        这是供分析链路调用的主要方法。
+
+        Args:
+            pdf_path: PDF 文件路径
+            document_id: 文档ID
+            strategy: 解析策略
+
+        Returns:
+            EvidenceCollection 包含所有提取的证据
+        """
+        pdf_path = Path(pdf_path)
+        if not pdf_path.exists():
+            return EvidenceCollection(
+                document_id=document_id,
+                evidences=[],
+                extraction_confidence=0.0,
+            )
+
+        return await self.parser.extract_evidence(
+            pdf_path=pdf_path,
+            document_id=document_id,
+            strategy=strategy,
+        )
+
+    async def download_and_extract_evidence(
+        self,
+        url: str,
+        paper_id: str,
+        title: str = "",
+        strategy: str | ParseStrategy = ParseStrategy.AUTO,
+    ) -> dict[str, Any]:
+        """
+        下载 PDF 并提取结构化证据
+
+        结合下载和证据提取，为分析链路提供一站式服务。
+
+        Args:
+            url: PDF 下载链接
+            paper_id: 论文ID
+            title: 论文标题
+            strategy: 解析策略
+
+        Returns:
+            {
+                success: bool,
+                pdf_path: str,
+                document_id: str,
+                evidence_collection: EvidenceCollection,
+                evidence_count: int,
+                analysis_input: dict,  # 供分析链路使用
+            }
+        """
+        # Step 1: 下载 PDF
+        download_task = Task(
+            name="download_pdf",
+            description=f"Download PDF for {paper_id}",
+            assigned_to=self.id,
+            assigned_by="direct_call",
+            input_data={
+                "url": url,
+                "paper_id": paper_id,
+                "title": title,
+                "action": "download",
+            },
+        )
+        download_result = await self.process_task(download_task)
+
+        if not download_result.get("success"):
+            return {
+                "success": False,
+                "error": download_result.get("error", "Download failed"),
+                "pdf_path": "",
+                "document_id": "",
+                "evidence_collection": None,
+                "evidence_count": 0,
+            }
+
+        pdf_path = Path(download_result["path"])
+
+        # 生成 document_id
+        document_id = f"doc_{paper_id.replace(':', '_').replace('/', '_')}"
+
+        # Step 2: 提取证据
+        evidence_collection = await self.extract_evidence(
+            pdf_path=pdf_path,
+            document_id=document_id,
+            strategy=strategy,
+        )
+
+        return {
+            "success": evidence_collection.count > 0,
+            "pdf_path": str(pdf_path),
+            "document_id": document_id,
+            "evidence_collection": evidence_collection,
+            "evidence_count": evidence_collection.count,
+            "type_counts": evidence_collection.type_counts,
+            "extraction_confidence": evidence_collection.extraction_confidence,
+            "analysis_input": evidence_collection.to_analysis_input(),
+            "top_evidences": [ev.to_citation_dict() for ev in evidence_collection.get_top_evidences(10)],
+        }
+
+    async def get_evidence_for_analysis(
+        self,
+        pdf_path: str | Path,
+        document_id: str,
+        evidence_types: list[str] | None = None,
+        min_confidence: float = 0.5,
+        max_evidences: int = 50,
+    ) -> dict[str, Any]:
+        """
+        获取用于分析的证据
+
+        为 Reader/Analyst/Critic 提供筛选后的证据。
+
+        Args:
+            pdf_path: PDF 文件路径
+            document_id: 文档ID
+            evidence_types: 要筛选的证据类型列表 (result/method/claim/table/figure)
+            min_confidence: 最小置信度阈值
+            max_evidences: 最大证据数量
+
+        Returns:
+            格式化的证据字典，可直接用于分析链路
+        """
+        from src.models.document import EvidenceType
+
+        evidence_collection = await self.extract_evidence(
+            pdf_path=pdf_path,
+            document_id=document_id,
+        )
+
+        # 筛选证据
+        evidences = evidence_collection.evidences
+
+        # 按置信度筛选
+        evidences = [ev for ev in evidences if ev.confidence >= min_confidence]
+
+        # 按类型筛选
+        if evidence_types:
+            type_set = {EvidenceType(t) for t in evidence_types if t in EvidenceType.__members__.values()}
+            if type_set:
+                evidences = [ev for ev in evidences if ev.evidence_type in type_set]
+
+        # 按优先级排序
+        evidences = sorted(evidences, key=lambda ev: ev.priority_score, reverse=True)
+
+        # 限制数量
+        evidences = evidences[:max_evidences]
+
+        return {
+            "document_id": document_id,
+            "total_extracted": evidence_collection.count,
+            "filtered_count": len(evidences),
+            "evidences": [ev.to_citation_dict() for ev in evidences],
+            "results": [ev.to_citation_dict() for ev in evidences if ev.evidence_type.value == "result"],
+            "methods": [ev.to_citation_dict() for ev in evidences if ev.evidence_type.value == "method"],
+            "claims": [ev.to_citation_dict() for ev in evidences if ev.evidence_type.value == "claim"],
+            "tables": [ev.to_citation_dict() for ev in evidences if ev.evidence_type.value == "table"],
+            "figures": [ev.to_citation_dict() for ev in evidences if ev.evidence_type.value == "figure"],
+        }

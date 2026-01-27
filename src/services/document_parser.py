@@ -22,6 +22,10 @@ from pydantic import BaseModel, Field
 
 from src.models.document import (
     ElementType,
+    Evidence,
+    EvidenceCollection,
+    EvidenceLocation,
+    EvidenceType,
     FigureData,
     ParsedDocument,
     Section,
@@ -806,6 +810,639 @@ class DocumentParser:
             dimensions[0] = (612.0, 792.0)
 
         return dimensions
+
+    # ========================================================================
+    # Module B: 结构化证据抽取
+    # ========================================================================
+
+    async def extract_evidence(
+        self,
+        pdf_path: str | Path,
+        document_id: str,
+        strategy: ParseStrategy | str = ParseStrategy.AUTO,
+    ) -> EvidenceCollection:
+        """
+        从 PDF 提取结构化证据
+
+        Args:
+            pdf_path: PDF 文件路径
+            document_id: 文档ID
+            strategy: 解析策略
+
+        Returns:
+            EvidenceCollection 包含所有提取的证据
+        """
+        pdf_path = Path(pdf_path)
+
+        if not pdf_path.exists():
+            return EvidenceCollection(
+                document_id=document_id,
+                evidences=[],
+                extraction_confidence=0.0,
+            )
+
+        # 首先解析为 DocumentElement
+        elements, parse_info = await self.parse_pdf_to_elements(
+            pdf_path=pdf_path,
+            document_id=document_id,
+            strategy=strategy,
+        )
+
+        if not elements:
+            return EvidenceCollection(
+                document_id=document_id,
+                evidences=[],
+                extraction_confidence=0.0,
+            )
+
+        # 构建章节路径索引
+        section_paths = self._build_section_paths(elements)
+
+        # 转换元素为证据
+        evidences = []
+        for elem in elements:
+            evidence = self._element_to_evidence(
+                elem,
+                document_id,
+                section_paths.get(elem.element_id, []),
+            )
+            if evidence:
+                evidences.append(evidence)
+
+        # 增强证据：识别特殊模式
+        evidences = self._enhance_evidences(evidences)
+
+        # 计算整体置信度
+        if evidences:
+            avg_confidence = sum(ev.confidence for ev in evidences) / len(evidences)
+        else:
+            avg_confidence = 0.0
+
+        return EvidenceCollection(
+            document_id=document_id,
+            evidences=evidences,
+            extraction_confidence=avg_confidence,
+        )
+
+    def _build_section_paths(
+        self,
+        elements: list[DocumentElement],
+    ) -> dict[str, list[str]]:
+        """构建元素到章节路径的映射"""
+        section_paths: dict[str, list[str]] = {}
+        current_path: list[str] = []
+        current_levels: dict[int, str] = {}
+
+        for elem in elements:
+            # 更新章节路径
+            if elem.type in (ContractElementType.TITLE, ContractElementType.HEADING):
+                level = elem.metadata.get("level", 1) if elem.metadata else 1
+                title_text = (elem.text or "")[:50].strip()
+
+                if title_text:
+                    # 清除同级及以下的标题
+                    for lvl in list(current_levels.keys()):
+                        if lvl >= level:
+                            del current_levels[lvl]
+
+                    current_levels[level] = title_text
+
+                    # 重建路径
+                    current_path = [
+                        current_levels[lvl]
+                        for lvl in sorted(current_levels.keys())
+                    ]
+
+            # 记录当前元素的章节路径
+            section_paths[elem.element_id] = current_path.copy()
+
+        return section_paths
+
+    def _element_to_evidence(
+        self,
+        elem: DocumentElement,
+        document_id: str,
+        section_path: list[str],
+    ) -> Evidence | None:
+        """将 DocumentElement 转换为 Evidence"""
+        text = elem.text or ""
+
+        # 过滤太短或无意义的内容
+        if len(text.strip()) < 10:
+            return None
+
+        # 确定证据类型
+        evidence_type = self._infer_evidence_type(elem, text)
+
+        # 构建位置信息
+        bbox_tuple = None
+        if elem.bbox:
+            bbox_tuple = (elem.bbox.x0, elem.bbox.y0, elem.bbox.x1, elem.bbox.y1)
+
+        location = EvidenceLocation(
+            page_index=elem.page_index,
+            bbox=bbox_tuple,
+            section_path=section_path,
+        )
+
+        # 生成摘要
+        summary = self._generate_summary(text, evidence_type)
+
+        # 计算证据ID
+        content_hash = Evidence.content_hash(text)
+        evidence_id = Evidence.compute_id(
+            document_id, elem.page_index, evidence_type, content_hash
+        )
+
+        # 构建结构化数据
+        structured_data = self._extract_structured_data(elem)
+
+        return Evidence(
+            evidence_id=evidence_id,
+            document_id=document_id,
+            element_id=elem.element_id,
+            evidence_type=evidence_type,
+            location=location,
+            content=text,
+            summary=summary,
+            structured_data=structured_data,
+            confidence=elem.confidence,
+            source=f"pdf_parser:{elem.source}",
+            tags=self._generate_tags(elem, text, section_path),
+        )
+
+    def _infer_evidence_type(
+        self,
+        elem: DocumentElement,
+        text: str,
+    ) -> EvidenceType:
+        """推断证据类型"""
+        # 基于元素类型
+        if elem.type == ContractElementType.TABLE:
+            return EvidenceType.TABLE
+        elif elem.type == ContractElementType.FIGURE:
+            return EvidenceType.FIGURE
+        elif elem.type == ContractElementType.FORMULA:
+            return EvidenceType.FORMULA
+        elif elem.type == ContractElementType.CODE:
+            return EvidenceType.CODE
+
+        # 基于内容模式匹配
+        text_lower = text.lower()
+
+        # 实验结果模式
+        result_patterns = [
+            "accuracy", "precision", "recall", "f1", "performance",
+            "achieves", "outperforms", "improves", "results show",
+            "%", "±", "baseline", "sota", "state-of-the-art",
+        ]
+        if any(p in text_lower for p in result_patterns):
+            return EvidenceType.RESULT
+
+        # 方法描述模式
+        method_patterns = [
+            "we propose", "our method", "algorithm", "approach",
+            "architecture", "model consists", "framework",
+            "formulate", "define", "given by",
+        ]
+        if any(p in text_lower for p in method_patterns):
+            return EvidenceType.METHOD
+
+        # 声称/结论模式
+        claim_patterns = [
+            "we conclude", "we show", "we demonstrate",
+            "our contribution", "we find", "key insight",
+            "main result", "novel", "first to",
+        ]
+        if any(p in text_lower for p in claim_patterns):
+            return EvidenceType.CLAIM
+
+        # 定义模式
+        if text_lower.startswith("definition") or "is defined as" in text_lower:
+            return EvidenceType.DEFINITION
+
+        # 引用模式
+        if "[" in text and "]" in text and any(c.isdigit() for c in text):
+            # 可能包含引用
+            pass
+
+        return EvidenceType.TEXT
+
+    def _generate_summary(self, text: str, evidence_type: EvidenceType) -> str:
+        """生成证据摘要"""
+        # 清理文本
+        text = " ".join(text.split())
+
+        # 根据类型生成摘要
+        if evidence_type == EvidenceType.TABLE:
+            return f"Table: {text[:80]}..." if len(text) > 80 else f"Table: {text}"
+
+        elif evidence_type == EvidenceType.FIGURE:
+            return f"Figure: {text[:80]}..." if len(text) > 80 else f"Figure: {text}"
+
+        elif evidence_type == EvidenceType.RESULT:
+            # 尝试提取关键数字
+            import re
+            numbers = re.findall(r'\d+\.?\d*%?', text)
+            if numbers:
+                return f"Result: {text[:60]}... ({', '.join(numbers[:3])})"
+            return f"Result: {text[:80]}..." if len(text) > 80 else f"Result: {text}"
+
+        elif evidence_type == EvidenceType.CLAIM:
+            return f"Claim: {text[:80]}..." if len(text) > 80 else f"Claim: {text}"
+
+        elif evidence_type == EvidenceType.METHOD:
+            return f"Method: {text[:80]}..." if len(text) > 80 else f"Method: {text}"
+
+        else:
+            return text[:97] + "..." if len(text) > 100 else text
+
+    def _extract_structured_data(
+        self,
+        elem: DocumentElement,
+    ) -> dict[str, Any] | None:
+        """提取结构化数据"""
+        if elem.type == ContractElementType.TABLE:
+            table_meta = elem.table_metadata
+            if table_meta:
+                return {
+                    "type": "table",
+                    "caption": table_meta.caption,
+                    "rows": table_meta.rows,
+                    "cols": table_meta.cols,
+                    "matrix": table_meta.matrix,
+                    "html": elem.html,
+                }
+            elif elem.html:
+                return {"type": "table", "html": elem.html}
+
+        elif elem.type == ContractElementType.FIGURE:
+            figure_meta = elem.figure_metadata
+            if figure_meta:
+                return {
+                    "type": "figure",
+                    "caption": figure_meta.caption,
+                    "summary": figure_meta.summary,
+                    "figure_type": figure_meta.figure_type,
+                    "asset_path": elem.asset_path,
+                }
+            elif elem.asset_path:
+                return {"type": "figure", "asset_path": elem.asset_path}
+
+        return None
+
+    def _generate_tags(
+        self,
+        elem: DocumentElement,
+        text: str,
+        section_path: list[str],
+    ) -> list[str]:
+        """生成证据标签"""
+        tags = []
+        text_lower = text.lower()
+
+        # 基于章节路径
+        for section in section_path:
+            section_lower = section.lower()
+            if "abstract" in section_lower:
+                tags.append("abstract")
+            elif "introduction" in section_lower:
+                tags.append("introduction")
+            elif "method" in section_lower:
+                tags.append("methodology")
+            elif "experiment" in section_lower or "result" in section_lower:
+                tags.append("experiment")
+            elif "conclusion" in section_lower:
+                tags.append("conclusion")
+            elif "related" in section_lower:
+                tags.append("related_work")
+            elif "ablation" in section_lower:
+                tags.append("ablation")
+
+        # 基于内容
+        if "main result" in text_lower or "key finding" in text_lower:
+            tags.append("main_result")
+        if "limitation" in text_lower:
+            tags.append("limitation")
+        if "future work" in text_lower:
+            tags.append("future_work")
+        if "sota" in text_lower or "state-of-the-art" in text_lower:
+            tags.append("sota_comparison")
+        if "baseline" in text_lower:
+            tags.append("baseline")
+
+        return list(set(tags))  # 去重
+
+    def _enhance_evidences(self, evidences: list[Evidence]) -> list[Evidence]:
+        """增强证据：识别特殊模式并调整优先级"""
+        # 识别主要结果表格
+        for ev in evidences:
+            if ev.evidence_type == EvidenceType.TABLE:
+                content_lower = ev.content.lower()
+                # 主结果表格通常包含这些关键词
+                if any(kw in content_lower for kw in ["main result", "comparison", "benchmark"]):
+                    if "main_result" not in ev.tags:
+                        ev.tags.append("main_result")
+                    ev.confidence = min(1.0, ev.confidence + 0.1)
+
+            # 识别声称语句
+            elif ev.evidence_type == EvidenceType.TEXT:
+                if any(tag in ev.tags for tag in ["abstract", "conclusion"]):
+                    # 摘要和结论中的文本更可能是声称
+                    if "claim" not in ev.tags:
+                        ev.tags.append("key_statement")
+
+        return evidences
+
+    async def extract_evidence_from_document(
+        self,
+        document: ParsedDocument,
+        document_id: str,
+    ) -> EvidenceCollection:
+        """
+        从已解析的 ParsedDocument 提取证据
+
+        用于已经解析过的文档，避免重复解析。
+
+        Args:
+            document: 已解析的文档
+            document_id: 文档ID
+
+        Returns:
+            EvidenceCollection
+        """
+        evidences = []
+
+        # 从表格提取证据
+        for i, table in enumerate(document.tables):
+            evidence = self._table_to_evidence(table, document_id, i)
+            if evidence:
+                evidences.append(evidence)
+
+        # 从图表提取证据
+        for i, figure in enumerate(document.figures):
+            evidence = self._figure_to_evidence(figure, document_id, i)
+            if evidence:
+                evidences.append(evidence)
+
+        # 从章节提取证据
+        current_section_path: list[str] = []
+        for section in document.sections:
+            if section.type in (ElementType.TITLE, ElementType.HEADING):
+                # 更新章节路径
+                if section.level == 1:
+                    current_section_path = [section.content[:50]]
+                else:
+                    current_section_path = current_section_path[:section.level-1] + [section.content[:50]]
+            else:
+                evidence = self._section_to_evidence(
+                    section, document_id, current_section_path.copy()
+                )
+                if evidence:
+                    evidences.append(evidence)
+
+        # 从段落提取证据
+        for i, para in enumerate(document.paragraphs):
+            evidence = self._paragraph_to_evidence(para, document_id, i)
+            if evidence:
+                evidences.append(evidence)
+
+        # 增强证据
+        evidences = self._enhance_evidences(evidences)
+
+        # 计算置信度
+        if evidences:
+            avg_confidence = sum(ev.confidence for ev in evidences) / len(evidences)
+        else:
+            avg_confidence = 0.0
+
+        return EvidenceCollection(
+            document_id=document_id,
+            evidences=evidences,
+            extraction_confidence=avg_confidence,
+        )
+
+    def _table_to_evidence(
+        self,
+        table: TableData,
+        document_id: str,
+        index: int,
+    ) -> Evidence | None:
+        """将 TableData 转换为 Evidence"""
+        if not table.text or len(table.text.strip()) < 10:
+            return None
+
+        location = EvidenceLocation(
+            page_index=(table.page or 1) - 1,  # 转为 0-based
+            section_path=[],
+        )
+
+        content_hash = Evidence.content_hash(table.text)
+        evidence_id = Evidence.compute_id(
+            document_id, location.page_index, EvidenceType.TABLE, content_hash
+        )
+
+        summary = f"Table: {table.caption or f'Table {index + 1}'}"
+        if table.rows and table.cols:
+            summary += f" ({table.rows}x{table.cols})"
+
+        structured_data = {
+            "type": "table",
+            "caption": table.caption,
+            "rows": table.rows,
+            "cols": table.cols,
+            "html": table.html,
+        }
+
+        return Evidence(
+            evidence_id=evidence_id,
+            document_id=document_id,
+            evidence_type=EvidenceType.TABLE,
+            location=location,
+            content=table.text,
+            summary=summary[:100],
+            structured_data=structured_data,
+            confidence=0.85,
+            source="pdf_parser:table",
+            tags=["table"],
+        )
+
+    def _figure_to_evidence(
+        self,
+        figure: FigureData,
+        document_id: str,
+        index: int,
+    ) -> Evidence | None:
+        """将 FigureData 转换为 Evidence"""
+        content = figure.description or figure.caption or f"Figure {index + 1}"
+        if len(content.strip()) < 5:
+            return None
+
+        location = EvidenceLocation(
+            page_index=(figure.page or 1) - 1,
+            section_path=[],
+        )
+
+        content_hash = Evidence.content_hash(content)
+        evidence_id = Evidence.compute_id(
+            document_id, location.page_index, EvidenceType.FIGURE, content_hash
+        )
+
+        summary = f"Figure: {figure.caption or f'Figure {index + 1}'}"
+
+        structured_data = {
+            "type": "figure",
+            "caption": figure.caption,
+            "description": figure.description,
+            "figure_type": figure.figure_type,
+            "image_path": figure.image_path,
+        }
+
+        return Evidence(
+            evidence_id=evidence_id,
+            document_id=document_id,
+            evidence_type=EvidenceType.FIGURE,
+            location=location,
+            content=content,
+            summary=summary[:100],
+            structured_data=structured_data,
+            confidence=0.80,
+            source="pdf_parser:figure",
+            tags=["figure"],
+        )
+
+    def _section_to_evidence(
+        self,
+        section: Section,
+        document_id: str,
+        section_path: list[str],
+    ) -> Evidence | None:
+        """将 Section 转换为 Evidence"""
+        text = section.content
+        if len(text.strip()) < 20:
+            return None
+
+        location = EvidenceLocation(
+            page_index=(section.page or 1) - 1,
+            section_path=section_path,
+        )
+
+        evidence_type = self._infer_evidence_type_from_text(text)
+        content_hash = Evidence.content_hash(text)
+        evidence_id = Evidence.compute_id(
+            document_id, location.page_index, evidence_type, content_hash
+        )
+
+        summary = self._generate_summary(text, evidence_type)
+        tags = self._generate_tags_from_path_and_text(section_path, text)
+
+        return Evidence(
+            evidence_id=evidence_id,
+            document_id=document_id,
+            evidence_type=evidence_type,
+            location=location,
+            content=text,
+            summary=summary,
+            confidence=0.85,
+            source="pdf_parser:section",
+            tags=tags,
+        )
+
+    def _paragraph_to_evidence(
+        self,
+        paragraph: str,
+        document_id: str,
+        index: int,
+    ) -> Evidence | None:
+        """将段落转换为 Evidence"""
+        text = paragraph.strip()
+        if len(text) < 30:
+            return None
+
+        location = EvidenceLocation(
+            page_index=0,  # 段落没有页码信息
+            section_path=[],
+        )
+
+        evidence_type = self._infer_evidence_type_from_text(text)
+        content_hash = Evidence.content_hash(text)
+        evidence_id = Evidence.compute_id(
+            document_id, location.page_index, evidence_type, content_hash
+        )
+
+        summary = self._generate_summary(text, evidence_type)
+        tags = self._generate_tags_from_path_and_text([], text)
+
+        return Evidence(
+            evidence_id=evidence_id,
+            document_id=document_id,
+            evidence_type=evidence_type,
+            location=location,
+            content=text,
+            summary=summary,
+            confidence=0.75,
+            source="pdf_parser:paragraph",
+            tags=tags,
+        )
+
+    def _infer_evidence_type_from_text(self, text: str) -> EvidenceType:
+        """从文本推断证据类型"""
+        text_lower = text.lower()
+
+        # 实验结果模式
+        result_patterns = [
+            "accuracy", "precision", "recall", "f1", "performance",
+            "achieves", "outperforms", "improves", "results show", "%"
+        ]
+        if any(p in text_lower for p in result_patterns):
+            return EvidenceType.RESULT
+
+        # 方法描述模式
+        method_patterns = [
+            "we propose", "our method", "algorithm", "approach",
+            "architecture", "model consists", "framework"
+        ]
+        if any(p in text_lower for p in method_patterns):
+            return EvidenceType.METHOD
+
+        # 声称/结论模式
+        claim_patterns = [
+            "we conclude", "we show", "we demonstrate",
+            "our contribution", "we find"
+        ]
+        if any(p in text_lower for p in claim_patterns):
+            return EvidenceType.CLAIM
+
+        return EvidenceType.TEXT
+
+    def _generate_tags_from_path_and_text(
+        self,
+        section_path: list[str],
+        text: str,
+    ) -> list[str]:
+        """从章节路径和文本生成标签"""
+        tags = []
+        text_lower = text.lower()
+
+        for section in section_path:
+            section_lower = section.lower()
+            if "abstract" in section_lower:
+                tags.append("abstract")
+            elif "introduction" in section_lower:
+                tags.append("introduction")
+            elif "method" in section_lower:
+                tags.append("methodology")
+            elif "experiment" in section_lower or "result" in section_lower:
+                tags.append("experiment")
+            elif "conclusion" in section_lower:
+                tags.append("conclusion")
+
+        if "main result" in text_lower:
+            tags.append("main_result")
+        if "limitation" in text_lower:
+            tags.append("limitation")
+
+        return list(set(tags))
 
 
 # ============================================================================
