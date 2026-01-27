@@ -43,6 +43,7 @@ class Paper(BaseModel):
     pdf_url: Optional[str] = None
 
     # Metadata
+    venue: str = ""  # 发表场所（会议/期刊名称）
     categories: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     published_date: Optional[datetime] = None

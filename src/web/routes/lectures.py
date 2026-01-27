@@ -5,60 +5,21 @@ Phase 2 重构：从 app.py 提取的论文精讲相关 API 端点。
 import asyncio
 import uuid
 from datetime import datetime
-from pathlib import Path
 
-from fastapi import APIRouter, Request, Query, HTTPException, BackgroundTasks, UploadFile, File, Form
-from fastapi.responses import HTMLResponse
-from fastapi.templating import Jinja2Templates
+from fastapi import APIRouter, Query, HTTPException, BackgroundTasks, UploadFile, File, Form, Request
 
 from src.web.helpers.storage import get_storage
 
 router = APIRouter(tags=["lectures"])
 
-# 模板引擎
-TEMPLATES_DIR = Path(__file__).parent.parent / "templates"
-templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
-# 引用全局任务状态（从 app.py 导入）
-# 注意：这需要在 app.py 中暴露 running_tasks
 def get_running_tasks():
     """获取运行中的任务字典"""
     from src.web.app import running_tasks
     return running_tasks
 
 
-# ==================== 页面路由 ====================
 
-@router.get("/lecture", response_class=HTMLResponse)
-async def lecture_page(request: Request):
-    """精讲页面"""
-    storage = get_storage()
-    lectures = storage.get_lectures(limit=20) if storage else []
-
-    return templates.TemplateResponse("lecture.html", {
-        "request": request,
-        "page": "lecture",
-        "lectures": lectures,
-    })
-
-
-@router.get("/lecture/{lecture_id}", response_class=HTMLResponse)
-async def lecture_detail_page(request: Request, lecture_id: str):
-    """精讲详情页"""
-    storage = get_storage()
-    lecture = storage.get_lecture(lecture_id) if storage else None
-
-    if not lecture:
-        raise HTTPException(status_code=404, detail="Lecture not found")
-
-    return templates.TemplateResponse("lecture_detail.html", {
-        "request": request,
-        "page": "lecture",
-        "lecture": lecture,
-    })
-
-
-# ==================== API 路由 ====================
 
 @router.post("/api/lecture/upload")
 async def api_upload_pdf(
@@ -79,22 +40,17 @@ async def api_upload_pdf(
 
     running_tasks = get_running_tasks()
 
-    # 1. 验证文件类型
     if not file.filename or not file.filename.lower().endswith('.pdf'):
         return {"success": False, "error": "请上传PDF文件"}
 
-    # 读取文件内容
     content = await file.read()
 
-    # 检查PDF magic bytes
     if not content.startswith(b'%PDF'):
         return {"success": False, "error": "无效的PDF文件格式"}
 
-    # 限制文件大小 (50MB)
     if len(content) > 50 * 1024 * 1024:
         return {"success": False, "error": "文件过大，最大支持50MB"}
 
-    # 2. 临时保存文件用于提取
     upload_dir = Path("data/uploads")
     upload_dir.mkdir(parents=True, exist_ok=True)
 
@@ -108,7 +64,6 @@ async def api_upload_pdf(
     except Exception as e:
         return {"success": False, "error": f"文件保存失败: {str(e)}"}
 
-    # 3. 提取PDF文本和元数据
     full_text = ""
     page_count = 0
     extracted_title = title or ""
@@ -124,26 +79,19 @@ async def api_upload_pdf(
             full_text = extract_result.get("text", "")
             page_count = extract_result.get("page_count", 0)
 
-            # 尝试提取arXiv ID
             arxiv_patterns = [
-                r'arXiv:(\d{4}\.\d{4,5}(?:v\d+)?)',
-                r'arxiv\.org/abs/(\d{4}\.\d{4,5}(?:v\d+)?)',
-                r'arxiv\.org/pdf/(\d{4}\.\d{4,5}(?:v\d+)?)',
             ]
             for pattern in arxiv_patterns:
                 match = re.search(pattern, full_text[:5000], re.IGNORECASE)
                 if match:
                     arxiv_id = match.group(1)
-                    # 移除版本号进行匹配
                     arxiv_id = re.sub(r'v\d+$', '', arxiv_id)
                     break
 
-            # 尝试从PDF内容提取标题（如果未提供）
             if not extracted_title and full_text:
                 lines = full_text.strip().split('\n')[:10]
                 for line in lines:
                     line = line.strip()
-                    # 跳过arXiv标识行
                     if 'arxiv' in line.lower():
                         continue
                     if len(line) > 15 and len(line) < 250:
@@ -151,13 +99,11 @@ async def api_upload_pdf(
                         break
 
     except Exception:
-        # 文本提取失败不阻止上传
         pass
 
     if not extracted_title:
         extracted_title = file.filename.replace('.pdf', '').replace('_', ' ')
 
-    # 4. 去重检查
     storage = get_storage()
     existing_paper = None
     is_duplicate = False
@@ -169,7 +115,6 @@ async def api_upload_pdf(
             is_duplicate = True
             paper_id = existing_paper.id
 
-            # 重命名PDF文件使用已存在的paper_id
             final_pdf_path = upload_dir / f"{paper_id.replace(':', '_')}_{safe_filename}"
             try:
                 import shutil
@@ -178,17 +123,14 @@ async def api_upload_pdf(
             except Exception:
                 final_pdf_path = temp_pdf_path
 
-            # 更新PDF信息
             storage.update_paper_pdf(paper_id, str(final_pdf_path), full_text)
 
-    # 5. 如果不是重复，创建新论文记录
     if not is_duplicate:
         if arxiv_id:
             paper_id = f"arxiv:{arxiv_id}"
         else:
             paper_id = f"uploaded:{uuid.uuid4().hex[:12]}"
 
-        # 重命名临时文件
         final_pdf_path = upload_dir / f"{paper_id.replace(':', '_')}_{safe_filename}"
         try:
             import shutil
@@ -232,7 +174,6 @@ async def api_upload_pdf(
     if is_duplicate:
         result["message"] = f"论文已存在，已关联到现有记录: {paper_id}"
 
-    # 6. 可选：自动触发精讲生成
     if auto_generate:
         task_id = str(uuid.uuid4())[:8]
 
@@ -247,7 +188,6 @@ async def api_upload_pdf(
                 from src.agents.lecture import LectureAgent
                 lecture_agent = LectureAgent()
 
-                # 定义进度回调函数
                 def progress_callback(progress: int, message: str, section: str | None):
                     running_tasks[task_id].update({
                         "progress": progress,
@@ -310,7 +250,6 @@ async def api_generate_lecture(paper_id: str, background_tasks: BackgroundTasks)
             from src.agents.lecture import LectureAgent
             lecture_agent = LectureAgent()
 
-            # 定义进度回调函数
             def progress_callback(progress: int, message: str, section: str | None):
                 running_tasks[task_id].update({
                     "progress": progress,
@@ -318,7 +257,6 @@ async def api_generate_lecture(paper_id: str, background_tasks: BackgroundTasks)
                     "current_section": section,
                 })
 
-            # 获取PDF内容（如果有）
             pdf_content = paper.full_text if hasattr(paper, 'full_text') else ""
 
             report = await lecture_agent.generate_lecture(
@@ -329,7 +267,6 @@ async def api_generate_lecture(paper_id: str, background_tasks: BackgroundTasks)
                 progress_callback=progress_callback,
             )
 
-            # 保存到数据库
             if storage:
                 storage.add_lecture(report.model_dump())
 
@@ -402,13 +339,11 @@ async def api_lecture_qa(lecture_id: str, request: Request):
         if not lecture:
             raise HTTPException(status_code=404, detail="Lecture not found")
 
-        # 获取或创建会话
         session = None
         if session_id:
             session = storage.get_qa_session(session_id)
 
         if not session:
-            # 创建新会话
             session_id = f"qa_{uuid.uuid4().hex[:8]}"
             paper = storage.get_paper(lecture['paper_id'])
             paper_context = paper.abstract if paper else ""
@@ -423,7 +358,6 @@ async def api_lecture_qa(lecture_id: str, request: Request):
             }
             storage.add_qa_session(session)
 
-        # 添加用户问题
         user_msg = {
             "role": "user",
             "content": question,
@@ -432,7 +366,6 @@ async def api_lecture_qa(lecture_id: str, request: Request):
         }
         session["messages"].append(user_msg)
 
-        # 生成回答
         from src.agents.lecture import LectureAgent
         lecture_agent = LectureAgent()
 
@@ -446,12 +379,10 @@ async def api_lecture_qa(lecture_id: str, request: Request):
             history=history,
         )
 
-        # 添加助手回答
         assistant_msg = answer.model_dump()
         assistant_msg["timestamp"] = assistant_msg["timestamp"].isoformat() if hasattr(assistant_msg["timestamp"], "isoformat") else str(assistant_msg["timestamp"])
         session["messages"].append(assistant_msg)
 
-        # 更新会话
         storage.update_qa_session(session_id, session["messages"])
 
         return {
@@ -478,5 +409,4 @@ async def api_get_qa_history(lecture_id: str, session_id: str = None):
             return {"success": True, "session": session}
         return {"success": False, "error": "会话不存在"}
 
-    # 返回该精讲的所有会话（简化实现）
     return {"success": True, "sessions": []}

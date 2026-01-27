@@ -300,6 +300,7 @@ class CVFAdapter(RobustAdapter):
                 source_id=paper_id,
                 url=href,
                 pdf_url=pdf_url,
+                venue=f"{conf_name} {year}",
                 categories=[f"{conf_name} {year}"],
                 published_date=published_date,
             ))

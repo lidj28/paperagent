@@ -598,8 +598,238 @@ class CollaborationOrchestrator:
         }
 
 
+# =============================================================================
+# 简化协作接口 (v3.0)
+# =============================================================================
+
+class CollaborationTrigger(BaseModel):
+    """协作触发条件"""
+    condition: str  # low_confidence, disagreement, important
+    threshold: float = 0.7
+    participants: list[str] = Field(default_factory=list)
+    max_rounds: int = 2
+
+
+# 预定义触发条件
+COLLABORATION_TRIGGERS = {
+    "peer_review": CollaborationTrigger(
+        condition="low_confidence",
+        threshold=0.7,
+        participants=["critic"],
+        max_rounds=1,
+    ),
+    "quick_discussion": CollaborationTrigger(
+        condition="disagreement",
+        threshold=0.3,  # score_variance > 0.3
+        participants=["analyst", "critic"],
+        max_rounds=2,
+    ),
+}
+
+
+class SimpleCollaboration:
+    """
+    简化协作接口 (v3.0)
+
+    根据YAGNI原则，只保留两种核心协作模式：
+    1. peer_review: 单向评审（Analyst → Critic）
+    2. quick_discussion: 快速讨论（仅重要分歧）
+
+    用法：
+        collab = SimpleCollaboration(orchestrator)
+        result = await collab.peer_review(analysis, reviewer_id)
+        result = await collab.quick_discussion(topic, participants)
+    """
+
+    def __init__(self, orchestrator: Optional["CollaborationOrchestrator"] = None):
+        self._orchestrator = orchestrator or get_collaboration_orchestrator()
+
+    def should_trigger_review(
+        self,
+        confidence: float,
+        threshold: Optional[float] = None,
+    ) -> bool:
+        """判断是否应触发评审
+
+        Args:
+            confidence: 分析置信度
+            threshold: 触发阈值（默认0.7）
+
+        Returns:
+            是否应触发评审
+        """
+        threshold = threshold or COLLABORATION_TRIGGERS["peer_review"].threshold
+        return confidence < threshold
+
+    def should_trigger_discussion(
+        self,
+        score_variance: float,
+        importance: float = 0.5,
+        threshold: Optional[float] = None,
+    ) -> bool:
+        """判断是否应触发讨论
+
+        Args:
+            score_variance: 评分方差
+            importance: 论文重要性
+            threshold: 触发阈值
+
+        Returns:
+            是否应触发讨论
+        """
+        trigger = COLLABORATION_TRIGGERS["quick_discussion"]
+        threshold = threshold or trigger.threshold
+
+        # 只有重要论文且评分分歧大时才触发讨论
+        return score_variance > threshold and importance >= 0.8
+
+    async def peer_review(
+        self,
+        subject: dict,
+        reviewer_id: str,
+        get_review_fn: Optional[callable] = None,
+    ) -> dict[str, Any]:
+        """执行单向评审
+
+        这是简化版的评审模式，只有一个评审者。
+
+        Args:
+            subject: 被评审内容（通常是TechnicalAnalysis）
+            reviewer_id: 评审者Agent ID
+            get_review_fn: 获取评审结果的回调函数
+
+        Returns:
+            评审结果
+        """
+        session = await self._orchestrator.review_manager.create_review_session(
+            subject=subject,
+            subject_type="technical_analysis",
+            reviewers=[reviewer_id],
+        )
+
+        if get_review_fn:
+            result = await self._orchestrator.review_manager.conduct_review(
+                session.id,
+                get_review_fn,
+            )
+            return result
+
+        return {
+            "mode": "peer_review",
+            "session_id": session.id,
+            "status": "pending",
+            "reviewer": reviewer_id,
+        }
+
+    async def quick_discussion(
+        self,
+        topic: str,
+        participants: list[str],
+        initial_context: dict,
+        get_response_fn: Optional[callable] = None,
+        max_rounds: int = 2,
+    ) -> dict[str, Any]:
+        """执行快速讨论
+
+        简化版讨论模式，最多2轮，快速达成共识。
+
+        Args:
+            topic: 讨论主题
+            participants: 参与者Agent ID列表
+            initial_context: 初始上下文
+            get_response_fn: 获取响应的回调函数
+            max_rounds: 最大轮数（默认2）
+
+        Returns:
+            讨论结果
+        """
+        # 限制最大轮数
+        max_rounds = min(max_rounds, 2)
+
+        room = await self._orchestrator.discussion_manager.create_discussion(
+            topic=topic,
+            participants=participants,
+            initial_content=initial_context,
+            max_rounds=max_rounds,
+        )
+
+        if get_response_fn:
+            result = await self._orchestrator.discussion_manager.conduct_discussion(
+                room.id,
+                get_response_fn,
+            )
+            return result
+
+        return {
+            "mode": "quick_discussion",
+            "room_id": room.id,
+            "status": "pending",
+            "participants": participants,
+            "max_rounds": max_rounds,
+        }
+
+    async def resolve_disagreement(
+        self,
+        analysis_results: list[dict],
+        participants: list[str],
+        get_response_fn: Optional[callable] = None,
+    ) -> dict[str, Any]:
+        """解决分歧
+
+        当多个分析结果存在显著分歧时调用。
+
+        Args:
+            analysis_results: 多个分析结果
+            participants: 参与讨论的Agent
+            get_response_fn: 获取响应的回调函数
+
+        Returns:
+            共识结果
+        """
+        # 计算分歧点
+        disagreement_summary = self._summarize_disagreements(analysis_results)
+
+        topic = f"解决分析分歧: {disagreement_summary['main_issue']}"
+
+        return await self.quick_discussion(
+            topic=topic,
+            participants=participants,
+            initial_context={
+                "description": "以下分析结果存在分歧，请讨论并达成共识。",
+                "analyses": analysis_results,
+                "disagreements": disagreement_summary,
+            },
+            get_response_fn=get_response_fn,
+            max_rounds=2,
+        )
+
+    def _summarize_disagreements(self, analyses: list[dict]) -> dict:
+        """总结分歧点"""
+        scores = [a.get("score", 5.0) for a in analyses if "score" in a]
+
+        if not scores:
+            return {"main_issue": "评分缺失", "variance": 0}
+
+        avg_score = sum(scores) / len(scores)
+        variance = sum((s - avg_score) ** 2 for s in scores) / len(scores)
+
+        # 找出最大分歧
+        max_diff = max(scores) - min(scores) if scores else 0
+
+        main_issue = "评分分歧较大" if max_diff > 2 else "轻微分歧"
+
+        return {
+            "main_issue": main_issue,
+            "score_range": [min(scores), max(scores)] if scores else [0, 0],
+            "average": round(avg_score, 2),
+            "variance": round(variance, 2),
+            "max_difference": round(max_diff, 2),
+        }
+
+
 # 全局协作编排器实例
 _collaboration_orchestrator: Optional[CollaborationOrchestrator] = None
+_simple_collaboration: Optional[SimpleCollaboration] = None
 
 
 def get_collaboration_orchestrator() -> CollaborationOrchestrator:
@@ -608,3 +838,11 @@ def get_collaboration_orchestrator() -> CollaborationOrchestrator:
     if _collaboration_orchestrator is None:
         _collaboration_orchestrator = CollaborationOrchestrator()
     return _collaboration_orchestrator
+
+
+def get_simple_collaboration() -> SimpleCollaboration:
+    """获取简化协作接口"""
+    global _simple_collaboration
+    if _simple_collaboration is None:
+        _simple_collaboration = SimpleCollaboration()
+    return _simple_collaboration

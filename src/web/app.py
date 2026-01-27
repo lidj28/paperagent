@@ -1,13 +1,11 @@
 """FastAPI Web Application - PaperAgent Dashboard"""
 import asyncio
 from datetime import datetime
-from pathlib import Path
 from typing import Optional
 import uuid
 
 from fastapi import FastAPI, Request, Query, HTTPException, BackgroundTasks, UploadFile, File, Form
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 # Phase 1: API 输入验证
@@ -38,11 +36,6 @@ from src.web.routes import tools as tools_routes
 from src.web.routes import knowledge as knowledge_routes
 from src.web import mcp_routes
 
-# 路径配置
-BASE_DIR = Path(__file__).parent
-STATIC_DIR = BASE_DIR / "static"
-FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
-
 # 创建FastAPI应用
 app = FastAPI(
     title="PaperAgent",
@@ -65,13 +58,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# 挂载静态文件
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-# 挂载 Vue 前端构建产物（如果存在）
-if FRONTEND_DIST.exists():
-    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="vue-assets")
 
 # 任务状态追踪
 running_tasks: dict[str, dict] = {}
@@ -1160,23 +1146,6 @@ async def cleanup_crawler_cache():
 
 from src.web.pdf_chat_routes import router as pdf_chat_router
 app.include_router(pdf_chat_router, prefix="/api/pdf-chat", tags=["PDF Chat"])
-
-
-# ==================== Vue SPA 支持 ====================
-
-@app.get("/", response_class=HTMLResponse)
-@app.get("/{full_path:path}", response_class=HTMLResponse)
-async def serve_vue_spa(request: Request, full_path: str = ""):
-    """Serve Vue SPA for all frontend routes"""
-    # 排除 API 路由和静态资源
-    if full_path.startswith("api/") or full_path.startswith("static/") or full_path.startswith("assets/") or full_path.startswith("ws/"):
-        raise HTTPException(status_code=404, detail="Not found")
-
-    index_html = FRONTEND_DIST / "index.html"
-    if index_html.exists():
-        return HTMLResponse(content=index_html.read_text(encoding="utf-8"))
-    # 开发环境 fallback
-    return HTMLResponse(content="<h1>请先构建前端: cd src/web/frontend && npm run build</h1>")
 
 
 # ==================== 启动入口 ====================

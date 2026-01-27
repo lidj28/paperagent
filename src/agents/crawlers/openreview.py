@@ -182,6 +182,16 @@ class OpenReviewAdapter(RobustAdapter):
                 except (ValueError, TypeError):
                     pass
 
+            # 解析 venue 名称（从 venue_id 提取友好名称）
+            venue = ""
+            if venue_id:
+                # venue_id 格式如 "ICLR.cc/2025/Conference" -> "ICLR 2025"
+                parts = venue_id.split("/")
+                if len(parts) >= 2:
+                    conf_name = parts[0].split(".")[0]  # "ICLR.cc" -> "ICLR"
+                    year = parts[1] if parts[1].isdigit() else ""
+                    venue = f"{conf_name} {year}".strip()
+
             return Paper(
                 id=f"openreview:{note_id}",
                 title=title,
@@ -191,6 +201,7 @@ class OpenReviewAdapter(RobustAdapter):
                 source_id=note_id,
                 url=url,
                 pdf_url=pdf_url,
+                venue=venue,
                 categories=keywords[:5],  # 使用关键词作为分类
                 published_date=published_date,
             )

@@ -667,7 +667,7 @@ PDF分析内容：
             extraction_notes=extraction_notes or [
                 f"Extracted with Unstructured ({parsed_doc.parse_strategy})",
                 f"Tables: {parsed_doc.table_count}, Figures: {parsed_doc.figure_count}",
-            ]),
+            ],
         )
 
         # 记忆这次阅读

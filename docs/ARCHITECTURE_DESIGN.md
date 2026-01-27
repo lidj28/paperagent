@@ -80,13 +80,11 @@
 ### 2.1 表现层模块
 
 #### 2.1.1 Tauri Shell 模块
-- **位置**: `src-tauri/`
 - **职责**: Windows 桌面应用容器、后端进程管理、系统托盘、安全存储
 - **依赖**: FastAPI Backend (HTTP), Windows API
 - **接口**: Tauri Commands (store_api_key, get_api_key), Tauri Events (backend-ready)
 
 #### 2.1.2 Vue Frontend 模块
-- **位置**: `src/web/frontend/`
 - **职责**: 用户界面渲染、状态管理、API 通信、PDF 预览交互
 - **依赖**: FastAPI Backend (HTTP/WebSocket)
 - **页面模块**: Dashboard, Papers, PDF Chat, Lecture, Knowledge, Reports, Agents, Crawler, Settings
@@ -551,7 +549,6 @@ PDF Chat View
 
 #### 7.2.2 选区数据结构
 ```typescript
-// src/web/frontend/src/types/pdfChat.ts
 interface PDFSelection {
   id: string;
   pageNumber: number;
@@ -1289,7 +1286,6 @@ Knowledge View
 
 #### 7.6.1 Tauri 打包配置
 ```json
-// src-tauri/tauri.conf.json
 {
   "productName": "PaperAgent",
   "version": "1.0.0",
@@ -1298,7 +1294,6 @@ Knowledge View
     "beforeBuildCommand": "npm run build",
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:5173",
-    "frontendDist": "../src/web/frontend/dist"
   },
   "bundle": {
     "active": true,
@@ -1341,27 +1336,20 @@ param(
 )
 
 # 1. 设置版本号
-$cargoToml = Get-Content "src-tauri/Cargo.toml"
 $cargoToml = $cargoToml -replace 'version = ".*"', "version = `"$Version`""
-Set-Content "src-tauri/Cargo.toml" $cargoToml
 
 # 2. 构建前端
-Set-Location "src/web/frontend"
 npm ci
 npm run build
 Set-Location "../../.."
 
 # 3. 构建 Tauri
-Set-Location "src-tauri"
 if ($Release) {
-    cargo tauri build --release
 } else {
-    cargo tauri build
 }
 Set-Location ".."
 
 # 4. 输出产物路径
-$outputDir = "src-tauri/target/release/bundle"
 Write-Host "Build completed!"
 Write-Host "MSI: $outputDir/msi/PaperAgent_${Version}_x64.msi"
 Write-Host "NSIS: $outputDir/nsis/PaperAgent_${Version}_x64-setup.exe"
@@ -1396,18 +1384,13 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install frontend dependencies
         run: |
-          cd src/web/frontend
           npm ci
 
-      - name: Build frontend
         run: |
-          cd src/web/frontend
           npm run build
 
       - name: Build Tauri
-        uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

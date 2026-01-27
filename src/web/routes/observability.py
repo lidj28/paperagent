@@ -5,19 +5,12 @@ Phase 2 重构：从 app.py 提取的可观测性相关 API 端点。
 """
 from typing import Optional
 
-from fastapi import APIRouter, Request, Query, HTTPException
-from fastapi.responses import HTMLResponse
-from fastapi.templating import Jinja2Templates
-from pathlib import Path
+from fastapi import APIRouter, Query, HTTPException
 
 router = APIRouter(tags=["observability"])
 
-# 模板引擎
-TEMPLATES_DIR = Path(__file__).parent.parent / "templates"
-templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 
-# ==================== API 路由 ====================
 
 @router.get("/api/observability/dashboard")
 async def api_observability_dashboard():
@@ -125,7 +118,6 @@ async def api_observability_system():
         return {"error": str(e)}
 
 
-# ==================== WebSocket 实时推送 ====================
 
 class ConnectionManager:
     """WebSocket 连接管理器"""
@@ -138,22 +130,18 @@ class ConnectionManager:
         await websocket.accept()
         self.active_connections.append(websocket)
 
-        # 创建回调并注册到可观测性服务
         try:
             from src.services.observability import get_observability_service
             obs = get_observability_service()
 
-            # 创建异步安全的回调
             async def send_callback(event):
                 if websocket in self.active_connections:
                     try:
                         import json
                         await websocket.send_text(json.dumps(event))
                     except Exception:
-                        # 发送失败，移除连接
                         self.disconnect(websocket)
 
-            # 包装为同步回调
             def callback_wrapper(event):
                 import asyncio
                 if websocket in self.active_connections:
@@ -171,7 +159,6 @@ class ConnectionManager:
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
 
-        # 取消订阅
         if websocket in self._callbacks:
             try:
                 from src.services.observability import get_observability_service
@@ -190,7 +177,6 @@ class ConnectionManager:
             except Exception:
                 disconnected.append(connection)
 
-        # 清理断开的连接
         for conn in disconnected:
             self.disconnect(conn)
 
@@ -207,7 +193,6 @@ try:
         await ws_manager.connect(websocket)
         try:
             while True:
-                # 保持连接，等待客户端消息（如心跳）
                 data = await websocket.receive_text()
                 if data == "ping":
                     await websocket.send_text("pong")
@@ -219,26 +204,4 @@ except ImportError:
     pass  # WebSocket 支持可选
 
 
-# ==================== 监控页面 ====================
 
-@router.get("/monitor", response_class=HTMLResponse)
-async def monitor_page(request: Request):
-    """可观测性监控页面"""
-    try:
-        from src.services.observability import get_observability_service
-        obs = get_observability_service()
-        dashboard_data = obs.get_dashboard_data()
-    except Exception:
-        dashboard_data = {
-            "system": {},
-            "quality": {},
-            "agents": [],
-            "active_workflows": [],
-            "recent_logs": [],
-        }
-
-    return templates.TemplateResponse("monitor.html", {
-        "request": request,
-        "page": "monitor",
-        "dashboard": dashboard_data,
-    })

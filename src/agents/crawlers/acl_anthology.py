@@ -294,6 +294,16 @@ class ACLAnthologyAdapter(RobustAdapter):
                 except ValueError:
                     pass
 
+            # 从 URL 提取 venue 信息
+            # 格式如 /anthology/2024.acl-long.123/ -> ACL 2024
+            venue = ""
+            if paper_id:
+                parts = paper_id.split(".")
+                if len(parts) >= 2:
+                    year = parts[0] if parts[0].isdigit() else ""
+                    conf = parts[1].upper().replace("-LONG", "").replace("-SHORT", "").replace("-MAIN", "")
+                    venue = f"{conf} {year}".strip()
+
             return Paper(
                 id=f"acl:{paper_id}",
                 title=title,
@@ -303,6 +313,7 @@ class ACLAnthologyAdapter(RobustAdapter):
                 source_id=paper_id,
                 url=url,
                 pdf_url=pdf_url,
+                venue=venue,
                 published_date=published_date,
             )
 
@@ -328,6 +339,16 @@ class ACLAnthologyAdapter(RobustAdapter):
             url = f"{self.BASE_URL}{href}"
             pdf_url = f"{url}.pdf"
 
+            # 从 paper_id 提取 venue 信息
+            # 格式如 2024.acl-long.123 -> ACL 2024
+            venue = ""
+            if paper_id:
+                parts = paper_id.split(".")
+                if len(parts) >= 2:
+                    year = parts[0] if parts[0].isdigit() else ""
+                    conf = parts[1].upper().replace("-LONG", "").replace("-SHORT", "").replace("-MAIN", "")
+                    venue = f"{conf} {year}".strip()
+
             papers.append(Paper(
                 id=f"acl:{paper_id}",
                 title=title.strip(),
@@ -337,6 +358,7 @@ class ACLAnthologyAdapter(RobustAdapter):
                 source_id=paper_id,
                 url=url,
                 pdf_url=pdf_url,
+                venue=venue,
             ))
 
         return papers
@@ -360,6 +382,16 @@ class ACLAnthologyAdapter(RobustAdapter):
             url = f"{self.BASE_URL}{href}"
             pdf_url = f"{url}.pdf"
 
+            # 从 venue_id 提取 venue 信息
+            # 格式如 2024.acl-long -> ACL 2024
+            venue = ""
+            if venue_id:
+                parts = venue_id.split(".")
+                if len(parts) >= 2:
+                    year = parts[0] if parts[0].isdigit() else ""
+                    conf = parts[1].upper().replace("-LONG", "").replace("-SHORT", "").replace("-MAIN", "")
+                    venue = f"{conf} {year}".strip()
+
             papers.append(Paper(
                 id=f"acl:{paper_id}",
                 title=title.strip(),
@@ -369,6 +401,7 @@ class ACLAnthologyAdapter(RobustAdapter):
                 source_id=paper_id,
                 url=url,
                 pdf_url=pdf_url,
+                venue=venue,
                 categories=[venue_id],
             ))
 

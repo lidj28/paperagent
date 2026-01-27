@@ -1,0 +1,637 @@
+"""RAG增强服务 - 语义检索与混合搜索
+
+这个模块实现了增强的RAG机制：
+1. 向量嵌入服务（支持多种嵌入模型）
+2. 混合检索（关键词 + 语义）
+3. 智能重排序
+4. 上下文压缩与优化
+"""
+
+import json
+import hashlib
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional, Literal
+from dataclasses import dataclass, field
+import numpy as np
+from pydantic import BaseModel, Field
+
+from src.config import get_settings
+
+
+# =============================================================================
+# 数据模型
+# =============================================================================
+
+@dataclass
+class EmbeddingResult:
+    """嵌入结果"""
+    text: str
+    embedding: np.ndarray
+    model: str
+    created_at: datetime = field(default_factory=datetime.now)
+
+
+@dataclass
+class RetrievalResult:
+    """检索结果"""
+    item_id: str
+    content: dict
+    score: float
+    source: Literal["keyword", "semantic", "hybrid"]
+    metadata: dict = field(default_factory=dict)
+
+
+class RetrievalConfig(BaseModel):
+    """检索配置"""
+    top_k: int = 5
+    keyword_weight: float = 0.3
+    semantic_weight: float = 0.7
+    min_score_threshold: float = 0.3
+    rerank_enabled: bool = True
+    context_window: int = 4096  # 最大上下文长度
+
+
+# =============================================================================
+# 嵌入服务
+# =============================================================================
+
+class EmbeddingService:
+    """向量嵌入服务
+
+    支持多种嵌入模型：
+    - sentence-transformers (本地)
+    - OpenAI embeddings (API)
+    - 自定义模型
+    """
+
+    def __init__(
+        self,
+        model_name: str = "BAAI/bge-small-zh-v1.5",
+        use_gpu: bool = False,
+        cache_dir: Optional[Path] = None
+    ):
+        self.model_name = model_name
+        self.use_gpu = use_gpu
+        self.cache_dir = cache_dir or get_settings().data_dir / "embeddings_cache"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+        self._model = None
+        self._dimension: Optional[int] = None
+        self._cache: dict[str, np.ndarray] = {}
+
+        # 延迟加载模型
+        self._load_cache()
+
+    def _load_model(self):
+        """延迟加载嵌入模型"""
+        if self._model is not None:
+            return
+
+        try:
+            from sentence_transformers import SentenceTransformer
+            device = "cuda" if self.use_gpu else "cpu"
+            self._model = SentenceTransformer(self.model_name, device=device)
+            self._dimension = self._model.get_sentence_embedding_dimension()
+        except ImportError:
+            # 如果没有安装sentence-transformers，使用简单的fallback
+            self._model = "fallback"
+            self._dimension = 384  # 假设维度
+
+    def _load_cache(self):
+        """加载嵌入缓存"""
+        cache_file = self.cache_dir / "embedding_cache.json"
+        if cache_file.exists():
+            try:
+                data = json.loads(cache_file.read_text(encoding="utf-8"))
+                self._cache = {k: np.array(v) for k, v in data.items()}
+            except Exception:
+                self._cache = {}
+
+    def _save_cache(self):
+        """保存嵌入缓存"""
+        cache_file = self.cache_dir / "embedding_cache.json"
+        cache_data = {k: v.tolist() for k, v in self._cache.items()}
+        cache_file.write_text(
+            json.dumps(cache_data, ensure_ascii=False),
+            encoding="utf-8"
+        )
+
+    def _text_hash(self, text: str) -> str:
+        """计算文本哈希用于缓存"""
+        return hashlib.md5(text.encode()).hexdigest()
+
+    @property
+    def dimension(self) -> int:
+        """获取嵌入维度"""
+        self._load_model()
+        return self._dimension or 384
+
+    def embed_text(self, text: str, use_cache: bool = True) -> np.ndarray:
+        """生成文本嵌入
+
+        Args:
+            text: 输入文本
+            use_cache: 是否使用缓存
+
+        Returns:
+            归一化的嵌入向量
+        """
+        # 检查缓存
+        text_hash = self._text_hash(text)
+        if use_cache and text_hash in self._cache:
+            return self._cache[text_hash]
+
+        self._load_model()
+
+        if self._model == "fallback":
+            # Fallback: 简单的词袋嵌入
+            embedding = self._fallback_embedding(text)
+        else:
+            embedding = self._model.encode(
+                text,
+                normalize_embeddings=True,
+                show_progress_bar=False
+            )
+
+        # 缓存结果
+        if use_cache:
+            self._cache[text_hash] = embedding
+            # 定期保存缓存
+            if len(self._cache) % 100 == 0:
+                self._save_cache()
+
+        return embedding
+
+    def _fallback_embedding(self, text: str) -> np.ndarray:
+        """简单的词袋嵌入作为fallback"""
+        # 简单的字符级嵌入
+        embedding = np.zeros(self._dimension)
+        for i, char in enumerate(text[:self._dimension]):
+            embedding[i % self._dimension] += ord(char) / 65536
+        # 归一化
+        norm = np.linalg.norm(embedding)
+        if norm > 0:
+            embedding = embedding / norm
+        return embedding
+
+    def embed_batch(self, texts: list[str], use_cache: bool = True) -> list[np.ndarray]:
+        """批量生成嵌入"""
+        results = []
+        uncached_texts = []
+        uncached_indices = []
+
+        # 分离缓存命中和未命中
+        for i, text in enumerate(texts):
+            text_hash = self._text_hash(text)
+            if use_cache and text_hash in self._cache:
+                results.append(self._cache[text_hash])
+            else:
+                results.append(None)
+                uncached_texts.append(text)
+                uncached_indices.append(i)
+
+        # 批量计算未缓存的
+        if uncached_texts:
+            self._load_model()
+            if self._model == "fallback":
+                embeddings = [self._fallback_embedding(t) for t in uncached_texts]
+            else:
+                embeddings = self._model.encode(
+                    uncached_texts,
+                    normalize_embeddings=True,
+                    show_progress_bar=False
+                )
+
+            for idx, embedding in zip(uncached_indices, embeddings):
+                results[idx] = embedding
+                if use_cache:
+                    text_hash = self._text_hash(texts[idx])
+                    self._cache[text_hash] = embedding
+
+        return results
+
+    def embed_paper(self, paper: dict) -> np.ndarray:
+        """生成论文嵌入
+
+        使用标题 + 摘要 + 方法作为输入
+        """
+        text_parts = [
+            paper.get("title", ""),
+            paper.get("abstract", ""),
+            " ".join(paper.get("methods", [])),
+            " ".join(paper.get("keywords", [])),
+        ]
+        text = " ".join(filter(None, text_parts))
+        return self.embed_text(text)
+
+    def similarity(self, embedding1: np.ndarray, embedding2: np.ndarray) -> float:
+        """计算两个嵌入的相似度（余弦相似度）"""
+        return float(np.dot(embedding1, embedding2))
+
+
+# =============================================================================
+# 向量索引
+# =============================================================================
+
+class VectorIndex:
+    """向量索引，支持高效的相似度搜索"""
+
+    def __init__(self, dimension: int, use_faiss: bool = True):
+        self.dimension = dimension
+        self.use_faiss = use_faiss
+
+        self._index = None
+        self._id_map: list[str] = []  # index -> item_id
+        self._item_data: dict[str, dict] = {}  # item_id -> data
+
+        self._init_index()
+
+    def _init_index(self):
+        """初始化索引"""
+        if self.use_faiss:
+            try:
+                import faiss
+                # 使用内积（因为嵌入已归一化，等价于余弦相似度）
+                self._index = faiss.IndexFlatIP(self.dimension)
+            except ImportError:
+                self.use_faiss = False
+
+        if not self.use_faiss:
+            # Fallback: 简单的numpy实现
+            self._embeddings: list[np.ndarray] = []
+
+    def add(self, item_id: str, embedding: np.ndarray, data: dict) -> None:
+        """添加项到索引"""
+        if item_id in self._item_data:
+            # 更新已存在的项
+            idx = self._id_map.index(item_id)
+            if self.use_faiss:
+                # FAISS不支持单项更新，需要重建（简化处理）
+                pass
+            else:
+                self._embeddings[idx] = embedding
+            self._item_data[item_id] = data
+        else:
+            # 添加新项
+            self._id_map.append(item_id)
+            self._item_data[item_id] = data
+
+            if self.use_faiss:
+                self._index.add(embedding.reshape(1, -1).astype('float32'))
+            else:
+                self._embeddings.append(embedding)
+
+    def add_batch(
+        self,
+        items: list[tuple[str, np.ndarray, dict]]
+    ) -> None:
+        """批量添加"""
+        for item_id, embedding, data in items:
+            self.add(item_id, embedding, data)
+
+    def search(
+        self,
+        query_embedding: np.ndarray,
+        top_k: int = 5
+    ) -> list[tuple[str, float]]:
+        """搜索最相似的项
+
+        Returns:
+            [(item_id, score), ...]
+        """
+        if len(self._id_map) == 0:
+            return []
+
+        if self.use_faiss:
+            query = query_embedding.reshape(1, -1).astype('float32')
+            scores, indices = self._index.search(query, min(top_k, len(self._id_map)))
+            results = [
+                (self._id_map[idx], float(score))
+                for idx, score in zip(indices[0], scores[0])
+                if idx >= 0
+            ]
+        else:
+            # Numpy实现
+            embeddings_matrix = np.array(self._embeddings)
+            scores = np.dot(embeddings_matrix, query_embedding)
+            top_indices = np.argsort(scores)[::-1][:top_k]
+            results = [
+                (self._id_map[idx], float(scores[idx]))
+                for idx in top_indices
+            ]
+
+        return results
+
+    def get_item(self, item_id: str) -> Optional[dict]:
+        """获取项数据"""
+        return self._item_data.get(item_id)
+
+    def __len__(self) -> int:
+        return len(self._id_map)
+
+
+# =============================================================================
+# 混合检索器
+# =============================================================================
+
+class HybridRetriever:
+    """混合检索器：关键词 + 语义
+
+    结合BM25关键词检索和语义向量检索，
+    实现更准确的相关文档检索。
+    """
+
+    def __init__(
+        self,
+        embedding_service: EmbeddingService,
+        config: Optional[RetrievalConfig] = None
+    ):
+        self.embedding = embedding_service
+        self.config = config or RetrievalConfig()
+
+        # 向量索引
+        self.paper_index = VectorIndex(embedding_service.dimension)
+        self.memory_index = VectorIndex(embedding_service.dimension)
+
+        # BM25索引（延迟初始化）
+        self._bm25_corpus: list[str] = []
+        self._bm25_index = None
+        self._corpus_ids: list[str] = []
+
+    def index_paper(self, paper: dict) -> None:
+        """索引论文"""
+        paper_id = paper.get("id", "")
+        if not paper_id:
+            return
+
+        # 向量索引
+        embedding = self.embedding.embed_paper(paper)
+        self.paper_index.add(paper_id, embedding, paper)
+
+        # BM25索引
+        text = f"{paper.get('title', '')} {paper.get('abstract', '')}"
+        self._bm25_corpus.append(text)
+        self._corpus_ids.append(paper_id)
+        self._bm25_index = None  # 标记需要重建
+
+    def index_papers(self, papers: list[dict]) -> None:
+        """批量索引论文"""
+        for paper in papers:
+            self.index_paper(paper)
+
+    def index_memory(self, memory_id: str, content: dict) -> None:
+        """索引记忆项"""
+        text = json.dumps(content, ensure_ascii=False)
+        embedding = self.embedding.embed_text(text)
+        self.memory_index.add(memory_id, embedding, content)
+
+    def _build_bm25_index(self):
+        """构建BM25索引"""
+        if self._bm25_index is not None:
+            return
+
+        try:
+            from rank_bm25 import BM25Okapi
+            tokenized_corpus = [doc.lower().split() for doc in self._bm25_corpus]
+            self._bm25_index = BM25Okapi(tokenized_corpus)
+        except ImportError:
+            # Fallback: 简单的TF匹配
+            self._bm25_index = "fallback"
+
+    def _keyword_search(self, query: str, top_k: int) -> list[tuple[str, float]]:
+        """BM25关键词搜索"""
+        if not self._bm25_corpus:
+            return []
+
+        self._build_bm25_index()
+
+        if self._bm25_index == "fallback":
+            # 简单的关键词匹配
+            query_words = set(query.lower().split())
+            scores = []
+            for i, doc in enumerate(self._bm25_corpus):
+                doc_words = set(doc.lower().split())
+                overlap = len(query_words & doc_words)
+                score = overlap / max(len(query_words), 1)
+                scores.append((self._corpus_ids[i], score))
+            scores.sort(key=lambda x: x[1], reverse=True)
+            return scores[:top_k]
+        else:
+            tokenized_query = query.lower().split()
+            scores = self._bm25_index.get_scores(tokenized_query)
+
+            # 归一化
+            max_score = max(scores) if max(scores) > 0 else 1
+            results = [
+                (self._corpus_ids[i], score / max_score)
+                for i, score in enumerate(scores)
+            ]
+            results.sort(key=lambda x: x[1], reverse=True)
+            return results[:top_k]
+
+    def _semantic_search(
+        self,
+        query: str,
+        index_type: Literal["paper", "memory"],
+        top_k: int
+    ) -> list[tuple[str, float]]:
+        """语义向量搜索"""
+        query_embedding = self.embedding.embed_text(query)
+
+        index = self.paper_index if index_type == "paper" else self.memory_index
+        return index.search(query_embedding, top_k)
+
+    def retrieve(
+        self,
+        query: str,
+        index_type: Literal["paper", "memory"] = "paper",
+        config: Optional[RetrievalConfig] = None
+    ) -> list[RetrievalResult]:
+        """混合检索
+
+        Args:
+            query: 查询文本
+            index_type: 索引类型
+            config: 检索配置
+
+        Returns:
+            排序后的检索结果
+        """
+        cfg = config or self.config
+
+        # 1. 关键词搜索
+        keyword_results = {}
+        if cfg.keyword_weight > 0 and index_type == "paper":
+            for item_id, score in self._keyword_search(query, cfg.top_k * 2):
+                keyword_results[item_id] = score
+
+        # 2. 语义搜索
+        semantic_results = {}
+        if cfg.semantic_weight > 0:
+            for item_id, score in self._semantic_search(query, index_type, cfg.top_k * 2):
+                semantic_results[item_id] = score
+
+        # 3. 融合分数
+        all_ids = set(keyword_results.keys()) | set(semantic_results.keys())
+        fused_results = []
+
+        for item_id in all_ids:
+            kw_score = keyword_results.get(item_id, 0)
+            sem_score = semantic_results.get(item_id, 0)
+            final_score = cfg.keyword_weight * kw_score + cfg.semantic_weight * sem_score
+
+            if final_score >= cfg.min_score_threshold:
+                index = self.paper_index if index_type == "paper" else self.memory_index
+                content = index.get_item(item_id) or {}
+
+                source = "hybrid"
+                if kw_score > 0 and sem_score == 0:
+                    source = "keyword"
+                elif sem_score > 0 and kw_score == 0:
+                    source = "semantic"
+
+                fused_results.append(RetrievalResult(
+                    item_id=item_id,
+                    content=content,
+                    score=final_score,
+                    source=source,
+                    metadata={
+                        "keyword_score": kw_score,
+                        "semantic_score": sem_score
+                    }
+                ))
+
+        # 4. 排序
+        fused_results.sort(key=lambda x: x.score, reverse=True)
+
+        # 5. 重排序（可选）
+        if cfg.rerank_enabled and len(fused_results) > cfg.top_k:
+            fused_results = self._rerank(query, fused_results, cfg.top_k)
+
+        return fused_results[:cfg.top_k]
+
+    def _rerank(
+        self,
+        query: str,
+        results: list[RetrievalResult],
+        top_k: int
+    ) -> list[RetrievalResult]:
+        """重排序（可以使用更精细的模型）
+
+        这里使用简单的多样性重排序
+        """
+        if len(results) <= top_k:
+            return results
+
+        # 使用MMR（Maximal Marginal Relevance）增加多样性
+        selected = []
+        candidates = results.copy()
+
+        query_embedding = self.embedding.embed_text(query)
+
+        while len(selected) < top_k and candidates:
+            best_idx = 0
+            best_mmr = -float('inf')
+
+            for i, candidate in enumerate(candidates):
+                # 相关性分数
+                relevance = candidate.score
+
+                # 多样性分数（与已选择的文档的平均相似度）
+                if selected:
+                    content_text = json.dumps(candidate.content, ensure_ascii=False)
+                    candidate_embedding = self.embedding.embed_text(content_text)
+                    avg_similarity = np.mean([
+                        self.embedding.similarity(
+                            candidate_embedding,
+                            self.embedding.embed_text(json.dumps(s.content, ensure_ascii=False))
+                        )
+                        for s in selected
+                    ])
+                else:
+                    avg_similarity = 0
+
+                # MMR分数
+                lambda_param = 0.7  # 相关性权重
+                mmr = lambda_param * relevance - (1 - lambda_param) * avg_similarity
+
+                if mmr > best_mmr:
+                    best_mmr = mmr
+                    best_idx = i
+
+            selected.append(candidates.pop(best_idx))
+
+        return selected
+
+    def get_context(
+        self,
+        query: str,
+        max_tokens: int = 2000,
+        index_type: Literal["paper", "memory"] = "paper"
+    ) -> str:
+        """获取用于LLM的上下文
+
+        Args:
+            query: 查询
+            max_tokens: 最大token数（粗略估计）
+            index_type: 索引类型
+
+        Returns:
+            格式化的上下文字符串
+        """
+        results = self.retrieve(query, index_type)
+
+        if not results:
+            return ""
+
+        context_parts = []
+        current_tokens = 0
+
+        for i, result in enumerate(results):
+            # 格式化单个结果
+            if index_type == "paper":
+                content = result.content
+                text = f"""[论文 {i+1}] {content.get('title', 'Unknown')}
+相关度: {result.score:.2f}
+摘要: {content.get('abstract', '')[:500]}...
+"""
+            else:
+                text = f"""[记忆 {i+1}] (相关度: {result.score:.2f})
+{json.dumps(result.content, ensure_ascii=False, indent=2)[:500]}
+"""
+
+            # 粗略估计token数（中英混合约2字符/token）
+            estimated_tokens = len(text) // 2
+
+            if current_tokens + estimated_tokens > max_tokens:
+                break
+
+            context_parts.append(text)
+            current_tokens += estimated_tokens
+
+        return "\n---\n".join(context_parts)
+
+
+# =============================================================================
+# 全局实例
+# =============================================================================
+
+_embedding_service: Optional[EmbeddingService] = None
+_hybrid_retriever: Optional[HybridRetriever] = None
+
+
+def get_embedding_service() -> EmbeddingService:
+    """获取嵌入服务单例"""
+    global _embedding_service
+    if _embedding_service is None:
+        _embedding_service = EmbeddingService()
+    return _embedding_service
+
+
+def get_retriever() -> HybridRetriever:
+    """获取检索器单例"""
+    global _hybrid_retriever
+    if _hybrid_retriever is None:
+        _hybrid_retriever = HybridRetriever(get_embedding_service())
+    return _hybrid_retriever
