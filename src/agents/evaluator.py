@@ -1,79 +1,39 @@
-"""Evaluator Agent - 评估师，负责论文多维度评分"""
+"""Evaluator Agent - 评估聚合器 (v2.0)
+
+职责边界明确：
+- Evaluator = 评分聚合（AGGREGATE）
+- 聚合Analyst评分 + Critic调整
+- 应用用户偏好权重
+- 不产生新评分，只做数学聚合
+- 输出：FinalEvaluation
+"""
 from datetime import datetime
 from typing import Any, Optional
 
 from src.agents.base import Agent, AgentConfig, AgentRole, QualityControlMixin
 from src.models.message import Task
 
+# 导入v2专业化提示词
+from src.prompts.system_prompts_v2 import EVALUATOR_SYSTEM_PROMPT_V2
 
-class EvaluatorAgent(Agent, QualityControlMixin):
-    """
-    Evaluator Agent - 论文价值评估师
+# 导入数据契约模型
+from src.models.contracts import (
+    TechnicalAnalysis,
+    CriticReport,
+    FinalEvaluation,
+    AggregatedScore,
+    UserPreferenceAdjustment,
+    RecommendationLevel,
+    # v2.1 新增：统一证据结构
+    Evidence,
+    EvidenceLocation,
+    EvidenceCollection,
+    EvidenceType,
+)
 
-    职责：
-    1. 多维度评估论文价值
-    2. 生成综合推荐指数
-    3. 结合Critic意见调整评分
-    4. 论文排序和筛选
 
-    评估维度：
-    - 创新性 (0-10): 方法是否新颖
-    - 影响力 (0-10): 潜在引用和应用
-    - 可靠性 (0-10): 实验是否扎实
-    - 实用性 (0-10): 能否落地应用
-    - 时效性 (0-10): 是否紧跟前沿
-
-    类比：投资分析师
-    """
-
-    # 评估维度定义
-    DIMENSIONS = {
-        "innovation": {
-            "name": "创新性",
-            "description": "方法是否新颖，是否有原创贡献",
-            "weight": 0.25,
-        },
-        "impact": {
-            "name": "影响力",
-            "description": "潜在的学术引用和实际应用价值",
-            "weight": 0.20,
-        },
-        "reliability": {
-            "name": "可靠性",
-            "description": "实验设计是否严谨，结论是否可信",
-            "weight": 0.25,
-        },
-        "practicality": {
-            "name": "实用性",
-            "description": "方法是否容易实现和应用",
-            "weight": 0.15,
-        },
-        "timeliness": {
-            "name": "时效性",
-            "description": "是否紧跟研究前沿",
-            "weight": 0.15,
-        },
-    }
-
-    # 推荐级别
-    RECOMMENDATION_LEVELS = {
-        "must_read": {"threshold": 8.5, "label": "必读", "emoji": "🔥"},
-        "recommended": {"threshold": 7.0, "label": "推荐", "emoji": "⭐"},
-        "optional": {"threshold": 5.0, "label": "可选", "emoji": "📄"},
-        "skip": {"threshold": 0.0, "label": "跳过", "emoji": "⏭️"},
-    }
-
-    def __init__(self, config: Optional[AgentConfig] = None):
-        super().__init__(
-            agent_id="evaluator_main",
-            role=AgentRole.EVALUATOR,
-            config=config,
-        )
-        self._evaluation_history: list[dict] = []
-
-    @property
-    def system_prompt(self) -> str:
-        return """你是PaperAgent系统的论文评估师(Evaluator)。
+# 保留v1提示词用于向后兼容
+EVALUATOR_SYSTEM_PROMPT_V1 = """你是PaperAgent系统的论文评估师(Evaluator)。
 
 你的职责是对论文进行多维度价值评估，帮助用户快速识别值得阅读的高质量论文。
 
@@ -121,6 +81,85 @@ class EvaluatorAgent(Agent, QualityControlMixin):
 - 提供评分理由
 """
 
+
+class EvaluatorAgent(Agent, QualityControlMixin):
+    """
+    Evaluator Agent - 论文价值评估师 (v2.0)
+
+    职责：
+    1. 多维度评估论文价值
+    2. 生成综合推荐指数
+    3. 结合Critic意见调整评分
+    4. 论文排序和筛选
+
+    v2.0增强：
+    - 统一评分锚定标准
+    - 用户偏好加权
+    - 时效性动态惩罚
+    - 个性化推荐备注
+
+    评估维度：
+    - 创新性 (0-10): 方法是否新颖 - 权重25%
+    - 严谨性 (0-10): 实验是否扎实 - 权重25%
+    - 影响力 (0-10): 潜在引用和应用 - 权重20%
+    - 实用性 (0-10): 能否落地应用 - 权重15%
+    - 时效性 (0-10): 是否紧跟前沿 - 权重15%
+
+    类比：投资分析师
+    """
+
+    # 评估维度定义
+    DIMENSIONS = {
+        "innovation": {
+            "name": "创新性",
+            "description": "方法是否新颖，是否有原创贡献",
+            "weight": 0.25,
+        },
+        "rigor": {
+            "name": "严谨性",
+            "description": "实验设计是否严谨，结论是否可信",
+            "weight": 0.25,
+        },
+        "impact": {
+            "name": "影响力",
+            "description": "潜在的学术引用和实际应用价值",
+            "weight": 0.20,
+        },
+        "practicality": {
+            "name": "实用性",
+            "description": "方法是否容易实现和应用",
+            "weight": 0.15,
+        },
+        "timeliness": {
+            "name": "时效性",
+            "description": "是否紧跟研究前沿",
+            "weight": 0.15,
+        },
+    }
+
+    # 推荐级别
+    RECOMMENDATION_LEVELS = {
+        "must_read": {"threshold": 8.5, "label": "必读", "emoji": "🔥"},
+        "recommended": {"threshold": 7.0, "label": "推荐", "emoji": "⭐"},
+        "optional": {"threshold": 5.0, "label": "可选", "emoji": "📄"},
+        "skip": {"threshold": 0.0, "label": "跳过", "emoji": "⏭️"},
+    }
+
+    def __init__(self, config: Optional[AgentConfig] = None, prompt_version: str = "v2"):
+        super().__init__(
+            agent_id="evaluator_main",
+            role=AgentRole.EVALUATOR,
+            config=config,
+        )
+        self._evaluation_history: list[dict] = []
+        self.prompt_version = prompt_version
+
+    @property
+    def system_prompt(self) -> str:
+        if self.prompt_version == "v1":
+            return EVALUATOR_SYSTEM_PROMPT_V1
+        return EVALUATOR_SYSTEM_PROMPT_V2
+
     async def process_task(self, task: Task) -> dict[str, Any]:
         """处理评估任务"""
         task_type = task.input_data.get("type", "evaluate")
@@ -137,22 +176,49 @@ class EvaluatorAgent(Agent, QualityControlMixin):
         return await handler(task)
 
     async def _evaluate_paper(self, task: Task) -> dict[str, Any]:
-        """评估单篇论文"""
+        """评估单篇论文
+
+        注意：此方法保留向后兼容。推荐使用 aggregate_evaluation() 或 evaluate_paper_v2()。
+
+        评分来源优先级：
+        1. Analyst的evaluation字段（如果存在）
+        2. 回退到启发式计算（不推荐）
+        """
         paper = task.input_data.get("paper", {})
         analysis = task.input_data.get("analysis", {})
         critic_review = task.input_data.get("critic_review", {})
 
-        # 计算各维度分数
+        # v2.0: 优先使用Analyst的评分（如果存在）
+        analyst_eval = analysis.get("evaluation", {})
+        analyst_scores = analysis.get("scores", {})  # TechnicalAnalysis.scores 格式
+
         dimension_scores = {}
         for dim_key, dim_info in self.DIMENSIONS.items():
-            score = self._calculate_dimension_score(
-                dim_key, paper, analysis, critic_review
-            )
+            # 优先使用Analyst评分
+            if analyst_scores and dim_key in analyst_scores:
+                score_data = analyst_scores[dim_key]
+                if isinstance(score_data, dict):
+                    score = float(score_data.get("score", 5.0))
+                    reasoning = score_data.get("reasoning", "来自Analyst评分")
+                else:
+                    score = float(score_data)
+                    reasoning = "来自Analyst评分"
+            elif analyst_eval.get(f"{dim_key}_score"):
+                # 兼容旧格式: evaluation.innovation_score
+                score = float(analyst_eval.get(f"{dim_key}_score", 5.0))
+                reasoning = analyst_eval.get("score_reasons", {}).get(dim_key, "来自Analyst评分")
+            else:
+                # 回退到启发式计算（不推荐，仅用于兼容）
+                score = self._calculate_dimension_score(
+                    dim_key, paper, analysis, critic_review
+                )
+                reasoning = self._get_score_reasoning(dim_key, score, paper, analysis)
+
             dimension_scores[dim_key] = {
                 "score": score,
                 "name": dim_info["name"],
                 "weight": dim_info["weight"],
-                "reasoning": self._get_score_reasoning(dim_key, score, paper, analysis),
+                "reasoning": reasoning,
             }
 
         # 计算加权总分
@@ -183,12 +249,22 @@ class EvaluatorAgent(Agent, QualityControlMixin):
             ),
         }
 
-        # 记录评估历史
+        # 记录评估历史（带限制，防止内存泄漏）
         self._evaluation_history.append(evaluation)
+        if len(self._evaluation_history) > 100:
+            self._evaluation_history = self._evaluation_history[-100:]
+
+        # 计算评估质量
+        evaluation_quality = self._calculate_evaluation_quality(
+            dimension_scores=dimension_scores,
+            has_analysis=bool(analysis),
+            has_critic=bool(critic_review),
+        )
 
         return {
             "evaluation": evaluation,
             "confidence": self._calculate_confidence(dimension_scores),
+            "evaluation_quality": evaluation_quality,  # 评估完整性和合理性
         }
 
     def _calculate_dimension_score(
@@ -205,8 +281,8 @@ class EvaluatorAgent(Agent, QualityControlMixin):
             return self._score_innovation(paper, analysis)
         elif dimension == "impact":
             return self._score_impact(paper, analysis)
-        elif dimension == "reliability":
-            return self._score_reliability(paper, analysis, critic_review)
+        elif dimension == "rigor":
+            return self._score_rigor(paper, analysis, critic_review)
         elif dimension == "practicality":
             return self._score_practicality(paper, analysis)
         elif dimension == "timeliness":
@@ -262,10 +338,10 @@ class EvaluatorAgent(Agent, QualityControlMixin):
 
         return max(0.0, min(10.0, score))
 
-    def _score_reliability(
+    def _score_rigor(
         self, paper: dict, analysis: dict, critic_review: dict
     ) -> float:
-        """评估可靠性"""
+        """评估严谨性"""
         score = 6.0  # 默认假设基本可靠
 
         # 基于Critic的评审
@@ -453,6 +529,59 @@ class EvaluatorAgent(Agent, QualityControlMixin):
         confidence = max(0.5, 1.0 - variance * 0.05)
         return min(0.95, confidence)
 
+    def _calculate_evaluation_quality(
+        self,
+        dimension_scores: dict,
+        has_analysis: bool = False,
+        has_critic: bool = False,
+    ) -> float:
+        """计算评估质量分数
+
+        评估标准：
+        1. 维度评分完整性
+        2. 评分理由充分性
+        3. 上下文信息丰富度
+
+        Args:
+            dimension_scores: 各维度评分
+            has_analysis: 是否有Analyst分析结果
+            has_critic: 是否有Critic评审结果
+
+        Returns:
+            质量分数 0.0-1.0
+        """
+        score = 0.5  # 基础分
+
+        # 1. 维度评分完整性
+        expected_dims = ["innovation", "rigor", "impact", "practicality", "timeliness"]
+        filled_dims = sum(1 for d in expected_dims if d in dimension_scores)
+        score += (filled_dims / len(expected_dims)) * 0.20
+
+        # 2. 评分合理性（检查是否有异常值）
+        if dimension_scores:
+            scores = [d.get("score", 5.0) for d in dimension_scores.values()]
+            avg_score = sum(scores) / len(scores)
+            # 评分分布合理（不全是极端值）
+            if 3.0 < avg_score < 8.0:
+                score += 0.10
+
+        # 3. 上下文信息丰富度
+        if has_analysis:
+            score += 0.10  # 有分析结果作为支撑
+        if has_critic:
+            score += 0.10  # 有Critic评审验证
+
+        # 4. 评分理由完整性
+        reasonings = [d.get("reasoning", "") for d in dimension_scores.values() if isinstance(d, dict)]
+        if reasonings:
+            avg_reasoning_len = sum(len(r) for r in reasonings) / len(reasonings)
+            if avg_reasoning_len > 30:
+                score += 0.10
+            elif avg_reasoning_len > 15:
+                score += 0.05
+
+        return min(1.0, max(0.4, score))
+
     async def _rank_papers(self, task: Task) -> dict[str, Any]:
         """对多篇论文进行排序"""
         papers = task.input_data.get("papers", [])
@@ -482,6 +611,7 @@ class EvaluatorAgent(Agent, QualityControlMixin):
                 1 for e in ranked if e["recommendation"]["level"] == "must_read"
             ),
             "confidence": 0.85,
+            "evaluation_quality": 0.85 if ranked else 0.5,  # 排序质量取决于数据
         }
 
     async def _compare_papers(self, task: Task) -> dict[str, Any]:
@@ -530,6 +660,7 @@ class EvaluatorAgent(Agent, QualityControlMixin):
             "comparison": comparison,
             "winner": comparison["overall_ranking"][0]["title"],
             "confidence": 0.8,
+            "evaluation_quality": 0.8 if len(evaluations) >= 2 else 0.5,  # 对比质量取决于数量
         }
 
     async def _filter_papers(self, task: Task) -> dict[str, Any]:
@@ -565,12 +696,15 @@ class EvaluatorAgent(Agent, QualityControlMixin):
 
             filtered.append(evaluation)
 
+        filter_rate = len(filtered) / len(papers) if papers else 0
+
         return {
             "filtered_papers": filtered,
             "total_input": len(papers),
             "total_output": len(filtered),
-            "filter_rate": len(filtered) / len(papers) if papers else 0,
+            "filter_rate": filter_rate,
             "confidence": 0.9,
+            "evaluation_quality": 0.9 if filter_rate > 0 else 0.6,  # 筛选质量
         }
 
     async def _adjust_with_critic(self, task: Task) -> dict[str, Any]:
@@ -593,6 +727,7 @@ class EvaluatorAgent(Agent, QualityControlMixin):
             "new_recommendation": new_recommendation,
             "adjustment_reasons": critic_review.get("major_issues", []),
             "confidence": 0.85,
+            "evaluation_quality": 0.85,  # 调整操作质量稳定
         }
 
     def get_evaluation_history(self, limit: int = 20) -> list[dict]:
@@ -618,4 +753,365 @@ class EvaluatorAgent(Agent, QualityControlMixin):
                 )
                 for level in self.RECOMMENDATION_LEVELS.keys()
             },
+        }
+
+    # ==================== v2.0 契约化输出方法 ====================
+
+    def aggregate_evaluation(
+        self,
+        analysis: TechnicalAnalysis,
+        critic_report: Optional[CriticReport] = None,
+        user_weights: Optional[dict[str, float]] = None,
+        user_preferences: Optional[dict[str, Any]] = None,
+    ) -> FinalEvaluation:
+        """聚合最终评估结果（v2.0核心方法）
+
+        这是Evaluator的主要输出接口。
+        Evaluator不产生新评分，只聚合Analyst评分和Critic调整。
+
+        Args:
+            analysis: 来自Analyst的技术分析（包含原始评分）
+            critic_report: 可选的Critic评审报告（包含调整建议）
+            user_weights: 用户自定义的维度权重
+            user_preferences: 用户偏好设置
+
+        Returns:
+            FinalEvaluation: 聚合后的最终评估
+        """
+        # 使用契约模型的aggregate类方法
+        user_adjustments = self._build_user_adjustments(
+            analysis, user_preferences or {}
+        )
+
+        evaluation = FinalEvaluation.aggregate(
+            analysis=analysis,
+            critic_report=critic_report,
+            user_weights=user_weights,
+            user_preferences=user_adjustments,
+        )
+
+        # 记录评估历史（带限制，防止内存泄漏）
+        self._evaluation_history.append({
+            "paper_id": analysis.paper_id,
+            "paper_title": "",  # 需要从上游获取
+            "total_score": evaluation.final_score,
+            "recommendation": {
+                "level": evaluation.recommendation.value,
+                "label": self._get_recommendation_label(evaluation.recommendation),
+            },
+            "evaluated_at": datetime.now().isoformat(),
+            "aggregation_method": "v2_contract",
+        })
+        if len(self._evaluation_history) > 100:
+            self._evaluation_history = self._evaluation_history[-100:]
+
+        # 记忆评估结果
+        if self._memory_system:
+            self._memory_system.remember(
+                type="evaluation",
+                content={
+                    "paper_id": analysis.paper_id,
+                    "final_score": evaluation.final_score,
+                    "recommendation": evaluation.recommendation.value,
+                },
+                importance=0.6,
+                tags=["evaluation", evaluation.recommendation.value],
+            )
+
+        return evaluation
+
+    def _build_user_adjustments(
+        self,
+        analysis: TechnicalAnalysis,
+        preferences: dict[str, Any]
+    ) -> list[UserPreferenceAdjustment]:
+        """构建用户偏好调整"""
+        adjustments = []
+
+        # 1. 领域匹配加成
+        focus_areas = preferences.get("focus_areas", [])
+        if focus_areas:
+            # 检查论文是否匹配用户关注领域（简化实现）
+            title_lower = analysis.paper_id.lower()
+            for area in focus_areas:
+                if area.lower() in title_lower:
+                    adjustments.append(UserPreferenceAdjustment(
+                        adjustment_type="domain_match",
+                        adjustment_value=0.5,
+                        reason=f"匹配关注领域: {area}",
+                    ))
+                    break
+
+        # 2. 时效性惩罚（如果论文太旧）
+        timeliness_penalty = preferences.get("timeliness_penalty", 0.0)
+        if timeliness_penalty > 0:
+            adjustments.append(UserPreferenceAdjustment(
+                adjustment_type="recency",
+                adjustment_value=-timeliness_penalty,
+                reason="时效性惩罚",
+            ))
+
+        # 3. 自定义加成
+        custom_bonus = preferences.get("custom_bonus", 0.0)
+        if custom_bonus != 0:
+            adjustments.append(UserPreferenceAdjustment(
+                adjustment_type="custom",
+                adjustment_value=custom_bonus,
+                reason=preferences.get("custom_reason", "用户自定义调整"),
+            ))
+
+        return adjustments
+
+    def _get_recommendation_label(self, level: RecommendationLevel) -> str:
+        """获取推荐级别标签"""
+        labels = {
+            RecommendationLevel.MUST_READ: "🔥 必读",
+            RecommendationLevel.RECOMMENDED: "⭐ 推荐",
+            RecommendationLevel.OPTIONAL: "📄 可选",
+            RecommendationLevel.SKIP: "⏭️ 跳过",
+        }
+        return labels.get(level, str(level.value))
+
+    async def evaluate_paper_v2(
+        self,
+        analysis: TechnicalAnalysis,
+        critic_report: Optional[CriticReport] = None,
+        user_weights: Optional[dict[str, float]] = None,
+        user_preferences: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """v2接口：返回FinalEvaluation及其dict表示
+
+        兼容旧接口，同时提供类型安全的FinalEvaluation。
+
+        Returns:
+            包含final_evaluation对象和序列化数据的字典
+        """
+        evaluation = self.aggregate_evaluation(
+            analysis=analysis,
+            critic_report=critic_report,
+            user_weights=user_weights,
+            user_preferences=user_preferences,
+        )
+
+        # 生成统一输出格式（符合CLAUDE.md 6.4契约要求）
+        unified_output = self.to_unified_output(evaluation, analysis, critic_report)
+
+        return {
+            "paper_id": analysis.paper_id,
+            "action": "evaluate_paper_v2",
+            "final_evaluation": evaluation,
+            "final_evaluation_dict": evaluation.model_dump(),
+            "final_score": evaluation.final_score,
+            "recommendation": evaluation.recommendation.value,
+            "score_breakdown": evaluation.score_breakdown,
+            "confidence": 0.9,
+            "evaluation_quality": 0.9,
+            # 统一输出格式（CLAUDE.md 6.4 要求）
+            **unified_output,
+        }
+
+    def to_unified_output(
+        self,
+        evaluation: FinalEvaluation,
+        analysis: TechnicalAnalysis,
+        critic_report: Optional[CriticReport] = None,
+    ) -> dict[str, Any]:
+        """生成符合CLAUDE.md 6.4契约的统一输出格式
+
+        所有 subagent 必须提供：
+        - summary: 结论摘要
+        - evidence: 证据引用（章节/图表/引文）
+        - confidence: 0-1
+        - open_questions: 待验证问题
+
+        Args:
+            evaluation: Evaluator 的最终评估
+            analysis: 输入的技术分析
+            critic_report: 可选的 Critic 报告
+
+        Returns:
+            统一格式的输出字典
+        """
+        # 构建 summary: 最终评估结论
+        score_details = ", ".join([
+            f"{dim}={agg.final_score:.1f}"
+            for dim, agg in evaluation.aggregated_scores.items()
+        ])
+
+        critic_note = ""
+        if critic_report:
+            critic_note = f" (Critic调整: {critic_report.total_adjustment:+.1f})"
+
+        summary = (
+            f"最终评分: {evaluation.final_score:.2f}/10 → "
+            f"{evaluation.recommendation.value}. "
+            f"维度评分: {score_details}.{critic_note}"
+        )
+
+        # 构建 evidence: 聚合所有来源的证据
+        evidence_collection = EvidenceCollection()
+
+        # 从 Analyst 评分中收集评分来源
+        for dim, agg_score in evaluation.aggregated_scores.items():
+            sources_text = ", ".join(s for s in agg_score.score_sources if s)
+            evidence_collection.add(Evidence(
+                content=f"{dim}: 最终={agg_score.final_score:.1f} (来源: {sources_text})",
+                evidence_type=EvidenceType.TEXT,
+                location=EvidenceLocation(section=f"Score-{dim}"),
+                confidence=0.9,
+                source="evaluator",
+            ))
+
+        # 从 score_breakdown 中收集
+        breakdown = evaluation.score_breakdown
+        if breakdown:
+            evidence_collection.add(Evidence(
+                content=(
+                    f"评分分解: Analyst加权={breakdown.get('analyst_weighted', 0):.2f}, "
+                    f"Critic调整={breakdown.get('critic_adjustment_total', 0):.2f}, "
+                    f"用户调整={breakdown.get('user_adjustment_total', 0):.2f}"
+                ),
+                evidence_type=EvidenceType.TEXT,
+                location=EvidenceLocation(section="Score Breakdown"),
+                confidence=0.95,
+                source="evaluator",
+            ))
+
+        # 构建 confidence
+        # Evaluator 的置信度取决于输入质量
+        confidence = 0.9
+        if analysis.analysis_confidence < 0.7:
+            confidence -= 0.1
+        if critic_report and critic_report.has_critical_issues:
+            confidence -= 0.15
+
+        # 构建 open_questions: 待验证问题
+        open_questions = []
+
+        # 评分异常检查
+        if evaluation.final_score < 5.0:
+            open_questions.append("低分论文，建议人工核实评分是否合理")
+
+        # Critic 遗留问题
+        if critic_report:
+            if critic_report.has_critical_issues:
+                open_questions.append("存在 CRITICAL 级别问题，建议人工复核")
+            for concern in critic_report.major_concerns[:2]:
+                open_questions.append(f"Critic关注: {concern[:100]}")
+
+        # 用户调整透明度
+        for adj in evaluation.user_adjustments:
+            open_questions.append(f"用户偏好调整 ({adj.adjustment_type}): {adj.reason}")
+
+        # Analyst 置信度较低
+        if analysis.needs_critic_review and not critic_report:
+            open_questions.append("Analyst建议Critic复核，但未执行Critic审查")
+
+        return {
+            "summary": summary,
+            "evidence": evidence_collection.model_dump(),
+            "evidence_list": evidence_collection.to_string_list(),  # 向后兼容
+            "confidence": confidence,
+            "open_questions": open_questions,
+        }
+
+    def quick_aggregate(
+        self,
+        analyst_scores: dict[str, float],
+        critic_adjustments: Optional[dict[str, float]] = None,
+        user_weights: Optional[dict[str, float]] = None,
+    ) -> dict[str, Any]:
+        """快速聚合评分（不需要完整契约对象）
+
+        用于兼容旧版本或快速计算场景。
+
+        Args:
+            analyst_scores: Analyst的各维度评分 {"innovation": 7.5, ...}
+            critic_adjustments: Critic的调整建议 {"innovation": -0.5, ...}
+            user_weights: 用户自定义权重 {"innovation": 0.3, ...}
+
+        Returns:
+            聚合结果
+        """
+        default_weights = {
+            "innovation": 0.25,
+            "rigor": 0.25,
+            "clarity": 0.15,
+            "impact": 0.20,
+            "practicality": 0.15,
+        }
+
+        weights = user_weights or default_weights
+        adjustments = critic_adjustments or {}
+
+        aggregated = {}
+        total_weight = 0.0
+        weighted_sum = 0.0
+
+        for dim, score in analyst_scores.items():
+            adj = adjustments.get(dim, 0.0)
+            final = min(10.0, max(1.0, score + adj))
+            weight = weights.get(dim, 0.2)
+
+            aggregated[dim] = {
+                "original": score,
+                "adjustment": adj,
+                "final": final,
+                "weight": weight,
+            }
+
+            weighted_sum += final * weight
+            total_weight += weight
+
+        final_score = weighted_sum / total_weight if total_weight > 0 else 0.0
+        final_score = round(final_score, 2)
+
+        # 确定推荐级别
+        if final_score >= 8.5:
+            recommendation = "must_read"
+        elif final_score >= 7.0:
+            recommendation = "recommended"
+        elif final_score >= 5.0:
+            recommendation = "optional"
+        else:
+            recommendation = "skip"
+
+        return {
+            "final_score": final_score,
+            "recommendation": recommendation,
+            "aggregated_scores": aggregated,
+            "total_adjustment": sum(adjustments.values()),
+            "aggregation_method": "quick_aggregate",
+            "evaluation_quality": 0.8,  # 快速聚合质量较高
+        }
+
+    def validate_score_sources(
+        self,
+        analysis: TechnicalAnalysis
+    ) -> dict[str, Any]:
+        """验证评分来源的完整性
+
+        确保所有评分都来自Analyst，且有理由支撑。
+        """
+        issues = []
+        valid_dimensions = 0
+
+        for dim, score in analysis.scores.items():
+            # 检查是否有理由
+            if len(score.reasoning) < 20:
+                issues.append(f"{dim}: 评分理由不足（少于20字）")
+            else:
+                valid_dimensions += 1
+
+            # 检查是否有证据
+            if not score.evidence:
+                issues.append(f"{dim}: 缺少评分证据")
+
+        completeness = valid_dimensions / len(analysis.scores) if analysis.scores else 0
+
+        return {
+            "is_valid": len(issues) == 0,
+            "completeness": completeness,
+            "issues": issues,
+            "recommendation": "可以聚合" if completeness >= 0.8 else "建议补充评分理由",
         }

@@ -403,3 +403,397 @@ class TestTriggerConditions:
         assert TriggerCondition.DISAGREEMENT.value == "disagreement"
         assert TriggerCondition.IMPORTANT.value == "important"
         assert TriggerCondition.EXPLICIT.value == "explicit"
+
+
+# =============================================================================
+# 统一输出格式测试 (CLAUDE.md 6.4 契约)
+# =============================================================================
+
+from src.models.contracts import (
+    ReadingNote,
+    TechnicalAnalysis,
+    CriticReport,
+    FinalEvaluation,
+    ExtractedClaim,
+    ExtractedMethod,
+    ExtractedExperiment,
+    DimensionScore,
+    InnovationAnalysis,
+    RigorAnalysis,
+    InnovationType,
+    PaperType,
+    CriticIssue,
+    IssueSeverity,
+    ClaimVerification,
+    ClaimStatus,
+    ScoreAdjustment,
+    ConfidenceSource,
+    Evidence,
+    EvidenceCollection,
+    EvidenceType,
+)
+
+
+def _make_reading_note() -> ReadingNote:
+    """创建测试用 ReadingNote"""
+    return ReadingNote(
+        paper_id="test_001",
+        paper_type=PaperType.METHOD,
+        title="Attention Is All You Need",
+        authors=["Vaswani et al."],
+        venue="NeurIPS 2017",
+        problem_statement="序列转换模型依赖复杂的RNN/CNN架构，限制了并行化训练。",
+        main_contributions=[
+            ExtractedClaim(
+                claim="提出Transformer架构，完全基于注意力机制",
+                location="abstract",
+                confidence=ConfidenceSource.EXPLICIT,
+            ),
+        ],
+        methodology=ExtractedMethod(
+            name="Transformer",
+            description="完全基于自注意力机制的序列到序列模型",
+            components=["Multi-Head Attention", "FFN", "Positional Encoding"],
+            novelty_claims=[
+                ExtractedClaim(
+                    claim="首次在序列建模中完全抛弃循环和卷积",
+                    location="introduction",
+                    confidence=ConfidenceSource.EXPLICIT,
+                ),
+            ],
+        ),
+        experiments=ExtractedExperiment(
+            datasets=["WMT 2014 EN-DE", "WMT 2014 EN-FR"],
+            baselines=["ConvS2S", "ByteNet"],
+            metrics=["BLEU"],
+            main_results={"EN-DE": "28.4 BLEU", "EN-FR": "41.0 BLEU"},
+        ),
+        extraction_confidence=0.9,
+        extraction_notes=["PDF提取完整"],
+    )
+
+
+def _make_technical_analysis(reading_note: ReadingNote) -> TechnicalAnalysis:
+    """创建测试用 TechnicalAnalysis"""
+    return TechnicalAnalysis(
+        paper_id=reading_note.paper_id,
+        paper_type=reading_note.paper_type,
+        reading_note_id=f"{reading_note.paper_id}_note",
+        innovation=InnovationAnalysis(
+            innovation_type=InnovationType.PARADIGM_SHIFT,
+            novelty_description="完全抛弃循环和卷积，提出纯注意力架构 Transformer",
+            technical_novelty=["Multi-Head Attention", "Scaled Dot-Product Attention"],
+        ),
+        rigor=RigorAnalysis(
+            experimental_design_quality="高质量，多数据集验证",
+            baseline_fairness=True,
+            ablation_completeness=True,
+            statistical_validity=True,
+            reproducibility_assessment="代码已开源，可复现性高",
+        ),
+        technical_depth="Transformer模型核心创新在于完全抛弃循环和卷积，" * 10,  # 确保超过100字
+        key_insights=["自注意力可以替代循环结构", "多头注意力提升表达能力"],
+        potential_issues=["对长序列的二次复杂度"],
+        scores={
+            "innovation": DimensionScore(
+                dimension="innovation", score=9.5,
+                reasoning="Paradigm-level breakthrough that completely abandons recurrence and convolution with far-reaching impact",
+                evidence=["Table 2: BLEU scores", "Figure 3: Attention visualization"],
+            ),
+            "rigor": DimensionScore(
+                dimension="rigor", score=8.5,
+                reasoning="Multi-dataset validation with sufficient ablation studies and reasonable baseline selection",
+                evidence=["Table 3: Ablation study"],
+            ),
+            "clarity": DimensionScore(
+                dimension="clarity", score=8.0,
+                reasoning="Clear paper structure with complete formula derivation and good visualization effects",
+            ),
+            "impact": DimensionScore(
+                dimension="impact", score=9.0,
+                reasoning="Defines the new NLP paradigm and has been cited over 100,000 times worldwide",
+            ),
+            "practicality": DimensionScore(
+                dimension="practicality", score=8.0,
+                reasoning="Code is open sourced with clear training methods and has been widely adopted in industry",
+            ),
+        },
+        analysis_confidence=0.92,
+    )
+
+
+def _make_critic_report(analysis: TechnicalAnalysis) -> CriticReport:
+    """创建测试用 CriticReport"""
+    return CriticReport(
+        paper_id=analysis.paper_id,
+        analysis_id=f"{analysis.paper_id}_analysis",
+        issues=[
+            CriticIssue(
+                dimension="rigor",
+                severity=IssueSeverity.MINOR,
+                description="Some variants in ablation experiments may have misaligned training steps affecting fair comparison",
+                evidence="Training configurations of different variants in Table 3 are not fully aligned",
+            ),
+        ],
+        claim_verifications=[
+            ClaimVerification(
+                claim="Transformer achieves SOTA on EN-DE translation",
+                status=ClaimStatus.VERIFIED,
+                verification_notes="Table 2 confirms 28.4 BLEU exceeds all baselines",
+            ),
+        ],
+        score_adjustments=[
+            ScoreAdjustment(
+                dimension="rigor",
+                original_score=8.5,
+                suggested_score=8.0,
+                adjustment_reason="Ablation experiment training configurations not fully aligned, deduct 0.5 points for fairness concerns",
+            ),
+        ],
+        analysis_quality="good",
+        major_concerns=[],
+        minor_concerns=["Ablation experiment configuration alignment issue"],
+        reproducibility_score=0.9,
+        reproducibility_notes="Code is open sourced and reproducible",
+        review_confidence=0.85,
+    )
+
+
+class TestUnifiedOutput:
+    """测试各 Agent 的统一输出格式 (CLAUDE.md 6.4)
+
+    每个 subagent 必须提供：
+    - summary: str (结论摘要)
+    - evidence: dict (EvidenceCollection 序列化)
+    - confidence: float (0-1)
+    - open_questions: list[str] (待验证问题)
+    """
+
+    REQUIRED_KEYS = {"summary", "evidence", "confidence", "open_questions"}
+
+    def test_reader_unified_output(self):
+        """Reader.to_unified_output() 必须输出统一格式"""
+        from src.agents.reader import ReaderAgent
+
+        agent = ReaderAgent.__new__(ReaderAgent)  # 跳过__init__（避免LLM初始化）
+        note = _make_reading_note()
+
+        output = agent.to_unified_output(note)
+
+        # 验证必填字段存在
+        assert self.REQUIRED_KEYS.issubset(output.keys()), (
+            f"缺少字段: {self.REQUIRED_KEYS - output.keys()}"
+        )
+
+        # 验证 summary 是非空字符串
+        assert isinstance(output["summary"], str)
+        assert len(output["summary"]) > 0
+
+        # 验证 evidence 是可反序列化的 EvidenceCollection
+        assert isinstance(output["evidence"], dict)
+        ec = EvidenceCollection(**output["evidence"])
+        assert ec.count > 0  # Reader 至少有贡献证据
+
+        # 验证 confidence 在 0-1
+        assert 0.0 <= output["confidence"] <= 1.0
+
+        # 验证 open_questions 是列表
+        assert isinstance(output["open_questions"], list)
+
+    def test_reader_evidence_uses_new_types(self):
+        """Reader 的证据应该使用 Evidence/EvidenceCollection 类型"""
+        from src.agents.reader import ReaderAgent
+
+        agent = ReaderAgent.__new__(ReaderAgent)
+        note = _make_reading_note()
+        output = agent.to_unified_output(note)
+
+        ec = EvidenceCollection(**output["evidence"])
+        for ev in ec.evidences:
+            # 每个证据都必须有 content 和 source
+            assert len(ev.content) >= 5
+            assert ev.source == "reader"
+
+    def test_reader_low_confidence_adds_open_questions(self):
+        """低提取置信度时 Reader 应该添加 open_questions"""
+        from src.agents.reader import ReaderAgent
+
+        agent = ReaderAgent.__new__(ReaderAgent)
+        note = _make_reading_note()
+        note.extraction_confidence = 0.5  # 低置信度
+
+        output = agent.to_unified_output(note)
+        assert any("置信度较低" in q for q in output["open_questions"])
+
+    def test_analyst_unified_output(self):
+        """Analyst.to_unified_output() 必须输出统一格式"""
+        from src.agents.analyst import AnalystAgent
+
+        agent = AnalystAgent.__new__(AnalystAgent)
+        note = _make_reading_note()
+        analysis = _make_technical_analysis(note)
+
+        output = agent.to_unified_output(analysis, note)
+
+        # 验证必填字段
+        assert self.REQUIRED_KEYS.issubset(output.keys())
+        assert isinstance(output["summary"], str)
+        assert len(output["summary"]) > 0
+
+        # 验证 evidence
+        ec = EvidenceCollection(**output["evidence"])
+        assert ec.count > 0
+
+        # 验证所有证据来源标记为 analyst
+        for ev in ec.evidences:
+            assert ev.source == "analyst"
+
+        # 验证 confidence 在 0-1
+        assert 0.0 <= output["confidence"] <= 1.0
+
+        # 验证 open_questions
+        assert isinstance(output["open_questions"], list)
+
+    def test_analyst_low_confidence_triggers_questions(self):
+        """低分析置信度时 Analyst 应该生成 open_questions"""
+        from src.agents.analyst import AnalystAgent
+
+        agent = AnalystAgent.__new__(AnalystAgent)
+        note = _make_reading_note()
+        analysis = _make_technical_analysis(note)
+        analysis.analysis_confidence = 0.5  # 低置信度
+
+        output = agent.to_unified_output(analysis, note)
+        assert any("置信度较低" in q for q in output["open_questions"])
+
+    def test_critic_unified_output(self):
+        """Critic.to_unified_output() 必须输出统一格式"""
+        from src.agents.critic import CriticAgent
+
+        agent = CriticAgent.__new__(CriticAgent)
+        note = _make_reading_note()
+        analysis = _make_technical_analysis(note)
+        report = _make_critic_report(analysis)
+
+        output = agent.to_unified_output(report)
+
+        # 验证必填字段
+        assert self.REQUIRED_KEYS.issubset(output.keys())
+        assert isinstance(output["summary"], str)
+        assert "分析质量" in output["summary"]
+
+        # 验证 evidence
+        ec = EvidenceCollection(**output["evidence"])
+        assert ec.count > 0
+
+        # 验证所有证据来源标记为 critic
+        for ev in ec.evidences:
+            assert ev.source == "critic"
+
+        # 验证 confidence
+        assert 0.0 <= output["confidence"] <= 1.0
+
+        # 验证 open_questions
+        assert isinstance(output["open_questions"], list)
+
+    def test_evaluator_unified_output(self):
+        """Evaluator.to_unified_output() 必须输出统一格式"""
+        from src.agents.evaluator import EvaluatorAgent
+
+        agent = EvaluatorAgent.__new__(EvaluatorAgent)
+        note = _make_reading_note()
+        analysis = _make_technical_analysis(note)
+        report = _make_critic_report(analysis)
+
+        evaluation = FinalEvaluation.aggregate(
+            analysis=analysis,
+            critic_report=report,
+        )
+
+        output = agent.to_unified_output(evaluation, analysis, report)
+
+        # 验证必填字段
+        assert self.REQUIRED_KEYS.issubset(output.keys())
+        assert isinstance(output["summary"], str)
+        assert "最终评分" in output["summary"]
+
+        # 验证 evidence
+        ec = EvidenceCollection(**output["evidence"])
+        assert ec.count > 0
+
+        # 验证 confidence
+        assert 0.0 <= output["confidence"] <= 1.0
+
+        # 验证 open_questions
+        assert isinstance(output["open_questions"], list)
+
+    def test_evaluator_without_critic(self):
+        """Evaluator 在没有 Critic 时也应该正常工作"""
+        from src.agents.evaluator import EvaluatorAgent
+
+        agent = EvaluatorAgent.__new__(EvaluatorAgent)
+        note = _make_reading_note()
+        analysis = _make_technical_analysis(note)
+
+        evaluation = FinalEvaluation.aggregate(analysis=analysis)
+
+        output = agent.to_unified_output(evaluation, analysis, None)
+        assert self.REQUIRED_KEYS.issubset(output.keys())
+        assert output["confidence"] > 0
+
+    def test_pipeline_unified_format_consistency(self):
+        """验证整个 pipeline 各阶段输出的统一格式一致性"""
+        from src.agents.reader import ReaderAgent
+        from src.agents.analyst import AnalystAgent
+        from src.agents.critic import CriticAgent
+        from src.agents.evaluator import EvaluatorAgent
+
+        note = _make_reading_note()
+        analysis = _make_technical_analysis(note)
+        report = _make_critic_report(analysis)
+        evaluation = FinalEvaluation.aggregate(analysis=analysis, critic_report=report)
+
+        # 各 Agent 的统一输出
+        outputs = {
+            "reader": ReaderAgent.__new__(ReaderAgent).to_unified_output(note),
+            "analyst": AnalystAgent.__new__(AnalystAgent).to_unified_output(analysis, note),
+            "critic": CriticAgent.__new__(CriticAgent).to_unified_output(report),
+            "evaluator": EvaluatorAgent.__new__(EvaluatorAgent).to_unified_output(evaluation, analysis, report),
+        }
+
+        # 所有 Agent 必须有相同的顶层字段
+        for agent_name, output in outputs.items():
+            assert self.REQUIRED_KEYS.issubset(output.keys()), (
+                f"{agent_name} 缺少字段: {self.REQUIRED_KEYS - output.keys()}"
+            )
+            assert isinstance(output["summary"], str), f"{agent_name}.summary 不是字符串"
+            assert isinstance(output["evidence"], dict), f"{agent_name}.evidence 不是字典"
+            assert isinstance(output["confidence"], (int, float)), f"{agent_name}.confidence 不是数值"
+            assert isinstance(output["open_questions"], list), f"{agent_name}.open_questions 不是列表"
+
+            # evidence 必须能反序列化为 EvidenceCollection
+            ec = EvidenceCollection(**output["evidence"])
+            assert ec.count >= 0, f"{agent_name} 的证据集合应有效"
+
+    def test_backward_compatible_evidence_list(self):
+        """验证各 Agent 提供向后兼容的 evidence_list 字段"""
+        from src.agents.reader import ReaderAgent
+        from src.agents.analyst import AnalystAgent
+        from src.agents.critic import CriticAgent
+        from src.agents.evaluator import EvaluatorAgent
+
+        note = _make_reading_note()
+        analysis = _make_technical_analysis(note)
+        report = _make_critic_report(analysis)
+        evaluation = FinalEvaluation.aggregate(analysis=analysis, critic_report=report)
+
+        outputs = [
+            ("reader", ReaderAgent.__new__(ReaderAgent).to_unified_output(note)),
+            ("analyst", AnalystAgent.__new__(AnalystAgent).to_unified_output(analysis, note)),
+            ("critic", CriticAgent.__new__(CriticAgent).to_unified_output(report)),
+            ("evaluator", EvaluatorAgent.__new__(EvaluatorAgent).to_unified_output(evaluation, analysis, report)),
+        ]
+
+        for agent_name, output in outputs:
+            assert "evidence_list" in output, f"{agent_name} 缺少 evidence_list 字段"
+            assert isinstance(output["evidence_list"], list), f"{agent_name}.evidence_list 不是列表"
