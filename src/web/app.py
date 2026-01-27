@@ -36,6 +36,7 @@ from src.web.routes import observability as observability_routes
 from src.web.routes import lectures as lectures_routes
 from src.web.routes import tools as tools_routes
 from src.web.routes import knowledge as knowledge_routes
+from src.web import mcp_routes
 
 # 路径配置
 BASE_DIR = Path(__file__).parent
@@ -84,6 +85,31 @@ app.include_router(observability_routes.router)
 app.include_router(lectures_routes.router)
 app.include_router(tools_routes.router)
 app.include_router(knowledge_routes.router)
+app.include_router(mcp_routes.router)
+
+
+# ==================== MCP 生命周期 ====================
+
+@app.on_event("startup")
+async def startup_mcp_manager():
+    """应用启动时初始化 MCP 管理器"""
+    try:
+        from src.services.mcp.manager import initialize_mcp_manager
+        await initialize_mcp_manager()
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning(f"Failed to initialize MCP manager: {e}")
+
+
+@app.on_event("shutdown")
+async def shutdown_mcp_manager():
+    """应用关闭时关闭 MCP 管理器"""
+    try:
+        from src.services.mcp.manager import shutdown_mcp_manager
+        await shutdown_mcp_manager()
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning(f"Failed to shutdown MCP manager: {e}")
 
 
 # ==================== 后台任务 ====================
