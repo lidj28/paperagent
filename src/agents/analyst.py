@@ -1,7 +1,15 @@
-"""Analyst Agent - 技术分析专家"""
+"""Analyst Agent - 技术分析专家 (v2.0)
+
+职责边界明确：
+- Analyst = 技术分析 + 评分（WHY/HOW GOOD）
+- 是系统中唯一产生原始评分的Agent
+- 输入：ReadingNote（来自Reader）
+- 输出：TechnicalAnalysis（含评分）
+"""
 import json
 import re
 from typing import Any, Optional
+from datetime import datetime
 
 from src.agents.base import Agent, AgentConfig, AgentRole
 from src.models.message import Task
@@ -9,8 +17,32 @@ from src.models.paper import Paper
 from src.models.analysis import QualityScore
 from src.services.llm import get_llm_service, ModelTier
 
+# 导入v2专业化提示词
+from src.prompts.system_prompts_v2 import (
+    ANALYST_SYSTEM_PROMPT_V2,
+    get_paper_type_specific_prompt,
+    PaperType,
+)
 
-ANALYST_SYSTEM_PROMPT = """你是一位资深的AI技术分析专家(Analyst Agent)。
+# 导入数据契约模型
+from src.models.contracts import (
+    ReadingNote,
+    TechnicalAnalysis,
+    DimensionScore,
+    InnovationAnalysis,
+    RigorAnalysis,
+    InnovationType,
+    PaperType as ContractPaperType,
+    # v2.1 新增：统一证据结构
+    Evidence,
+    EvidenceLocation,
+    EvidenceCollection,
+    EvidenceType,
+)
+
+
+# 保留v1提示词用于向后兼容
+ANALYST_SYSTEM_PROMPT_V1 = """你是一位资深的AI技术分析专家(Analyst Agent)。
 
 ## 你的职责
 1. 深入分析论文的技术方法
@@ -38,29 +70,54 @@ ANALYST_SYSTEM_PROMPT = """你是一位资深的AI技术分析专家(Analyst Age
 - 遗漏重要的实验结果
 """
 
+# 默认使用v2提示词
+ANALYST_SYSTEM_PROMPT = ANALYST_SYSTEM_PROMPT_V2
+
 
 class AnalystAgent(Agent):
     """
-    Analyst Agent - 技术分析师
+    Analyst Agent - 技术分析师 (v2.0)
 
     职责：
     - 技术方法深度分析
     - 实验结果解读
     - SOTA对比分析
     - 技术可行性评估
+
+    v2.0增强：
+    - 顶会审稿标准评分
+    - 创新类型分类（范式突破/重要改进/增量改进/组合创新/应用拓展）
+    - 锚定示例评分（对标Transformer/LoRA等）
+    - 技术严谨性检查清单
     """
 
-    def __init__(self, config: AgentConfig | None = None):
+    # 创新类型定义
+    INNOVATION_TYPES = {
+        "paradigm_shift": "范式突破 - 提出全新框架/思路",
+        "major_improvement": "重要改进 - 显著改进现有方法",
+        "incremental": "增量改进 - 小的技术改进",
+        "combination": "组合创新 - 组合现有技术",
+        "application": "应用拓展 - 将方法应用到新领域",
+    }
+
+    def __init__(self, config: AgentConfig | None = None, prompt_version: str = "v2"):
         super().__init__(
             agent_id="analyst_main",
             role=AgentRole.ANALYST,
             config=config,
         )
         self.llm = get_llm_service()
+        self.prompt_version = prompt_version
 
     @property
     def system_prompt(self) -> str:
-        return ANALYST_SYSTEM_PROMPT
+        if self.prompt_version == "v1":
+            return ANALYST_SYSTEM_PROMPT_V1
+        return ANALYST_SYSTEM_PROMPT_V2
+
+    def get_type_specific_prompt(self, paper_type: PaperType) -> str:
+        """获取针对论文类型的补充提示"""
+        return get_paper_type_specific_prompt(paper_type, "analyst")
 
     async def process_task(self, task: Task) -> dict[str, Any]:
         """Process analysis task"""
@@ -210,6 +267,13 @@ class AnalystAgent(Agent):
         # 存储到知识库
         await self._store_analysis_to_knowledge(paper_id, title, response, paper_data)
 
+        # 计算分析质量分数
+        analysis_quality = self._calculate_analysis_quality(
+            response=response,
+            structured_analysis=structured_analysis,
+            has_full_text=has_full_text,
+        )
+
         return {
             "paper_id": paper_id,
             "action": "analyze_technical",
@@ -218,6 +282,89 @@ class AnalystAgent(Agent):
             "raw_response": response,
             "based_on_full_text": has_full_text,
             "confidence": 0.9 if has_full_text else 0.75,
+            "analysis_quality": analysis_quality,  # 分析深度和完整性
+        }
+
+    async def analyze_with_tools(
+        self,
+        paper: dict,
+        reader_result: dict,
+        use_tools: bool = True,
+    ) -> dict[str, Any]:
+        """使用工具增强的论文分析
+
+        工具可以：
+        - 搜索相关论文进行对比
+        - 查询知识库获取历史分析
+        - 获取引用信息评估影响力
+
+        Args:
+            paper: 论文数据
+            reader_result: Reader的分析结果
+            use_tools: 是否启用工具
+
+        Returns:
+            增强的分析结果
+        """
+        title = paper.get("title", "")
+        abstract = paper.get("abstract", "")
+        paper_id = paper.get("id", "")
+
+        # 构建工具增强的提示词
+        prompt = f"""## 论文信息
+标题：{title}
+摘要：{abstract}
+
+## Reader分析
+{reader_result.get('summary', '无')}
+
+## 任务
+请对这篇论文进行深入的技术分析。你可以使用以下工具来增强分析：
+
+1. **search_papers**: 搜索相关论文，用于对比分析和了解研究背景
+2. **query_knowledge**: 查询知识库中的历史分析，获取类似方法的评估
+3. **get_citations**: 获取论文引用信息，评估学术影响力
+
+建议的分析步骤：
+1. 首先搜索相关论文，了解该领域的SOTA方法
+2. 查询知识库，看是否有类似方法的分析
+3. 基于对比信息，进行深入技术分析
+
+最终请给出完整的技术分析，包括：
+- 核心贡献和创新点
+- 与现有方法的对比
+- 技术优势和局限性
+- 评分（创新性、严谨性、清晰度、实用性，各1-10分）
+
+请以JSON格式输出分析结果。"""
+
+        if use_tools:
+            # 使用工具增强的调用
+            response, tool_calls = await self.call_with_tools(
+                prompt=prompt,
+                max_tool_rounds=3,
+            )
+        else:
+            # 普通调用
+            response = await self.llm.generate(
+                prompt=prompt,
+                system_prompt=self.system_prompt,
+                tier=ModelTier.SONNET,
+            )
+            tool_calls = []
+
+        # 解析结果
+        structured = self._parse_structured_analysis(response)
+
+        return {
+            "paper_id": paper_id,
+            "action": "analyze_with_tools",
+            "analysis": structured.get("one_sentence_summary", response[:500]),
+            "structured": structured,
+            "raw_response": response,
+            "tool_calls": tool_calls,  # 记录使用了哪些工具
+            "tools_used": [c["name"] for c in tool_calls] if tool_calls else [],
+            "confidence": 0.9 if tool_calls else 0.75,
         }
 
     def _parse_structured_analysis(self, response: str) -> dict[str, Any]:
@@ -337,11 +484,14 @@ class AnalystAgent(Agent):
             tier=ModelTier.SONNET,  # SOTA对比需要严谨分析
         )
 
+        analysis_quality = self._calculate_analysis_quality(response=response)
+
         return {
             "paper_id": paper_data.get("id"),
             "action": "compare_sota",
             "comparison": response,
             "confidence": 0.75,
+            "analysis_quality": analysis_quality,  # 对比分析质量
         }
 
     async def _score_paper(self, task: Task) -> dict[str, Any]:
@@ -381,12 +531,15 @@ class AnalystAgent(Agent):
             impact=7.0,
         )
 
+        analysis_quality = self._calculate_analysis_quality(response=response)
+
         return {
             "paper_id": paper_data.get("id"),
             "action": "score_paper",
             "scores": scores.model_dump(),
             "raw_response": response,
             "confidence": 0.7,
+            "analysis_quality": analysis_quality,  # 评分分析质量
         }
 
     def _format_related_papers(self, papers: list[dict]) -> str:
@@ -400,7 +553,18 @@ class AnalystAgent(Agent):
         return "\n".join(lines)
 
     async def analyze(self, paper: Paper, reader_result: dict | None = None) -> dict[str, Any]:
-        """Analyze a paper (convenience method)"""
+        """Analyze a paper (convenience method)
+
+        .. deprecated::
+            Use `analyze_from_note()` instead for type-safe contract output.
+            This method is kept for legacy compatibility (PDF mode).
+        """
+        import warnings
+        warnings.warn(
+            "analyze() is deprecated, use analyze_from_note() instead",
+            DeprecationWarning,
+            stacklevel=2
+        )
         task = Task(
             name="analyze",
             description=f"Analyze paper: {paper.title[:50]}",
@@ -413,3 +577,527 @@ class AnalystAgent(Agent):
             },
         )
         return await self.process_task(task)
+
+    # ==================== v2.0 契约化输出方法 ====================
+
+    async def analyze_from_note(self, reading_note: ReadingNote) -> TechnicalAnalysis:
+        """从ReadingNote生成TechnicalAnalysis
+
+        这是Analyst的主要输出接口，生成类型安全的技术分析报告。
+        Analyst是系统中唯一产生原始评分的Agent。
+
+        Args:
+            reading_note: 来自Reader的阅读笔记
+
+        Returns:
+            TechnicalAnalysis: 包含评分的技术分析报告
+        """
+        paper_type = reading_note.paper_type
+
+        # 构建分析提示词
+        analysis_prompt = self._build_analysis_prompt(reading_note)
+
+        # 调用LLM进行分析
+        response = await self.llm.generate(
+            prompt=analysis_prompt,
+            system_prompt=self._get_scoring_system_prompt(),
+            tier=ModelTier.SONNET,  # 技术分析需要严谨
+        )
+
+        # 解析响应
+        parsed = self._parse_analysis_response(response, reading_note)
+
+        # 辅助函数：确保值是字符串
+        def ensure_str(value: Any, default: str = "") -> str:
+            if value is None:
+                return default
+            if isinstance(value, str):
+                return value
+            if isinstance(value, list):
+                return "; ".join(str(v) for v in value)
+            if isinstance(value, dict):
+                return str(value)
+            return str(value)
+
+        # 辅助函数：确保值是列表
+        def ensure_list(value: Any) -> list:
+            if value is None:
+                return []
+            if isinstance(value, list):
+                return value
+            if isinstance(value, str):
+                return [value] if value.strip() else []
+            return []
+
+        # 构建创新性分析
+        innovation = InnovationAnalysis(
+            innovation_type=InnovationType(parsed.get("innovation_type", "incremental")),
+            novelty_description=ensure_str(parsed.get("novelty_description"), "待分析"),
+            technical_novelty=ensure_list(parsed.get("technical_novelty")),
+            conceptual_novelty=ensure_list(parsed.get("conceptual_novelty")),
+            comparison_to_prior_work=ensure_str(parsed.get("comparison")),
+        )
+
+        # 辅助函数：确保值是布尔
+        def ensure_bool(value: Any, default: bool = False) -> bool:
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str):
+                return value.lower() in ("true", "yes", "是", "1")
+            return default
+
+        # 构建严谨性分析
+        rigor = RigorAnalysis(
+            experimental_design_quality=ensure_str(parsed.get("experimental_quality")),
+            baseline_fairness=ensure_bool(parsed.get("baseline_fair")),
+            ablation_completeness=ensure_bool(parsed.get("ablation_complete")),
+            statistical_validity=ensure_bool(parsed.get("stats_valid")),
+            reproducibility_assessment=ensure_str(parsed.get("reproducibility")),
+            issues=ensure_list(parsed.get("rigor_issues")),
+        )
+
+        # 构建评分（Analyst是唯一评分来源）
+        scores = self._build_dimension_scores(parsed)
+
+        # 计算置信度
+        confidence = self._calculate_confidence(reading_note, parsed)
+
+        # 构建TechnicalAnalysis
+        analysis = TechnicalAnalysis(
+            paper_id=reading_note.paper_id,
+            paper_type=paper_type,
+            reading_note_id=f"{reading_note.paper_id}_note",
+            innovation=innovation,
+            rigor=rigor,
+            technical_depth=ensure_str(parsed.get("technical_depth"), "技术分析待补充"),
+            key_insights=ensure_list(parsed.get("key_insights")),
+            potential_issues=ensure_list(parsed.get("potential_issues")),
+            scores=scores,
+            compared_to=ensure_list(parsed.get("compared_to")),
+            analysis_confidence=confidence,
+            needs_critic_review=confidence < 0.7,
+        )
+
+        # 记忆分析结果
+        if self._memory_system:
+            self._memory_system.remember(
+                type="analysis",
+                content={
+                    "paper_id": reading_note.paper_id,
+                    "title": reading_note.title,
+                    "innovation_type": innovation.innovation_type.value,
+                    "weighted_score": analysis.weighted_score,
+                },
+                importance=0.8,
+                tags=["technical_analysis", innovation.innovation_type.value],
+            )
+
+        return analysis
+
+    def _get_scoring_system_prompt(self) -> str:
+        """获取评分专用系统提示词"""
+        return """你是顶级AI会议的资深审稿人，同时具备多年工业界经验。
+
+## 核心职责
+作为系统中唯一的评分来源，你需要：
+1. 深入分析技术创新点和方法论
+2. 严格评估实验的科学性和可重复性
+3. 给出有理有据的评分（每个分数必须附带理由）
+
+## 评分锚定（必须严格遵守）
+
+| 分数 | 等级 | 标准 | 代表性论文 |
+|------|------|------|------------|
+| 9-10 | 开创性 | 范式突破，定义新方向 | Transformer, GPT-3, BERT |
+| 7-8 | 重要 | 显著技术突破 | LoRA, Flash Attention, InstructGPT |
+| 5-6 | 可接受 | 增量改进，有一定价值 | 各种微调方法变体 |
+| 3-4 | 弱 | 改进有限，缺乏新意 | 简单参数调整 |
+| 1-2 | 差 | 几乎无贡献 | 简单复现 |
+
+## 创新类型判定
+- paradigm_shift: 提出全新框架（如Attention机制）
+- major_improvement: 重要技术改进（如LoRA降低微调成本）
+- incremental: 增量改进（如调整网络结构）
+- combination: 组合现有技术
+- application: 应用到新领域
+
+## 实验检查清单
+✓ SOTA基线对比（是否公平、是否完整）
+✓ 多数据集验证（泛化性）
+✓ 消融实验（验证各组件贡献）
+✓ 统计显著性（置信区间/p值）
+✓ 可重复性（代码/数据开源）
+
+## 输出要求
+必须输出有效JSON，评分必须包含reasoning字段（至少50字的理由）。"""
+
+    def _build_analysis_prompt(self, reading_note: ReadingNote) -> str:
+        """构建分析提示词"""
+        contributions = "\n".join([
+            f"- {c.claim} [{c.confidence.value}]"
+            for c in reading_note.main_contributions
+        ])
+
+        methods = reading_note.methodology
+        experiments_info = ""
+        if reading_note.experiments:
+            exp = reading_note.experiments
+            experiments_info = f"""
+## 实验信息
+- 数据集: {', '.join(exp.datasets) or '未知'}
+- 基线: {', '.join(exp.baselines) or '未知'}
+- 指标: {', '.join(exp.metrics) or '未知'}
+- 消融: {', '.join(exp.ablation_studies) or '无'}"""
+
+        return f"""请分析以下论文并给出评分：
+
+## 论文信息
+- 标题: {reading_note.title}
+- 类型: {reading_note.paper_type.value}
+- 作者: {', '.join(reading_note.authors[:3])}
+
+## 研究问题
+{reading_note.problem_statement}
+
+## 作者声称的贡献
+{contributions}
+
+## 方法
+- 名称: {methods.name}
+- 描述: {methods.description}
+- 核心组件: {', '.join(methods.components)}
+{experiments_info}
+
+## 作者承认的局限
+{chr(10).join([l.description for l in reading_note.acknowledged_limitations]) or '未提及'}
+
+## 代码/数据
+- 代码开源: {'是' if reading_note.code_available else '否'}
+- 数据开源: {'是' if reading_note.data_available else '否'}
+
+请输出JSON格式的分析结果，严格按照以下结构：
+
+```json
+{{
+  "innovation_type": "paradigm_shift|major_improvement|incremental|combination|application",
+  "novelty_description": "创新点描述（字符串，至少100字）",
+  "technical_novelty": ["技术创新点1", "技术创新点2"],
+  "conceptual_novelty": ["概念创新点1", "概念创新点2"],
+  "comparison": "与先前工作的对比分析（字符串，描述与现有方法的区别和优势）",
+  "experimental_quality": "实验设计质量描述（字符串）",
+  "baseline_fair": true,
+  "ablation_complete": true,
+  "stats_valid": true,
+  "reproducibility": "可重复性评估（字符串）",
+  "rigor_issues": ["严谨性问题1", "严谨性问题2"],
+  "technical_depth": "技术深度分析（字符串，至少200字）",
+  "key_insights": ["关键洞察1", "关键洞察2"],
+  "potential_issues": ["潜在问题1", "潜在问题2"],
+  "scores": {{
+    "innovation": {{"score": 7.5, "reasoning": "评分理由（至少50字）", "evidence": ["证据1"]}},
+    "rigor": {{"score": 7.0, "reasoning": "评分理由", "evidence": []}},
+    "clarity": {{"score": 8.0, "reasoning": "评分理由", "evidence": []}},
+    "impact": {{"score": 6.5, "reasoning": "评分理由", "evidence": []}},
+    "practicality": {{"score": 7.0, "reasoning": "评分理由", "evidence": []}}
+  }},
+  "compared_to": [{{"title": "论文标题", "relation": "对比关系"}}]
+}}
+```
+
+注意：所有标记为"字符串"的字段必须是字符串类型，不要返回列表或对象。"""
+
+    def _parse_analysis_response(
+        self,
+        response: str,
+        reading_note: ReadingNote
+    ) -> dict[str, Any]:
+        """解析分析响应"""
+        try:
+            # 尝试提取JSON
+            json_match = re.search(r'\{[\s\S]*\}', response)
+            if json_match:
+                return json.loads(json_match.group())
+        except json.JSONDecodeError:
+            pass
+
+        # 回退解析
+        return {
+            "innovation_type": "incremental",
+            "novelty_description": self._extract_between(response, "创新", "。", 200),
+            "technical_novelty": [],
+            "conceptual_novelty": [],
+            "comparison": "",
+            "experimental_quality": "无法评估",
+            "baseline_fair": False,
+            "ablation_complete": False,
+            "stats_valid": False,
+            "reproducibility": "无法评估",
+            "rigor_issues": ["分析结果解析失败"],
+            "technical_depth": response[:500] if response else "",
+            "key_insights": [],
+            "potential_issues": ["JSON解析失败"],
+            "scores": {
+                "innovation": {"score": 5.0, "reasoning": "无法从响应中提取评分"},
+                "rigor": {"score": 5.0, "reasoning": "无法从响应中提取评分"},
+                "clarity": {"score": 5.0, "reasoning": "无法从响应中提取评分"},
+                "impact": {"score": 5.0, "reasoning": "无法从响应中提取评分"},
+                "practicality": {"score": 5.0, "reasoning": "无法从响应中提取评分"},
+            },
+            "compared_to": [],
+        }
+
+    def _extract_between(self, text: str, start: str, end: str, max_len: int = 200) -> str:
+        """从文本中提取两个标记之间的内容"""
+        idx = text.find(start)
+        if idx == -1:
+            return ""
+        end_idx = text.find(end, idx)
+        if end_idx == -1:
+            return text[idx:idx+max_len]
+        return text[idx:end_idx+1][:max_len]
+
+    def _build_dimension_scores(self, parsed: dict[str, Any]) -> dict[str, DimensionScore]:
+        """构建维度评分"""
+        scores_data = parsed.get("scores", {})
+        dimensions = ["innovation", "rigor", "clarity", "impact", "practicality"]
+        result = {}
+
+        for dim in dimensions:
+            dim_data = scores_data.get(dim, {})
+
+            if isinstance(dim_data, dict):
+                score = float(dim_data.get("score", 5.0))
+                reasoning = dim_data.get("reasoning", f"未提供{dim}评分理由")
+                evidence = dim_data.get("evidence", [])
+            else:
+                # 兼容直接给分数的情况
+                score = float(dim_data) if isinstance(dim_data, (int, float)) else 5.0
+                reasoning = f"分数: {score}"
+                evidence = []
+
+            result[dim] = DimensionScore(
+                dimension=dim,
+                score=min(10.0, max(1.0, score)),
+                reasoning=reasoning if len(reasoning) >= 20 else f"{reasoning}（评分基于论文整体分析）",
+                evidence=evidence if isinstance(evidence, list) else [],
+            )
+
+        return result
+
+    def _calculate_confidence(
+        self,
+        reading_note: ReadingNote,
+        parsed: dict[str, Any]
+    ) -> float:
+        """计算分析置信度"""
+        confidence = 0.7  # 基础置信度
+
+        # 有实验数据提升置信度
+        if reading_note.experiments:
+            confidence += 0.1
+
+        # 有代码开源提升置信度
+        if reading_note.code_available:
+            confidence += 0.05
+
+        # Reader提取置信度影响
+        confidence *= reading_note.extraction_confidence
+
+        # 如果解析成功
+        if not parsed.get("_parse_failed"):
+            confidence += 0.05
+
+        return min(0.95, confidence)
+
+    async def analyze_paper_v2(
+        self,
+        reading_note: ReadingNote
+    ) -> dict[str, Any]:
+        """v2接口：返回TechnicalAnalysis及其dict表示
+
+        兼容旧接口，同时提供类型安全的TechnicalAnalysis。
+
+        Returns:
+            包含technical_analysis对象和序列化数据的字典
+        """
+        analysis = await self.analyze_from_note(reading_note)
+
+        # 生成统一输出格式（符合CLAUDE.md 6.4契约要求）
+        unified_output = self.to_unified_output(analysis, reading_note)
+
+        return {
+            "paper_id": reading_note.paper_id,
+            "action": "analyze_paper_v2",
+            "technical_analysis": analysis,
+            "technical_analysis_dict": analysis.model_dump(),
+            "critic_input": analysis.to_critic_input(),
+            "weighted_score": analysis.weighted_score,
+            "needs_critic": analysis.needs_critic_review,
+            "confidence": analysis.analysis_confidence,
+            "analysis_quality": analysis.analysis_confidence,
+            # 统一输出格式（CLAUDE.md 6.4 要求）
+            **unified_output,
+        }
+
+    def to_unified_output(
+        self,
+        analysis: TechnicalAnalysis,
+        reading_note: ReadingNote
+    ) -> dict[str, Any]:
+        """生成符合CLAUDE.md 6.4契约的统一输出格式
+
+        所有 subagent 必须提供：
+        - summary: 结论摘要
+        - evidence: 证据引用（章节/图表/引文）
+        - confidence: 0-1
+        - open_questions: 待验证问题
+
+        Args:
+            analysis: Analyst 的技术分析输出
+            reading_note: 输入的阅读笔记
+
+        Returns:
+            统一格式的输出字典
+        """
+        # 构建 summary: 技术分析的核心结论
+        score_summary = ", ".join([
+            f"{dim}={score.score:.1f}"
+            for dim, score in analysis.scores.items()
+        ])
+
+        summary = (
+            f"[{analysis.innovation.innovation_type.value}] "
+            f"创新点: {analysis.innovation.novelty_description[:100]}... "
+            f"加权评分: {analysis.weighted_score:.2f} ({score_summary})"
+        )
+
+        # 构建 evidence: 使用新的 Evidence 结构
+        evidence_collection = EvidenceCollection()
+
+        # 从各维度评分的证据中收集 (v2.1: 支持 Evidence | str)
+        for dim, score in analysis.scores.items():
+            for evidence_item in score.evidence:
+                if isinstance(evidence_item, Evidence):
+                    # 直接使用 Evidence 对象，添加来源标记
+                    ev = evidence_item.model_copy()
+                    ev.source = "analyst"
+                    evidence_collection.add(ev)
+                else:
+                    # 字符串转换为 Evidence
+                    evidence_collection.add(Evidence(
+                        content=f"[{dim}] {evidence_item}",
+                        evidence_type=EvidenceType.TEXT,
+                        location=EvidenceLocation(section=f"评分证据-{dim}"),
+                        confidence=score.confidence,
+                        source="analyst",
+                    ))
+
+        # 从创新性分析中收集证据
+        for novelty in analysis.innovation.technical_novelty:
+            evidence_collection.add(Evidence(
+                content=f"技术创新: {novelty}",
+                evidence_type=EvidenceType.TEXT,
+                location=EvidenceLocation(section="Innovation Analysis"),
+                confidence=0.8,
+                source="analyst",
+            ))
+
+        # 从关键洞察中收集
+        for insight in analysis.key_insights:
+            evidence_collection.add(Evidence(
+                content=f"关键洞察: {insight}",
+                evidence_type=EvidenceType.TEXT,
+                location=EvidenceLocation(section="Key Insights"),
+                confidence=0.85,
+                source="analyst",
+            ))
+
+        # 构建 open_questions: 待验证问题
+        open_questions = []
+
+        # 从 potential_issues 中提取
+        for issue in analysis.potential_issues:
+            open_questions.append(f"潜在问题: {issue}")
+
+        # 从严谨性分析中提取
+        for rigor_issue in analysis.rigor.issues:
+            open_questions.append(f"严谨性问题: {rigor_issue}")
+
+        # 基于置信度生成问题
+        if analysis.analysis_confidence < 0.7:
+            open_questions.append(f"分析置信度较低 ({analysis.analysis_confidence:.2f})，建议 Critic 复核")
+
+        # 检查需要 Critic 审核的维度
+        low_confidence_dims = [
+            dim for dim, score in analysis.scores.items()
+            if score.confidence < 0.6
+        ]
+        if low_confidence_dims:
+            open_questions.append(f"以下维度评分置信度较低: {', '.join(low_confidence_dims)}")
+
+        # 检查基线公平性等问题
+        if not analysis.rigor.baseline_fairness:
+            open_questions.append("基线对比可能不公平，需验证")
+        if not analysis.rigor.ablation_completeness:
+            open_questions.append("消融实验可能不完整，需补充验证")
+
+        return {
+            "summary": summary,
+            "evidence": evidence_collection.model_dump(),
+            "evidence_list": evidence_collection.to_string_list(),  # 向后兼容
+            "confidence": analysis.analysis_confidence,
+            "open_questions": open_questions,
+        }
+
+    def _calculate_analysis_quality(
+        self,
+        response: str = "",
+        structured_analysis: dict | None = None,
+        has_full_text: bool = False,
+    ) -> float:
+        """计算分析质量分数
+
+        评估标准：
+        1. 结构化输出完整性
+        2. 分析深度（关键词覆盖）
+        3. 评分理由充分性
+
+        Args:
+            response: 原始响应
+            structured_analysis: 解析后的结构化分析
+            has_full_text: 是否基于全文分析
+
+        Returns:
+            质量分数 0.0-1.0
+        """
+        score = 0.5  # 基础分
+
+        # 1. 全文分析加成
+        if has_full_text:
+            score += 0.10
+
+        # 2. 结构化解析成功加成
+        if structured_analysis and not structured_analysis.get("_parse_failed"):
+            score += 0.15
+            # 检查关键字段完整性
+            required_fields = ["one_sentence_summary", "methodology", "experiments", "evaluation"]
+            filled_count = sum(1 for f in required_fields if structured_analysis.get(f))
+            score += filled_count * 0.05
+
+        # 3. 响应内容评估
+        if response:
+            # 长度
+            if len(response) > 2000:
+                score += 0.10
+            elif len(response) > 1000:
+                score += 0.05
+
+            # 关键分析术语
+            analysis_terms = [
+                "创新", "贡献", "方法", "实验", "结论", "优势", "不足",
+                "innovation", "contribution", "method", "experiment", "conclusion"
+            ]
+            term_count = sum(1 for t in analysis_terms if t in response.lower())
+            score += min(0.10, term_count * 0.01)
+
+        return min(1.0, max(0.3, score))

@@ -108,6 +108,35 @@ class StorageService:
         data = self.db.get_paper(paper_id)
         return StoredPaper(**data) if data else None
 
+    def find_paper_by_title(self, title: str, threshold: float = 0.85) -> Optional[StoredPaper]:
+        """根据标题查找论文（用于去重）"""
+        data = self.db.find_paper_by_title(title, threshold)
+        return StoredPaper(**data) if data else None
+
+    def find_paper_by_arxiv_id(self, arxiv_id: str) -> Optional[StoredPaper]:
+        """根据arXiv ID查找论文"""
+        data = self.db.find_paper_by_arxiv_id(arxiv_id)
+        return StoredPaper(**data) if data else None
+
+    def find_duplicate(self, title: str, arxiv_id: str = None) -> Optional[StoredPaper]:
+        """查找重复论文
+
+        Args:
+            title: 论文标题
+            arxiv_id: arXiv ID（可选）
+
+        Returns:
+            如果找到重复论文，返回已存在的论文；否则返回None
+        """
+        # 优先使用arXiv ID查找（更精确）
+        if arxiv_id:
+            paper = self.find_paper_by_arxiv_id(arxiv_id)
+            if paper:
+                return paper
+
+        # 回退到标题匹配
+        return self.find_paper_by_title(title)
+
     def get_papers(self, limit: int = 50, offset: int = 0, filter_type: str = "all") -> list[StoredPaper]:
         """获取论文列表"""
         papers_data = self.db.get_papers(limit=limit, offset=offset, filter_type=filter_type)
@@ -172,6 +201,40 @@ class StorageService:
     def get_stats(self) -> dict:
         """获取统计数据"""
         return self.db.get_stats()
+
+    # ==================== 精讲相关操作 ====================
+
+    def add_lecture(self, lecture_data: dict) -> bool:
+        """添加精讲报告"""
+        return self.db.add_lecture(lecture_data)
+
+    def get_lecture(self, lecture_id: str) -> Optional[dict]:
+        """获取精讲报告"""
+        return self.db.get_lecture(lecture_id)
+
+    def get_lectures(self, limit: int = 20, paper_id: str = None) -> list[dict]:
+        """获取精讲列表"""
+        return self.db.get_lectures(limit=limit, paper_id=paper_id)
+
+    def update_lecture(self, lecture_id: str, update_data: dict) -> bool:
+        """更新精讲报告"""
+        return self.db.update_lecture(lecture_id, update_data)
+
+    def delete_lecture(self, lecture_id: str) -> bool:
+        """删除精讲报告"""
+        return self.db.delete_lecture(lecture_id)
+
+    def add_qa_session(self, session_data: dict) -> bool:
+        """添加问答会话"""
+        return self.db.add_qa_session(session_data)
+
+    def get_qa_session(self, session_id: str) -> Optional[dict]:
+        """获取问答会话"""
+        return self.db.get_qa_session(session_id)
+
+    def update_qa_session(self, session_id: str, messages: list) -> bool:
+        """更新问答会话"""
+        return self.db.update_qa_session(session_id, messages)
 
 
 # 全局存储服务实例

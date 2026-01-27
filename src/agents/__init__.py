@@ -1,8 +1,8 @@
 """Agent base classes and implementations"""
-import warnings
 
 from src.agents.base import Agent, AgentState, AgentRole, AgentConfig, QualityControlMixin
 from src.agents.coordinator import Coordinator, TaskPriority, WorkflowStep
+from src.agents.coordinator_types import TaskComplexity, TASK_PIPELINES, COMPLEXITY_THRESHOLDS
 from src.agents.reader import ReaderAgent
 from src.agents.analyst import AnalystAgent
 from src.agents.critic import CriticAgent
@@ -35,37 +35,12 @@ from src.agents.collaboration import (
     ReviewSession,
     VotingSession,
     get_collaboration_orchestrator,
+    # v3.0 简化协作接口
+    SimpleCollaboration,
+    CollaborationTrigger,
+    COLLABORATION_TRIGGERS,
+    get_simple_collaboration,
 )
-
-
-# ==================== 废弃的 Agent ====================
-# DirectorAgent 和 EditorAgent 已废弃，功能已迁移到：
-# - Coordinator: 报告审批、异常处理、任务优先级
-# - QualityGateService (src.services.quality_gate): 质量检查
-
-def __getattr__(name: str):
-    """延迟导入废弃的Agent并发出警告"""
-    if name == "DirectorAgent":
-        warnings.warn(
-            "DirectorAgent 已废弃，其功能已迁移到 Coordinator。"
-            "请使用 Coordinator.approve_report() 和 Coordinator.handle_escalation()。",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        from src.agents.director import DirectorAgent
-        return DirectorAgent
-
-    if name == "EditorAgent":
-        warnings.warn(
-            "EditorAgent 已废弃，其功能已迁移到 QualityGateService。"
-            "请使用 src.services.quality_gate.QualityGateService。",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        from src.agents.editor import EditorAgent
-        return EditorAgent
-
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
@@ -78,7 +53,10 @@ __all__ = [
     # Coordinator
     "Coordinator",
     "TaskPriority",
+    "TaskComplexity",
     "WorkflowStep",
+    "TASK_PIPELINES",
+    "COMPLEXITY_THRESHOLDS",
     # v2.0 Crawler
     "Crawler",
     "SourceAdapter",
@@ -106,7 +84,9 @@ __all__ = [
     "ReviewSession",
     "VotingSession",
     "get_collaboration_orchestrator",
-    # Deprecated (仍可用但会发出警告)
-    "DirectorAgent",
-    "EditorAgent",
+    # v3.0 简化协作
+    "SimpleCollaboration",
+    "CollaborationTrigger",
+    "COLLABORATION_TRIGGERS",
+    "get_simple_collaboration",
 ]

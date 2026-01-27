@@ -992,6 +992,21 @@ class GovernedToolExecutor:
         self._tools[tool.name] = tool
         logger.info(f"Registered tool: {tool.name}")
 
+    def unregister(self, tool_name: str) -> bool:
+        """注销工具
+
+        Args:
+            tool_name: 工具名称
+
+        Returns:
+            是否成功注销
+        """
+        if tool_name in self._tools:
+            del self._tools[tool_name]
+            logger.info(f"Unregistered tool: {tool_name}")
+            return True
+        return False
+
     def get(self, name: str) -> Optional[Tool]:
         """获取工具"""
         return self._tools.get(name)

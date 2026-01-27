@@ -141,16 +141,19 @@ class PaperAgentSystem:
     async def analyze_paper(self, paper, depth: str = "standard", use_pdf: bool = False):
         """Analyze a single paper with full pipeline
 
-        Pipeline: Reader -> Analyst -> Critic -> Evaluator
+        v2.0: 统一使用Pipeline进行类型安全的单向数据流分析
+
+        Pipeline: Reader -> Analyst -> [Critic] -> Evaluator
+        数据契约: Paper -> ReadingNote -> TechnicalAnalysis -> [CriticReport] -> FinalEvaluation
 
         Args:
             paper: Paper to analyze
-            depth: Analysis depth (quick, standard, comprehensive)
+            depth: Analysis depth (quick, standard, deep)
             use_pdf: If True, use Claude's native PDF analysis (includes figures/tables)
                      If False, use extracted text only (faster, cheaper)
         """
         from src.services.storage import get_storage
-        from src.models.message import Task
+        from src.agents.coordinator import TaskComplexity
         from pathlib import Path
 
         console.print(f"\n[bold]Analyzing:[/bold] {paper.title[:60]}...")
@@ -160,114 +163,114 @@ class PaperAgentSystem:
         # Get cached data from database
         stored_paper = storage.get_paper(paper_id)
         full_text = ""
-        pdf_path = None
+        pdf_path_str = None
 
         # Check for local PDF and cached full text
         if stored_paper:
             if stored_paper.pdf_downloaded and stored_paper.pdf_local_path:
                 local_path = Path(stored_paper.pdf_local_path)
                 if local_path.exists():
-                    pdf_path = local_path
+                    pdf_path_str = str(local_path)
                     console.print(f"  [green]PDF available: {local_path.name}[/green]")
 
             if stored_paper.full_text:
                 full_text = stored_paper.full_text
                 console.print(f"  [dim]Cached text: {len(full_text):,} chars[/dim]")
 
-        # Decide analysis method
-        if use_pdf and pdf_path:
-            console.print("  [cyan]Using PDF native analysis (with figures/tables)[/cyan]")
+        # Decide analysis method and parameters
+        if use_pdf and pdf_path_str:
+            console.print("  [cyan]Using Pipeline with native PDF analysis[/cyan]")
             analysis_mode = "pdf"
+            pdf_content_param = None
+            pdf_path_param = pdf_path_str
         elif full_text:
-            console.print("  [dim]Using extracted text analysis[/dim]")
+            console.print("  [dim]Using Pipeline with extracted text[/dim]")
             analysis_mode = "text"
+            pdf_content_param = full_text
+            pdf_path_param = None
         else:
             console.print("  [yellow]No content available, using abstract only[/yellow]")
             console.print("  [dim]Tip: Run 'download-pdfs' to get full content[/dim]")
             analysis_mode = "abstract"
+            pdf_content_param = None
+            pdf_path_param = None
 
-        # Step 1: Reader
-        console.print("  [dim]→ Step 1/4: Reader reading...[/dim]")
-        if analysis_mode == "pdf":
-            from src.services.llm import ANALYSIS_PROMPTS
-            reader_result = await self.pdf_specialist.analyze(pdf_path, depth)
-        elif analysis_mode == "text":
-            reader_task = Task(
-                name="read_full",
-                description=f"Read full paper: {paper.title[:50]}",
-                assigned_to=self.reader.id,
-                assigned_by="main",
-                input_data={
-                    "paper": paper.model_dump(),
-                    "pdf_content": full_text,
-                    "action": "read_full_from_content"
-                }
-            )
-            reader_result = await self.reader.process_task(reader_task)
-        else:
-            reader_result = await self.reader.quick_read(paper)
+        # 映射depth到TaskComplexity
+        complexity_map = {
+            "quick": TaskComplexity.QUICK,
+            "standard": TaskComplexity.STANDARD,
+            "deep": TaskComplexity.DEEP,
+            "comprehensive": TaskComplexity.DEEP,
+        }
+        complexity = complexity_map.get(depth, TaskComplexity.STANDARD)
 
-        # Step 2: Analyst (with structured output)
-        console.print("  [dim]→ Step 2/4: Analyst analyzing...[/dim]")
-        analyst_result = await self.analyst.analyze(paper, reader_result)
+        # 使用Pipeline分析（统一路径）
+        console.print("  [dim]→ Running Pipeline: Reader → Analyst → Critic → Evaluator[/dim]")
 
-        # Step 3: Critic (Quality Check)
-        console.print("  [dim]→ Step 3/4: Critic reviewing...[/dim]")
-        critic_result = await self.critic.review(paper, reader_result, analyst_result)
+        result = await self.coordinator.analyze_paper_with_pipeline(
+            paper=paper,
+            pdf_content=pdf_content_param,
+            pdf_path=pdf_path_param,
+            complexity=complexity,
+        )
 
-        # Step 4: Evaluator (Multi-dimensional scoring)
-        console.print("  [dim]→ Step 4/4: Evaluator scoring...[/dim]")
-        eval_task = Task(
-            name="evaluate",
-            description=f"Evaluate paper: {paper.title[:50]}",
-            assigned_to=self.evaluator.id,
-            assigned_by="main",
-            input_data={
-                "type": "evaluate",
-                "paper": paper.model_dump(),
-                "analysis": analyst_result.get("structured", {}),
-                "critic_review": critic_result,
+        if result.get("status") == "success":
+            evaluation = result.get("evaluation", {})
+            score = result.get("final_score", 0.0)
+            recommendation = result.get("recommendation", "optional")
+
+            # 保存分析结果
+            analysis_data = {
+                "pipeline_result": result,
+                "analysis_mode": analysis_mode,
+                "has_full_text": bool(full_text),
+                "has_pdf": bool(pdf_path_str),
+                "pipeline_version": "v2.0",
             }
-        )
-        evaluator_result = await self.evaluator.process_task(eval_task)
 
-        # Get final scores from Evaluator
-        evaluation = evaluator_result.get("evaluation", {})
-        score = evaluation.get("total_score", critic_result.get("confidence", 0.5) * 10)
-        recommendation_info = evaluation.get("recommendation", {})
-        recommendation = recommendation_info.get("level", "optional")
+            storage.update_paper_analysis(
+                paper_id,
+                analysis_data,
+                score,
+                recommendation
+            )
 
-        # Save analysis to storage
-        analysis_data = {
-            "reader": reader_result,
-            "analyst": analyst_result,
-            "critic": critic_result,
-            "evaluator": evaluator_result,
-            "analysis_mode": analysis_mode,
-            "has_full_text": bool(full_text),
-            "has_pdf": bool(pdf_path),
-        }
+            console.print(f"  [green]✓ Score: {score:.1f}/10 | Recommendation: {recommendation}[/green]")
 
-        storage.update_paper_analysis(
-            paper_id,
-            analysis_data,
-            score,
-            recommendation
-        )
+            return {
+                "paper": paper.model_dump(),
+                "evaluation": evaluation,
+                "analysis_mode": analysis_mode,
+                "has_full_text": bool(full_text),
+                "has_pdf": bool(pdf_path_str),
+                "score": score,
+                "recommendation": recommendation,
+                "approved": score >= 5.0,
+                "pipeline_version": "v2.0",
+                "execution_stats": result.get("execution_stats", {}),
+                # 传递中间结果
+                "reader_output": result.get("reader_output", {}),
+                "analyst_output": result.get("analyst_output", {}),
+                "critic_output": result.get("critic_output", {}),
+            }
+        else:
+            # Pipeline失败
+            error_info = result.get("error", {})
+            error_msg = error_info.get("message", "Unknown error")
+            console.print(f"  [red]✗ Pipeline failed: {error_msg}[/red]")
 
-        return {
-            "paper": paper.model_dump(),
-            "reader": reader_result,
-            "analyst": analyst_result,
-            "critic": critic_result,
-            "evaluator": evaluator_result,
-            "analysis_mode": analysis_mode,
-            "has_full_text": bool(full_text),
-            "has_pdf": bool(pdf_path),
-            "score": score,
-            "recommendation": recommendation,
-            "approved": score >= 5.0,
-        }
+            return {
+                "paper": paper.model_dump(),
+                "error": error_msg,
+                "analysis_mode": analysis_mode,
+                "has_full_text": bool(full_text),
+                "has_pdf": bool(pdf_path_str),
+                "score": 0.0,
+                "recommendation": "skip",
+                "approved": False,
+                "pipeline_version": "v2.0",
+                "execution_stats": result.get("execution_stats", {}),
+            }
 
     async def generate_report(self, papers, analysis_results=None, report_type="digest"):
         """Generate a report from papers"""

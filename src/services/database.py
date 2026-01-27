@@ -73,12 +73,190 @@ class DatabaseService:
                 )
             """)
 
+            # 精讲报告表 (v2.0)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS lectures (
+                    id TEXT PRIMARY KEY,
+                    paper_id TEXT NOT NULL,
+                    document_id TEXT,
+                    paper_title TEXT NOT NULL,
+                    mode TEXT DEFAULT 'quick',
+                    overview TEXT,  -- JSON object
+                    sections TEXT,  -- JSON array
+                    key_tables TEXT,  -- JSON array of element_ids
+                    key_figures TEXT,  -- JSON array of element_ids
+                    glossary TEXT,  -- JSON array
+                    repro_checklist TEXT,  -- JSON array
+                    summary TEXT,
+                    prerequisites TEXT,  -- JSON array
+                    difficulty_level TEXT DEFAULT 'intermediate',
+                    estimated_reading_time INTEGER DEFAULT 30,
+                    math_detail_enabled INTEGER DEFAULT 0,
+                    status TEXT DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (paper_id) REFERENCES papers(id),
+                    FOREIGN KEY (document_id) REFERENCES documents(document_id)
+                )
+            """)
+
+            # 精讲问答会话表
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS lecture_qa_sessions (
+                    id TEXT PRIMARY KEY,
+                    lecture_id TEXT NOT NULL,
+                    messages TEXT,  -- JSON array
+                    paper_context TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT,
+                    FOREIGN KEY (lecture_id) REFERENCES lectures(id)
+                )
+            """)
+
+            # PDF问答会话表
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS pdf_chat_sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    pdf_path TEXT NOT NULL,
+                    full_text TEXT,
+                    page_count INTEGER DEFAULT 0,
+                    text_length INTEGER DEFAULT 0,
+                    indexed_chunks INTEGER DEFAULT 0,
+                    index_path TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT,
+                    last_message_at TEXT
+                )
+            """)
+
+            # PDF问答消息表
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS pdf_chat_messages (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    ref_chunks TEXT,
+                    timestamp TEXT NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES pdf_chat_sessions(id) ON DELETE CASCADE
+                )
+            """)
+
             # 索引
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_source ON papers(source)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_is_analyzed ON papers(is_analyzed)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_created_at ON papers(created_at DESC)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_recommendation ON papers(recommendation)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_pdf_downloaded ON papers(pdf_downloaded)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_lectures_paper_id ON lectures(paper_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_lectures_status ON lectures(status)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pdf_chat_sessions_created ON pdf_chat_sessions(created_at DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pdf_chat_messages_session ON pdf_chat_messages(session_id, timestamp)")
+
+            # ==================== Module A: 文档契约表 ====================
+            # documents 表 - 存储具体PDF文档版本 (document_id 为主键)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS documents (
+                    document_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,  -- 'paper' 或 'upload'
+                    paper_id TEXT,  -- 可空，论文ID如 'arxiv:2401.12345'
+                    pdf_path TEXT NOT NULL,
+                    pdf_sha256 TEXT NOT NULL,
+                    source_url TEXT,
+                    language TEXT DEFAULT 'en',
+                    created_at TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    parse_status TEXT DEFAULT 'pending',  -- pending/parsing/completed/failed
+                    parse_error TEXT,
+                    element_count INTEGER DEFAULT 0,
+                    page_count INTEGER DEFAULT 0
+                )
+            """)
+
+            # paper_documents 表 - paper_id 与 document_id 的版本映射
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS paper_documents (
+                    paper_id TEXT NOT NULL,
+                    document_id TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (paper_id, document_id),
+                    FOREIGN KEY (document_id) REFERENCES documents(document_id)
+                )
+            """)
+
+            # document_elements 表 - 元素级数据 (page+bbox)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS document_elements (
+                    element_id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL,
+                    type TEXT NOT NULL,  -- paragraph/table/figure/title/heading...
+                    page_index INTEGER NOT NULL,
+                    bbox_json TEXT NOT NULL,  -- JSON: {x0,y0,x1,y1}
+                    text TEXT,
+                    html TEXT,
+                    asset_path TEXT,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    source TEXT DEFAULT 'unknown',  -- pymupdf/unstructured
+                    confidence REAL DEFAULT 1.0,
+                    FOREIGN KEY (document_id) REFERENCES documents(document_id)
+                )
+            """)
+
+            # element_summaries 表 - LLM生成的摘要缓存
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS element_summaries (
+                    element_id TEXT NOT NULL,
+                    summary_type TEXT NOT NULL,  -- table_summary/figure_summary/glossary
+                    content TEXT NOT NULL,
+                    provider TEXT,
+                    model TEXT,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (element_id, summary_type),
+                    FOREIGN KEY (element_id) REFERENCES document_elements(element_id)
+                )
+            """)
+
+            # paper_user_state 表 - 用户状态 (已读/评分/标签/笔记)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS paper_user_state (
+                    paper_id TEXT PRIMARY KEY,
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    user_rating REAL,  -- 0-10
+                    is_favorited INTEGER NOT NULL DEFAULT 0,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    notes TEXT,
+                    last_opened_at TEXT,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+
+            # paper_evaluations 表 - agent评分与评审输出
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS paper_evaluations (
+                    paper_id TEXT PRIMARY KEY,
+                    value_score REAL NOT NULL,  -- 0-100
+                    dimension_scores_json TEXT NOT NULL,  -- JSON: 各维度分数
+                    reasons_json TEXT NOT NULL,  -- JSON: 理由列表
+                    citations_json TEXT NOT NULL DEFAULT '[]',  -- JSON: 引用列表
+                    provider TEXT,
+                    model TEXT,
+                    evaluated_at TEXT NOT NULL
+                )
+            """)
+
+            # Module A 新表索引
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_documents_paper_id ON documents(paper_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_documents_pdf_sha256 ON documents(pdf_sha256)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_documents_parse_status ON documents(parse_status)")
+            cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_kind_sha256 ON documents(kind, pdf_sha256)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_documents_active ON paper_documents(paper_id, is_active)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_document_elements_doc_page ON document_elements(document_id, page_index)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_document_elements_doc_type ON document_elements(document_id, type)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_user_state_is_read ON paper_user_state(is_read)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_user_state_favorited ON paper_user_state(is_favorited)")
 
             conn.commit()
 
@@ -141,6 +319,100 @@ class DatabaseService:
                 return self._row_to_dict(row)
             return None
 
+    def find_paper_by_title(self, title: str, threshold: float = 0.85) -> Optional[dict]:
+        """根据标题查找论文（模糊匹配用于去重）
+
+        Args:
+            title: 论文标题
+            threshold: 相似度阈值 (0-1)
+
+        Returns:
+            匹配的论文数据，如果没有找到则返回None
+        """
+        if not title or len(title) < 10:
+            return None
+
+        # 清理标题用于比较
+        def normalize_title(t: str) -> str:
+            import re
+            t = t.lower().strip()
+            t = re.sub(r'[^\w\s]', ' ', t)  # 移除标点
+            t = re.sub(r'\s+', ' ', t)  # 合并空格
+            return t
+
+        normalized_query = normalize_title(title)
+
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+
+            # 先尝试精确匹配
+            cursor.execute(
+                "SELECT * FROM papers WHERE LOWER(title) = LOWER(?)",
+                (title.strip(),)
+            )
+            row = cursor.fetchone()
+            if row:
+                return self._row_to_dict(row)
+
+            # 模糊匹配：获取所有论文进行比较
+            cursor.execute("SELECT * FROM papers ORDER BY created_at DESC LIMIT 1000")
+            rows = cursor.fetchall()
+
+            for row in rows:
+                row_dict = self._row_to_dict(row)
+                normalized_db_title = normalize_title(row_dict.get('title', ''))
+
+                # 计算相似度（简单的Jaccard相似度）
+                query_words = set(normalized_query.split())
+                db_words = set(normalized_db_title.split())
+
+                if not query_words or not db_words:
+                    continue
+
+                intersection = len(query_words & db_words)
+                union = len(query_words | db_words)
+                similarity = intersection / union if union > 0 else 0
+
+                if similarity >= threshold:
+                    return row_dict
+
+            return None
+
+    def find_paper_by_arxiv_id(self, arxiv_id: str) -> Optional[dict]:
+        """根据arXiv ID查找论文
+
+        Args:
+            arxiv_id: arXiv ID (如 2401.12345)
+
+        Returns:
+            匹配的论文数据
+        """
+        if not arxiv_id:
+            return None
+
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+
+            # 尝试多种ID格式
+            patterns = [
+                arxiv_id,
+                f"arxiv:{arxiv_id}",
+                f"arXiv:{arxiv_id}",
+            ]
+
+            for pattern in patterns:
+                cursor.execute(
+                    "SELECT * FROM papers WHERE id = ? OR id LIKE ?",
+                    (pattern, f"%{arxiv_id}%")
+                )
+                row = cursor.fetchone()
+                if row:
+                    return self._row_to_dict(row)
+
+            return None
+
     def get_papers(self, limit: int = 50, offset: int = 0,
                    filter_type: str = "all",
                    only_unanalyzed: bool = False) -> list[dict]:
@@ -186,6 +458,14 @@ class DatabaseService:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
 
+                # 序列化 analysis，处理 datetime 对象
+                def json_serializer(obj):
+                    if hasattr(obj, 'isoformat'):
+                        return obj.isoformat()
+                    if hasattr(obj, 'value'):  # Enum
+                        return obj.value
+                    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
                 cursor.execute("""
                     UPDATE papers
                     SET is_analyzed = 1,
@@ -196,7 +476,7 @@ class DatabaseService:
                         updated_at = ?
                     WHERE id = ?
                 """, (
-                    json.dumps(analysis, ensure_ascii=False),
+                    json.dumps(analysis, ensure_ascii=False, default=json_serializer),
                     score,
                     recommendation,
                     datetime.now().isoformat(),
@@ -395,6 +675,711 @@ class DatabaseService:
         except Exception as e:
             print(f"Error deleting report: {e}")
             return False
+
+    # ==================== 精讲相关方法 ====================
+
+    def add_lecture(self, lecture_data: dict) -> bool:
+        """添加精讲报告 (v2.0)"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO lectures (
+                        id, paper_id, document_id, paper_title, mode,
+                        overview, sections, key_tables, key_figures,
+                        glossary, repro_checklist, summary, prerequisites,
+                        difficulty_level, estimated_reading_time,
+                        math_detail_enabled, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    lecture_data['id'],
+                    lecture_data['paper_id'],
+                    lecture_data.get('document_id'),
+                    lecture_data['paper_title'],
+                    lecture_data.get('mode', 'quick'),
+                    json.dumps(lecture_data.get('overview'), ensure_ascii=False) if lecture_data.get('overview') else None,
+                    json.dumps(lecture_data.get('sections', []), ensure_ascii=False),
+                    json.dumps(lecture_data.get('key_tables', []), ensure_ascii=False),
+                    json.dumps(lecture_data.get('key_figures', []), ensure_ascii=False),
+                    json.dumps(lecture_data.get('glossary', []), ensure_ascii=False),
+                    json.dumps(lecture_data.get('repro_checklist', []), ensure_ascii=False),
+                    lecture_data.get('summary', ''),
+                    json.dumps(lecture_data.get('prerequisites', []), ensure_ascii=False),
+                    lecture_data.get('difficulty_level', 'intermediate'),
+                    lecture_data.get('estimated_reading_time', 30),
+                    1 if lecture_data.get('math_detail_enabled') else 0,
+                    lecture_data.get('status', 'pending'),
+                    lecture_data.get('created_at', datetime.now().isoformat())
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding lecture: {e}")
+            return False
+
+    def get_lecture(self, lecture_id: str) -> Optional[dict]:
+        """获取精讲报告 (v2.0)"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM lectures WHERE id = ?", (lecture_id,))
+            row = cursor.fetchone()
+            if row:
+                d = dict(row)
+                # 解析 JSON 字段
+                json_fields = ['overview', 'sections', 'key_tables', 'key_figures',
+                               'glossary', 'repro_checklist', 'prerequisites']
+                for field in json_fields:
+                    if d.get(field):
+                        try:
+                            d[field] = json.loads(d[field])
+                        except json.JSONDecodeError:
+                            pass
+                # 转换布尔值
+                d['math_detail_enabled'] = bool(d.get('math_detail_enabled', 0))
+                return d
+            return None
+
+    def get_lectures(self, limit: int = 20, paper_id: str = None) -> list[dict]:
+        """获取精讲列表 (v2.0)"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            if paper_id:
+                cursor.execute("""
+                    SELECT * FROM lectures WHERE paper_id = ?
+                    ORDER BY created_at DESC LIMIT ?
+                """, (paper_id, limit))
+            else:
+                cursor.execute("""
+                    SELECT * FROM lectures ORDER BY created_at DESC LIMIT ?
+                """, (limit,))
+            lectures = []
+            json_fields = ['overview', 'sections', 'key_tables', 'key_figures',
+                           'glossary', 'repro_checklist', 'prerequisites']
+            for row in cursor.fetchall():
+                d = dict(row)
+                for field in json_fields:
+                    if d.get(field):
+                        try:
+                            d[field] = json.loads(d[field])
+                        except json.JSONDecodeError:
+                            pass
+                d['math_detail_enabled'] = bool(d.get('math_detail_enabled', 0))
+                lectures.append(d)
+            return lectures
+
+    def update_lecture(self, lecture_id: str, update_data: dict) -> bool:
+        """更新精讲报告"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                sets = []
+                params = []
+                for key, value in update_data.items():
+                    if key in ('sections', 'prerequisites'):
+                        value = json.dumps(value, ensure_ascii=False)
+                    sets.append(f"{key} = ?")
+                    params.append(value)
+                params.append(lecture_id)
+                cursor.execute(f"UPDATE lectures SET {', '.join(sets)} WHERE id = ?", params)
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating lecture: {e}")
+            return False
+
+    def delete_lecture(self, lecture_id: str) -> bool:
+        """删除精讲报告"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM lectures WHERE id = ?", (lecture_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error deleting lecture: {e}")
+            return False
+
+    def add_qa_session(self, session_data: dict) -> bool:
+        """添加问答会话"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO lecture_qa_sessions (
+                        id, lecture_id, messages, paper_context, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    session_data['id'],
+                    session_data['lecture_id'],
+                    json.dumps(session_data.get('messages', []), ensure_ascii=False),
+                    session_data.get('paper_context', ''),
+                    session_data.get('created_at', datetime.now().isoformat()),
+                    datetime.now().isoformat()
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding QA session: {e}")
+            return False
+
+    def get_qa_session(self, session_id: str) -> Optional[dict]:
+        """获取问答会话"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM lecture_qa_sessions WHERE id = ?", (session_id,))
+            row = cursor.fetchone()
+            if row:
+                d = dict(row)
+                if d.get('messages'):
+                    d['messages'] = json.loads(d['messages'])
+                return d
+            return None
+
+    def update_qa_session(self, session_id: str, messages: list) -> bool:
+        """更新问答会话消息"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    UPDATE lecture_qa_sessions
+                    SET messages = ?, updated_at = ?
+                    WHERE id = ?
+                """, (
+                    json.dumps(messages, ensure_ascii=False),
+                    datetime.now().isoformat(),
+                    session_id
+                ))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating QA session: {e}")
+            return False
+
+    # ==================== PDF Chat 相关方法 ====================
+
+    def add_pdf_chat_session(self, session_data: dict) -> bool:
+        """添加PDF问答会话"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO pdf_chat_sessions (
+                        id, title, filename, pdf_path, full_text,
+                        page_count, text_length, indexed_chunks, index_path,
+                        created_at, updated_at, last_message_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    session_data['id'],
+                    session_data['title'],
+                    session_data['filename'],
+                    session_data['pdf_path'],
+                    session_data.get('full_text', ''),
+                    session_data.get('page_count', 0),
+                    session_data.get('text_length', 0),
+                    session_data.get('indexed_chunks', 0),
+                    session_data.get('index_path'),
+                    session_data.get('created_at', datetime.now().isoformat()),
+                    datetime.now().isoformat(),
+                    None
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding PDF chat session: {e}")
+            return False
+
+    def get_pdf_chat_session(self, session_id: str) -> Optional[dict]:
+        """获取PDF问答会话"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM pdf_chat_sessions WHERE id = ?", (session_id,))
+            row = cursor.fetchone()
+            if row:
+                return dict(row)
+            return None
+
+    def get_pdf_chat_sessions(self, limit: int = 20, offset: int = 0) -> list[dict]:
+        """获取PDF问答会话列表"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT s.*, COUNT(m.id) as message_count
+                FROM pdf_chat_sessions s
+                LEFT JOIN pdf_chat_messages m ON s.id = m.session_id
+                GROUP BY s.id
+                ORDER BY s.created_at DESC
+                LIMIT ? OFFSET ?
+            """, (limit, offset))
+            return [dict(row) for row in cursor.fetchall()]
+
+    def update_pdf_chat_session(self, session_id: str, update_data: dict) -> bool:
+        """更新PDF问答会话"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                sets = []
+                params = []
+                for key, value in update_data.items():
+                    sets.append(f"{key} = ?")
+                    params.append(value)
+                sets.append("updated_at = ?")
+                params.append(datetime.now().isoformat())
+                params.append(session_id)
+                cursor.execute(f"UPDATE pdf_chat_sessions SET {', '.join(sets)} WHERE id = ?", params)
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating PDF chat session: {e}")
+            return False
+
+    def delete_pdf_chat_session(self, session_id: str) -> bool:
+        """删除PDF问答会话（级联删除消息）"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                # 先删除消息
+                cursor.execute("DELETE FROM pdf_chat_messages WHERE session_id = ?", (session_id,))
+                # 再删除会话
+                cursor.execute("DELETE FROM pdf_chat_sessions WHERE id = ?", (session_id,))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error deleting PDF chat session: {e}")
+            return False
+
+    def add_pdf_chat_message(self, message_data: dict) -> bool:
+        """添加PDF问答消息"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO pdf_chat_messages (
+                        id, session_id, role, content, ref_chunks, timestamp
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    message_data['id'],
+                    message_data['session_id'],
+                    message_data['role'],
+                    message_data['content'],
+                    json.dumps(message_data.get('references', []), ensure_ascii=False),
+                    message_data.get('timestamp', datetime.now().isoformat())
+                ))
+                # 更新会话的 last_message_at
+                cursor.execute("""
+                    UPDATE pdf_chat_sessions
+                    SET last_message_at = ?, updated_at = ?
+                    WHERE id = ?
+                """, (
+                    datetime.now().isoformat(),
+                    datetime.now().isoformat(),
+                    message_data['session_id']
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding PDF chat message: {e}")
+            return False
+
+    def get_pdf_chat_messages(self, session_id: str, limit: int = 50, offset: int = 0) -> list[dict]:
+        """获取PDF问答消息列表"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM pdf_chat_messages
+                WHERE session_id = ?
+                ORDER BY timestamp ASC
+                LIMIT ? OFFSET ?
+            """, (session_id, limit, offset))
+            messages = []
+            for row in cursor.fetchall():
+                d = dict(row)
+                if d.get('ref_chunks'):
+                    d['references'] = json.loads(d['ref_chunks'])
+                    del d['ref_chunks']
+                else:
+                    d['references'] = []
+                messages.append(d)
+            return messages
+
+    def get_pdf_chat_message_count(self, session_id: str) -> int:
+        """获取会话消息数量"""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT COUNT(*) FROM pdf_chat_messages WHERE session_id = ?",
+                (session_id,)
+            )
+            return cursor.fetchone()[0]
+
+    def clear_pdf_chat_messages(self, session_id: str) -> bool:
+        """清空会话消息"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM pdf_chat_messages WHERE session_id = ?", (session_id,))
+                cursor.execute("""
+                    UPDATE pdf_chat_sessions
+                    SET last_message_at = NULL, updated_at = ?
+                    WHERE id = ?
+                """, (datetime.now().isoformat(), session_id))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error clearing PDF chat messages: {e}")
+            return False
+
+    # ==================== Module A: 文档契约相关方法 ====================
+
+    def add_document(self, document_data: dict) -> bool:
+        """添加文档记录"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO documents (
+                        document_id, kind, paper_id, pdf_path, pdf_sha256,
+                        source_url, language, created_at, metadata_json,
+                        parse_status, parse_error, element_count, page_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    document_data['document_id'],
+                    document_data['kind'],
+                    document_data.get('paper_id'),
+                    document_data['pdf_path'],
+                    document_data['pdf_sha256'],
+                    document_data.get('source_url'),
+                    document_data.get('language', 'en'),
+                    document_data.get('created_at', datetime.now().isoformat()),
+                    json.dumps(document_data.get('metadata', {}), ensure_ascii=False),
+                    document_data.get('parse_status', 'pending'),
+                    document_data.get('parse_error'),
+                    document_data.get('element_count', 0),
+                    document_data.get('page_count', 0)
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding document: {e}")
+            return False
+
+    def get_document(self, document_id: str) -> Optional[dict]:
+        """获取文档记录"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM documents WHERE document_id = ?", (document_id,))
+            row = cursor.fetchone()
+            if row:
+                d = dict(row)
+                if d.get('metadata_json'):
+                    d['metadata'] = json.loads(d['metadata_json'])
+                return d
+            return None
+
+    def get_document_by_sha256(self, pdf_sha256: str) -> Optional[dict]:
+        """根据PDF哈希获取文档"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM documents WHERE pdf_sha256 = ?", (pdf_sha256,))
+            row = cursor.fetchone()
+            if row:
+                d = dict(row)
+                if d.get('metadata_json'):
+                    d['metadata'] = json.loads(d['metadata_json'])
+                return d
+            return None
+
+    def get_active_document_for_paper(self, paper_id: str) -> Optional[dict]:
+        """获取论文的活跃文档版本"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT d.* FROM documents d
+                JOIN paper_documents pd ON d.document_id = pd.document_id
+                WHERE pd.paper_id = ? AND pd.is_active = 1
+            """, (paper_id,))
+            row = cursor.fetchone()
+            if row:
+                d = dict(row)
+                if d.get('metadata_json'):
+                    d['metadata'] = json.loads(d['metadata_json'])
+                return d
+            return None
+
+    def update_document(self, document_id: str, update_data: dict) -> bool:
+        """更新文档记录"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                sets = []
+                params = []
+                for key, value in update_data.items():
+                    if key == 'metadata':
+                        key = 'metadata_json'
+                        value = json.dumps(value, ensure_ascii=False)
+                    sets.append(f"{key} = ?")
+                    params.append(value)
+                params.append(document_id)
+                cursor.execute(f"UPDATE documents SET {', '.join(sets)} WHERE document_id = ?", params)
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating document: {e}")
+            return False
+
+    def add_paper_document(self, paper_id: str, document_id: str, is_active: bool = True) -> bool:
+        """添加论文-文档映射"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                # 如果设置为活跃，先将其他版本设为非活跃
+                if is_active:
+                    cursor.execute(
+                        "UPDATE paper_documents SET is_active = 0 WHERE paper_id = ?",
+                        (paper_id,)
+                    )
+                cursor.execute("""
+                    INSERT OR REPLACE INTO paper_documents (paper_id, document_id, is_active, created_at)
+                    VALUES (?, ?, ?, ?)
+                """, (paper_id, document_id, 1 if is_active else 0, datetime.now().isoformat()))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding paper_document: {e}")
+            return False
+
+    def add_document_element(self, element_data: dict) -> bool:
+        """添加文档元素"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO document_elements (
+                        element_id, document_id, type, page_index, bbox_json,
+                        text, html, asset_path, metadata_json, created_at, source, confidence
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    element_data['element_id'],
+                    element_data['document_id'],
+                    element_data['type'],
+                    element_data['page_index'],
+                    element_data['bbox_json'],
+                    element_data.get('text'),
+                    element_data.get('html'),
+                    element_data.get('asset_path'),
+                    json.dumps(element_data.get('metadata', {}), ensure_ascii=False),
+                    element_data.get('created_at', datetime.now().isoformat()),
+                    element_data.get('source', 'unknown'),
+                    element_data.get('confidence', 1.0)
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding document element: {e}")
+            return False
+
+    def add_document_elements_batch(self, elements: list[dict]) -> int:
+        """批量添加文档元素"""
+        if not elements:
+            return 0
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.executemany("""
+                    INSERT INTO document_elements (
+                        element_id, document_id, type, page_index, bbox_json,
+                        text, html, asset_path, metadata_json, created_at, source, confidence
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, [
+                    (
+                        e['element_id'],
+                        e['document_id'],
+                        e['type'],
+                        e['page_index'],
+                        e['bbox_json'],
+                        e.get('text'),
+                        e.get('html'),
+                        e.get('asset_path'),
+                        json.dumps(e.get('metadata', {}), ensure_ascii=False),
+                        e.get('created_at', datetime.now().isoformat()),
+                        e.get('source', 'unknown'),
+                        e.get('confidence', 1.0)
+                    )
+                    for e in elements
+                ])
+                conn.commit()
+                return cursor.rowcount
+        except Exception as e:
+            print(f"Error batch adding document elements: {e}")
+            return 0
+
+    def get_document_elements(self, document_id: str, page_index: Optional[int] = None,
+                              element_type: Optional[str] = None) -> list[dict]:
+        """获取文档元素列表"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+
+            query = "SELECT * FROM document_elements WHERE document_id = ?"
+            params = [document_id]
+
+            if page_index is not None:
+                query += " AND page_index = ?"
+                params.append(page_index)
+
+            if element_type:
+                query += " AND type = ?"
+                params.append(element_type)
+
+            query += " ORDER BY page_index, element_id"
+            cursor.execute(query, params)
+
+            elements = []
+            for row in cursor.fetchall():
+                d = dict(row)
+                if d.get('bbox_json'):
+                    d['bbox'] = json.loads(d['bbox_json'])
+                if d.get('metadata_json'):
+                    d['metadata'] = json.loads(d['metadata_json'])
+                elements.append(d)
+            return elements
+
+    def get_element(self, element_id: str) -> Optional[dict]:
+        """获取单个元素"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM document_elements WHERE element_id = ?", (element_id,))
+            row = cursor.fetchone()
+            if row:
+                d = dict(row)
+                if d.get('bbox_json'):
+                    d['bbox'] = json.loads(d['bbox_json'])
+                if d.get('metadata_json'):
+                    d['metadata'] = json.loads(d['metadata_json'])
+                return d
+            return None
+
+    def delete_document_elements(self, document_id: str) -> int:
+        """删除文档的所有元素"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM document_elements WHERE document_id = ?", (document_id,))
+                conn.commit()
+                return cursor.rowcount
+        except Exception as e:
+            print(f"Error deleting document elements: {e}")
+            return 0
+
+    def add_paper_evaluation(self, evaluation_data: dict) -> bool:
+        """添加论文评估结果"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT OR REPLACE INTO paper_evaluations (
+                        paper_id, value_score, dimension_scores_json, reasons_json,
+                        citations_json, provider, model, evaluated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    evaluation_data['paper_id'],
+                    evaluation_data['value_score'],
+                    json.dumps(evaluation_data.get('dimension_scores', {}), ensure_ascii=False),
+                    json.dumps(evaluation_data.get('reasons', []), ensure_ascii=False),
+                    json.dumps(evaluation_data.get('citations', []), ensure_ascii=False),
+                    evaluation_data.get('provider'),
+                    evaluation_data.get('model'),
+                    evaluation_data.get('evaluated_at', datetime.now().isoformat())
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding paper evaluation: {e}")
+            return False
+
+    def get_paper_evaluation(self, paper_id: str) -> Optional[dict]:
+        """获取论文评估结果"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM paper_evaluations WHERE paper_id = ?", (paper_id,))
+            row = cursor.fetchone()
+            if row:
+                d = dict(row)
+                if d.get('dimension_scores_json'):
+                    d['dimension_scores'] = json.loads(d['dimension_scores_json'])
+                if d.get('reasons_json'):
+                    d['reasons'] = json.loads(d['reasons_json'])
+                if d.get('citations_json'):
+                    d['citations'] = json.loads(d['citations_json'])
+                return d
+            return None
+
+    def update_paper_user_state(self, paper_id: str, update_data: dict) -> bool:
+        """更新论文用户状态"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                # 检查是否存在
+                cursor.execute("SELECT 1 FROM paper_user_state WHERE paper_id = ?", (paper_id,))
+                exists = cursor.fetchone() is not None
+
+                if exists:
+                    sets = []
+                    params = []
+                    for key, value in update_data.items():
+                        if key == 'tags':
+                            key = 'tags_json'
+                            value = json.dumps(value, ensure_ascii=False)
+                        sets.append(f"{key} = ?")
+                        params.append(value)
+                    sets.append("updated_at = ?")
+                    params.append(datetime.now().isoformat())
+                    params.append(paper_id)
+                    cursor.execute(f"UPDATE paper_user_state SET {', '.join(sets)} WHERE paper_id = ?", params)
+                else:
+                    cursor.execute("""
+                        INSERT INTO paper_user_state (paper_id, is_read, user_rating, is_favorited, tags_json, notes, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        paper_id,
+                        update_data.get('is_read', 0),
+                        update_data.get('user_rating'),
+                        update_data.get('is_favorited', 0),
+                        json.dumps(update_data.get('tags', []), ensure_ascii=False),
+                        update_data.get('notes'),
+                        datetime.now().isoformat()
+                    ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error updating paper user state: {e}")
+            return False
+
+    def get_paper_user_state(self, paper_id: str) -> Optional[dict]:
+        """获取论文用户状态"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM paper_user_state WHERE paper_id = ?", (paper_id,))
+            row = cursor.fetchone()
+            if row:
+                d = dict(row)
+                if d.get('tags_json'):
+                    d['tags'] = json.loads(d['tags_json'])
+                d['is_read'] = bool(d.get('is_read'))
+                d['is_favorited'] = bool(d.get('is_favorited'))
+                return d
+            return None
 
 
 # 全局数据库实例
