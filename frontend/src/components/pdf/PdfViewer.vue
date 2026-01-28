@@ -1,14 +1,11 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted, nextTick, shallowRef } from 'vue'
 import { getPdfUrl, type SessionDetail } from '@/api/pdfChat'
 import { useGlobalPdfSelection } from '@/composables/usePdfSelection'
 import * as pdfjsLib from 'pdfjs-dist'
 
-// 设置 PDF.js worker
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.mjs',
-  import.meta.url
-).toString()
+// 设置 PDF.js worker - 从 public 目录加载以避免 Vite/ESM 兼容性问题
+pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs'
 
 const props = defineProps<{
   session: SessionDetail
@@ -18,8 +15,8 @@ const emit = defineEmits<{
   (e: 'selection-added'): void
 }>()
 
-// PDF.js 相关
-const pdfDoc = ref<pdfjsLib.PDFDocumentProxy | null>(null)
+// PDF.js 相关 - 使用 shallowRef 避免 Vue Proxy 包装（私有字段不兼容 Proxy）
+const pdfDoc = shallowRef<pdfjsLib.PDFDocumentProxy | null>(null)
 const containerRef = ref<HTMLDivElement | null>(null)
 const pagesContainerRef = ref<HTMLDivElement | null>(null)
 
@@ -148,13 +145,13 @@ async function renderPage(pageNum: number) {
 
     pageContainer.appendChild(canvas)
 
-    // 创建文本层
+    // 创建文本层 (PDF.js 4.x API)
     const textLayerDiv = document.createElement('div')
     textLayerDiv.className = 'text-layer'
 
     const textContent = await page.getTextContent()
 
-    // 使用 PDF.js 的 TextLayer
+    // 使用 PDF.js 4.x 的 TextLayer
     const textLayer = new pdfjsLib.TextLayer({
       textContentSource: textContent,
       container: textLayerDiv,

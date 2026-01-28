@@ -9,6 +9,12 @@ export default defineConfig({
       '@': resolve(__dirname, 'src'),
     },
   },
+  optimizeDeps: {
+    exclude: ['pdfjs-dist'],
+  },
+  build: {
+    target: 'esnext',
+  },
   server: {
     port: 5000,
     proxy: {
