@@ -1,64 +1,67 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import type { RouteRecordRaw } from 'vue-router'
+
+const routes: RouteRecordRaw[] = [
+  {
+    path: '/',
+    name: 'dashboard',
+    component: () => import('@/views/DashboardView.vue'),
+  },
+  {
+    path: '/library',
+    name: 'library',
+    component: () => import('@/views/LibraryView.vue'),
+  },
+  {
+    path: '/reader/:paperId',
+    name: 'reader',
+    component: () => import('@/views/ReaderView.vue'),
+  },
+  {
+    path: '/analysis/:paperId',
+    name: 'analysis',
+    component: () => import('@/views/AnalysisView.vue'),
+  },
+  {
+    path: '/pdf-reader',
+    name: 'pdfReader',
+    component: () => import('@/views/PdfReaderView.vue'),
+  },
+  {
+    path: '/pdf-reader/:sessionId',
+    name: 'pdfSession',
+    component: () => import('@/views/PdfReaderView.vue'),
+  },
+  {
+    path: '/agents',
+    name: 'agents',
+    component: () => import('@/views/AgentsView.vue'),
+  },
+  {
+    path: '/mcp',
+    name: 'mcp',
+    component: () => import('@/views/McpView.vue'),
+  },
+  {
+    path: '/skills',
+    name: 'skills',
+    component: () => import('@/views/SkillsView.vue'),
+  },
+  {
+    path: '/scheduler',
+    name: 'scheduler',
+    component: () => import('@/views/SchedulerView.vue'),
+  },
+  {
+    path: '/settings',
+    name: 'settings',
+    component: () => import('@/views/SettingsView.vue'),
+  },
+]
 
 const router = createRouter({
   history: createWebHistory(),
-  routes: [
-    {
-      path: '/',
-      name: 'Dashboard',
-      component: () => import('@/views/DashboardView.vue'),
-    },
-    {
-      path: '/library',
-      name: 'Library',
-      component: () => import('@/views/LibraryView.vue'),
-    },
-    {
-      path: '/pdf-reader',
-      name: 'PdfReader',
-      component: () => import('@/views/PdfReaderView.vue'),
-    },
-    {
-      path: '/pdf-reader/:sessionId',
-      name: 'PdfSession',
-      component: () => import('@/views/PdfReaderView.vue'),
-    },
-    {
-      path: '/agents',
-      name: 'Agents',
-      component: () => import('@/views/AgentsView.vue'),
-    },
-    {
-      path: '/mcp',
-      name: 'Mcp',
-      component: () => import('@/views/McpView.vue'),
-    },
-    {
-      path: '/skills',
-      name: 'Skills',
-      component: () => import('@/views/SkillsView.vue'),
-    },
-    {
-      path: '/scheduler',
-      name: 'Scheduler',
-      component: () => import('@/views/SchedulerView.vue'),
-    },
-    {
-      path: '/settings',
-      name: 'Settings',
-      component: () => import('@/views/SettingsView.vue'),
-    },
-    {
-      path: '/analysis/:paperId',
-      name: 'Analysis',
-      component: () => import('@/views/AnalysisView.vue'),
-    },
-    {
-      path: '/reader',
-      name: 'Reader',
-      component: () => import('@/views/ReaderView.vue'),
-    },
-  ],
+  routes,
 })
 
 export default router
