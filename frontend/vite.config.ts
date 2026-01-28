@@ -12,9 +12,6 @@ export default defineConfig({
   optimizeDeps: {
     exclude: ['pdfjs-dist'],
   },
-  build: {
-    target: 'esnext',
-  },
   server: {
     port: 5000,
     proxy: {

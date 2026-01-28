@@ -71,11 +71,13 @@ function handleError() {
   position: relative;
   overflow: hidden;
   background: var(--bg-main);
+  display: flex;
+  flex-direction: column;
 }
 
 .pdf-iframe {
+  flex: 1;
   width: 100%;
-  height: calc(100% - 28px);
   border: none;
   background: white;
 }
@@ -94,17 +96,13 @@ function handleError() {
 
 /* Info Bar */
 .pdf-info-bar {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  height: 28px;
-  background: var(--bg-panel);
-  border-top: var(--border-base);
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 0 12px;
+  height: 28px;
+  background: var(--bg-panel);
+  border-top: var(--border-base);
   font-size: 0.7rem;
 }
 
