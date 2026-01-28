@@ -13,7 +13,9 @@
     "vue-router": "^4.5.0",
     "pinia": "^2.3.0",
     "axios": "^1.7.9",
-    "pdfjs-dist": "4.4.168"
+    "pdfjs-dist": "4.4.168",
+    "marked": "^12.0.0",
+    "highlight.js": "^11.9.0"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.1",
