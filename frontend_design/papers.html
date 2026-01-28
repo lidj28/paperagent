@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PAPER_NET // LIBRARY</title>
+    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20,400,0,0" />
+</head>
+
+<body>
+
+    <div class="app-shell">
+
+        <!-- HEADER -->
+        <header class="top-bar">
+            <!-- Brand -->
+            <div style="display: flex; align-items: center; gap: 15px;">
+                <span class="material-symbols-outlined text-cyan" style="font-size: 28px;">menu_book</span>
+                <div>
+                    <div style="font-family: var(--font-head); font-weight: 700; font-size: 1.2rem; line-height: 1;">
+                        PAPER_NET</div>
+                    <div style="font-size: 0.7rem; color: var(--c-text-muted); letter-spacing: 2px;">SECURE ARCHIVE
+                    </div>
+                </div>
+            </div>
+
+            <!-- Controls -->
+            <div style="display: flex; align-items: center; gap: 20px;">
+                <button class="theme-switch" id="themeBtn" aria-label="Toggle Theme">
+                    <span class="material-symbols-outlined">light_mode</span>
+                </button>
+                <div style="width: 1px; height: 20px; background: var(--border-base);"></div>
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <button class="btn-cyber" style="padding: 6px 16px; font-size: 0.8rem;">+ UPLOAD</button>
+                </div>
+            </div>
+        </header>
+
+        <!-- SIDEBAR -->
+        <aside class="sidebar">
+            <a href="index.html" class="nav-btn">
+                <span class="material-symbols-outlined">dashboard</span>
+                DASHBOARD
+            </a>
+            <button class="nav-btn active">
+                <span class="material-symbols-outlined">library_books</span>
+                LIBRARY
+            </button>
+            <button class="nav-btn">
+                <span class="material-symbols-outlined">bookmark</span>
+                SAVED
+            </button>
+            <button class="nav-btn">
+                <span class="material-symbols-outlined">analytics</span>
+                ANALYSIS
+            </button>
+        </aside>
+
+        <!-- MAIN LIBRARY VIEW -->
+        <main class="main-view">
+
+            <div style="display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 20px;">
+                <div>
+                    <h2 style="font-size: 1.8rem; margin-bottom: 5px;">FULL REPOSITORY</h2>
+                    <div style="color: var(--c-text-muted); font-size: 0.9rem;">Index contains 1,240 decrypted files
+                    </div>
+                </div>
+                <div style="display: flex; gap: 10px;">
+                    <div style="position: relative;">
+                        <input type="text" placeholder="SEARCH ARCHIVE..."
+                            style="background: transparent; border: var(--border-base); color: var(--c-text-main); padding: 8px 16px 8px 35px; width: 250px; font-family: var(--font-head); font-weight: 600;">
+                        <span class="material-symbols-outlined"
+                            style="position: absolute; left: 10px; top: 50%; transform: translateY(-50%); font-size: 16px; color: var(--c-text-muted);">search</span>
+                    </div>
+                    <button class="btn-cyber" style="padding: 8px 16px; font-size: 0.8rem;">FILTER</button>
+                </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 20px;">
+
+                <!-- PAPER CARD 1 -->
+                <div class="hud-card">
+                    <div style="display: flex; justify-content: space-between; margin-bottom: 15px;">
+                        <span class="text-cyan" style="font-size: 0.75rem; font-weight: 600;">AI / LLM</span>
+                        <span class="material-symbols-outlined"
+                            style="font-size: 18px; color: var(--c-text-muted);">more_vert</span>
+                    </div>
+                    <h3
+                        style="font-family: var(--font-serif); font-weight: 700; font-size: 1.1rem; line-height: 1.4; margin-bottom: 10px; text-transform: none;">
+                        Generative Agents: Interactive Simulacra of Human Behavior
+                    </h3>
+                    <div style="font-size: 0.85rem; color: var(--c-text-muted); margin-bottom: 20px;">
+                        Park et al., 2023
+                    </div>
+                    <div style="display: flex; gap: 10px;">
+                        <a href="detail.html" class="btn-cyber"
+                            style="flex: 1; padding: 6px; text-decoration: none; text-align: center; display: block;">READ</a>
+                        <button class="btn-cyber" style="padding: 6px 12px;"><span class="material-symbols-outlined"
+                                style="font-size: 16px;">download</span></button>
+                    </div>
+                </div>
+
+                <!-- PAPER CARD 2 -->
+                <div class="hud-card">
+                    <div style="display: flex; justify-content: space-between; margin-bottom: 15px;">
+                        <span class="text-green" style="font-size: 0.75rem; font-weight: 600;">SYSTEMS</span>
+                        <span class="material-symbols-outlined"
+                            style="font-size: 18px; color: var(--c-text-muted);">more_vert</span>
+                    </div>
+                    <h3
+                        style="font-family: var(--font-serif); font-weight: 700; font-size: 1.1rem; line-height: 1.4; margin-bottom: 10px; text-transform: none;">
+                        Attention Is All You Need
+                    </h3>
+                    <div style="font-size: 0.85rem; color: var(--c-text-muted); margin-bottom: 20px;">
+                        Vaswani et al., 2017
+                    </div>
+                    <div style="display: flex; gap: 10px;">
+                        <a href="detail.html" class="btn-cyber"
+                            style="flex: 1; padding: 6px; text-decoration: none; text-align: center; display: block;">READ</a>
+                        <button class="btn-cyber" style="padding: 6px 12px;"><span class="material-symbols-outlined"
+                                style="font-size: 16px;">download</span></button>
+                    </div>
+                </div>
+
+                <!-- PAPER CARD 3 -->
+                <div class="hud-card">
+                    <div style="display: flex; justify-content: space-between; margin-bottom: 15px;">
+                        <span class="text-red" style="font-size: 0.75rem; font-weight: 600;">SECURITY</span>
+                        <span class="material-symbols-outlined"
+                            style="font-size: 18px; color: var(--c-text-muted);">more_vert</span>
+                    </div>
+                    <h3
+                        style="font-family: var(--font-serif); font-weight: 700; font-size: 1.1rem; line-height: 1.4; margin-bottom: 10px; text-transform: none;">
+                        Adversarial Attacks on LLMs
+                    </h3>
+                    <div style="font-size: 0.85rem; color: var(--c-text-muted); margin-bottom: 20px;">
+                        Zou et al., 2023
+                    </div>
+                    <div style="display: flex; gap: 10px;">
+                        <a href="detail.html" class="btn-cyber"
+                            style="flex: 1; padding: 6px; text-decoration: none; text-align: center; display: block;">READ</a>
+                        <button class="btn-cyber" style="padding: 6px 12px;"><span class="material-symbols-outlined"
+                                style="font-size: 16px;">download</span></button>
+                    </div>
+                </div>
+
+                <!-- PAPER CARD 4 -->
+                <div class="hud-card">
+                    <div style="display: flex; justify-content: space-between; margin-bottom: 15px;">
+                        <span class="text-cyan" style="font-size: 0.75rem; font-weight: 600;">AI / VISION</span>
+                        <span class="material-symbols-outlined"
+                            style="font-size: 18px; color: var(--c-text-muted);">more_vert</span>
+                    </div>
+                    <h3
+                        style="font-family: var(--font-serif); font-weight: 700; font-size: 1.1rem; line-height: 1.4; margin-bottom: 10px; text-transform: none;">
+                        NeRF: Representing Scenes as Neural Radiance Fields for View Synthesis
+                    </h3>
+                    <div style="font-size: 0.85rem; color: var(--c-text-muted); margin-bottom: 20px;">
+                        Mildenhall et al., 2020
+                    </div>
+                    <div style="display: flex; gap: 10px;">
+                        <a href="detail.html" class="btn-cyber"
+                            style="flex: 1; padding: 6px; text-decoration: none; text-align: center; display: block;">READ</a>
+                        <button class="btn-cyber" style="padding: 6px 12px;"><span class="material-symbols-outlined"
+                                style="font-size: 16px;">download</span></button>
+                    </div>
+                </div>
+
+            </div>
+        </main>
+    </div>
+
+    <!-- SCRIPT -->
+    <script>
+        const themeBtn = document.getElementById('themeBtn');
+        const icon = themeBtn.querySelector('span');
+
+        // Init Theme
+        const savedTheme = localStorage.getItem('theme') || 'dark'; // Default to Cyber Dark
+        document.documentElement.setAttribute('data-theme', savedTheme);
+        updateIcon(savedTheme);
+
+        function updateIcon(theme) {
+            icon.textContent = theme === 'dark' ? 'light_mode' : 'dark_mode';
+        }
+
+        themeBtn.addEventListener('click', () => {
+            const current = document.documentElement.getAttribute('data-theme');
+            const next = current === 'dark' ? 'light' : 'dark';
+
+            document.documentElement.setAttribute('data-theme', next);
+            localStorage.setItem('theme', next);
+            updateIcon(next);
+        });
+    </script>
+</body>
+
+</html>

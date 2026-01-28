@@ -1,0 +1,254 @@
+/* PaperAgent READER SYSTEM v6.0 */
+/* THEME: TACTICAL | DUAL MODE (Light/Dark) */
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Merriweather:ital,wght@0,300;0,400;0,700;1,400&family=Rajdhani:wght@500;600;700&display=swap');
+
+:root {
+    /* --- CONSTANTS --- */
+    --font-head: "Rajdhani", sans-serif;
+    --font-body: "Inter", sans-serif;
+    --font-serif: "Merriweather", serif;
+
+    --radius-cut: 15px;
+    /* Size of the angled cut */
+    --blur-val: 12px;
+
+    /* --- THEME VARIABLES (DEFAULT: DARK/CYBER) --- */
+    --bg-main: #0B0E14;
+    /* Deep Navy */
+    --bg-panel: rgba(20, 26, 35, 0.7);
+    --bg-panel-hover: rgba(30, 40, 50, 0.85);
+
+    --c-primary: #00F2FF;
+    /* Cyan */
+    --c-primary-dim: rgba(0, 242, 255, 0.15);
+    --c-secondary: #00FF9D;
+    /* Green */
+    --c-alert: #FF3E3E;
+    /* Red */
+
+    --c-text-main: #FFFFFF;
+    --c-text-muted: #94A3B8;
+
+    --border-base: 1px solid rgba(255, 255, 255, 0.1);
+    --border-accent: 1px solid rgba(0, 242, 255, 0.4);
+
+    --grid-opacity: 1;
+}
+
+/* --- LIGHT THEME (PAPER TECH) --- */
+[data-theme="light"] {
+    --bg-main: #F3F4F6;
+    /* Light Grey Vellum */
+    --bg-panel: rgba(255, 255, 255, 0.85);
+    /* Frost White */
+    --bg-panel-hover: #FFFFFF;
+
+    --c-primary: #006064;
+    /* Deep Teal/Cyan (Readable on white) */
+    --c-primary-dim: rgba(0, 96, 100, 0.08);
+    --c-secondary: #00897B;
+    /* Teal Green */
+    --c-alert: #D32F2F;
+    /* Crimson */
+
+    --c-text-main: #111827;
+    /* Ink Black */
+    --c-text-muted: #4B5563;
+    /* Slate */
+
+    --border-base: 1px solid rgba(0, 0, 0, 0.08);
+    --border-accent: 1px solid rgba(0, 96, 100, 0.3);
+
+    --grid-opacity: 0.4;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    background-color: var(--bg-main);
+    color: var(--c-text-main);
+    font-family: var(--font-body);
+    height: 100vh;
+    overflow: hidden;
+    transition: background-color 0.3s, color 0.3s;
+
+    /* Technical Grid Overlay */
+    background-image:
+        linear-gradient(rgba(0, 242, 255, 0.03) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0, 242, 255, 0.03) 1px, transparent 1px);
+    background-size: 40px 40px;
+}
+
+[data-theme="light"] body {
+    background-image:
+        linear-gradient(rgba(0, 0, 0, 0.03) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0, 0, 0, 0.03) 1px, transparent 1px);
+}
+
+/* --- TYPOGRAPHY --- */
+h1,
+h2,
+h3,
+h4 {
+    font-family: var(--font-head);
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    margin: 0;
+}
+
+.text-cyan {
+    color: var(--c-primary);
+}
+
+.text-green {
+    color: var(--c-secondary);
+}
+
+.text-red {
+    color: var(--c-alert);
+}
+
+/* --- COMPONENT LAYOUT --- */
+.app-shell {
+    display: grid;
+    grid-template-columns: 260px 1fr;
+    grid-template-rows: 64px 1fr;
+    height: 100vh;
+    gap: 16px;
+    padding: 16px;
+}
+
+/* Header */
+.top-bar {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 24px;
+    background: var(--bg-panel);
+    backdrop-filter: blur(var(--blur-val));
+    border-bottom: var(--border-base);
+    /* Subtle Cut */
+    clip-path: polygon(0 0, 100% 0, 100% 70%, calc(100% - 15px) 100%, 15px 100%, 0 70%);
+}
+
+/* Sidebar */
+.sidebar {
+    grid-row: 2;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+/* HUD / Paper Cards */
+.hud-card {
+    background: var(--bg-panel);
+    backdrop-filter: blur(var(--blur-val));
+    border: var(--border-base);
+    padding: 24px;
+    position: relative;
+    clip-path: polygon(var(--radius-cut) 0, 100% 0,
+            100% calc(100% - var(--radius-cut)), calc(100% - var(--radius-cut)) 100%,
+            0 100%, 0 var(--radius-cut));
+    transition: transform 0.2s, background 0.2s, box-shadow 0.2s;
+    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.02);
+}
+
+.hud-card:hover {
+    background: var(--bg-panel-hover);
+    border-color: var(--c-primary);
+    box-shadow: 0 10px 20px rgba(0, 0, 0, 0.05);
+}
+
+/* Buttons */
+.btn-cyber {
+    background: transparent;
+    border: 1px solid var(--c-primary);
+    color: var(--c-primary);
+    padding: 10px 24px;
+    font-family: var(--font-head);
+    font-weight: 600;
+    cursor: pointer;
+    text-transform: uppercase;
+    transition: all 0.2s;
+    /* Pill shape in Light mode, Cut shape in Dark mode? 
+       Let's stick to Cut shape for consistency but make it cleaner */
+    clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
+}
+
+.btn-cyber:hover {
+    background: var(--c-primary);
+    color: var(--bg-main);
+    /* Invert text on hover */
+    box-shadow: 0 0 15px var(--c-primary-dim);
+}
+
+/* Theme Toggle Button */
+.theme-switch {
+    background: transparent;
+    border: none;
+    color: var(--c-text-muted);
+    cursor: pointer;
+    padding: 8px;
+    border-radius: 50%;
+    transition: all 0.2s;
+}
+
+.theme-switch:hover {
+    color: var(--c-text-main);
+    background: var(--c-primary-dim);
+}
+
+/* Nav Links */
+.nav-btn {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 16px;
+    color: var(--c-text-muted);
+    background: transparent;
+    border: none;
+    font-family: var(--font-head);
+    font-size: 1rem;
+    cursor: pointer;
+    border-left: 2px solid transparent;
+    transition: all 0.2s;
+}
+
+.nav-btn:hover,
+.nav-btn.active {
+    color: var(--c-primary);
+    background: var(--c-primary-dim);
+    border-left-color: var(--c-primary);
+}
+
+/* Main Content */
+.main-view {
+    grid-column: 2;
+    grid-row: 2;
+    overflow-y: auto;
+    padding-right: 8px;
+}
+
+/* Custom Scrollbar - Themed */
+::-webkit-scrollbar {
+    width: 6px;
+}
+
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+    background: rgba(128, 128, 128, 0.3);
+    border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: var(--c-primary);
+}
