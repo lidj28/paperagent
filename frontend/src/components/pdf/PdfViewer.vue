@@ -123,24 +123,28 @@ async function renderPage(pageNum: number) {
 
     // 清空并重新渲染
     pageContainer.innerHTML = ''
+
+    // 高 DPI 支持
+    const outputScale = window.devicePixelRatio || 1
+    const scaledViewport = page.getViewport({ scale: scale * outputScale })
+
     pageContainer.style.width = `${viewport.width}px`
     pageContainer.style.height = `${viewport.height}px`
 
-    // 创建 canvas
+    // 创建 canvas - 使用高分辨率渲染
     const canvas = document.createElement('canvas')
     canvas.className = 'pdf-canvas'
-    canvas.width = viewport.width * window.devicePixelRatio
-    canvas.height = viewport.height * window.devicePixelRatio
+    canvas.width = scaledViewport.width
+    canvas.height = scaledViewport.height
     canvas.style.width = `${viewport.width}px`
     canvas.style.height = `${viewport.height}px`
 
     const context = canvas.getContext('2d')!
-    context.scale(window.devicePixelRatio, window.devicePixelRatio)
 
-    // 渲染 PDF 页面到 canvas
+    // 渲染 PDF 页面到 canvas（使用高分辨率 viewport）
     await page.render({
       canvasContext: context,
-      viewport,
+      viewport: scaledViewport,
     }).promise
 
     pageContainer.appendChild(canvas)
