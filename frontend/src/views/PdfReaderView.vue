@@ -25,6 +25,9 @@ const currentSessionId = computed(() => route.params.sessionId as string | undef
 const uploading = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 
+// Drag and drop state
+const isDragOver = ref(false)
+
 // Load sessions on mount
 onMounted(async () => {
   await loadSessions()
@@ -85,6 +88,16 @@ async function handleFileUpload(event: Event) {
   const file = input.files?.[0]
   if (!file) return
 
+  await processUpload(file)
+  input.value = ''
+}
+
+async function processUpload(file: File) {
+  if (!file.name.toLowerCase().endsWith('.pdf')) {
+    error.value = 'Please upload a PDF file'
+    return
+  }
+
   uploading.value = true
   try {
     const result = await uploadPdf(file)
@@ -94,7 +107,27 @@ async function handleFileUpload(event: Event) {
     error.value = e instanceof Error ? e.message : 'Upload failed'
   } finally {
     uploading.value = false
-    input.value = ''
+  }
+}
+
+// Drag and drop handlers
+function handleDragOver(e: DragEvent) {
+  e.preventDefault()
+  isDragOver.value = true
+}
+
+function handleDragLeave(e: DragEvent) {
+  e.preventDefault()
+  isDragOver.value = false
+}
+
+async function handleDrop(e: DragEvent) {
+  e.preventDefault()
+  isDragOver.value = false
+
+  const files = e.dataTransfer?.files
+  if (files && files.length > 0) {
+    await processUpload(files[0])
   }
 }
 
@@ -107,8 +140,14 @@ function handleSessionDeleted(sessionId: string) {
 </script>
 
 <template>
-  <div class="pdf-reader-layout" :class="{ 'panel-open': isPanelOpen }">
-    <!-- Icon Sidebar (VSCode style) -->
+  <div
+    class="pdf-reader-layout"
+    :class="{ 'panel-open': isPanelOpen, 'drag-over': isDragOver }"
+    @dragover="handleDragOver"
+    @dragleave="handleDragLeave"
+    @drop="handleDrop"
+  >
+    <!-- Icon Sidebar (always visible) -->
     <div class="icon-sidebar">
       <button
         class="icon-btn"
@@ -151,6 +190,12 @@ function handleSessionDeleted(sessionId: string) {
 
     <!-- Main PDF Viewer Area -->
     <div class="pdf-viewer-area">
+      <!-- Drag overlay -->
+      <div v-if="isDragOver" class="drag-overlay">
+        <span class="material-symbols-outlined text-cyan" style="font-size: 64px;">upload_file</span>
+        <p style="margin-top: 16px; font-size: 1.2rem;">Drop PDF here</p>
+      </div>
+
       <!-- Loading State -->
       <div v-if="loading" class="center-message">
         <span class="material-symbols-outlined spinning text-cyan" style="font-size: 48px;">sync</span>
@@ -161,7 +206,7 @@ function handleSessionDeleted(sessionId: string) {
       <div v-else-if="!currentSession" class="center-message">
         <span class="material-symbols-outlined text-muted" style="font-size: 64px;">picture_as_pdf</span>
         <h2 style="margin-top: 16px;">PDF Reader</h2>
-        <p class="text-muted" style="margin-bottom: 20px;">Select a session or upload a new PDF</p>
+        <p class="text-muted" style="margin-bottom: 20px;">Drag & drop a PDF or click to upload</p>
         <button class="btn-cyber" @click="triggerUpload">
           <span class="material-symbols-outlined">upload_file</span>
           UPLOAD PDF
@@ -215,15 +260,19 @@ function handleSessionDeleted(sessionId: string) {
 .pdf-reader-layout {
   display: grid;
   grid-template-columns: 40px 1fr 0;
-  height: calc(100vh - 48px);
+  /* Fill parent container and negate main-view padding */
+  height: calc(100% + 32px);
+  width: calc(100% + 32px);
+  margin: -16px;
   transition: grid-template-columns 0.2s ease;
+  position: relative;
 }
 
 .pdf-reader-layout.panel-open {
   grid-template-columns: 40px 1fr 300px;
 }
 
-/* Icon Sidebar */
+/* Icon Sidebar - always visible */
 .icon-sidebar {
   background: var(--bg-panel);
   border-right: var(--border-base);
@@ -290,6 +339,24 @@ function handleSessionDeleted(sessionId: string) {
   align-items: center;
   justify-content: center;
   text-align: center;
+}
+
+/* Drag overlay */
+.drag-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 242, 255, 0.1);
+  border: 3px dashed var(--c-primary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  pointer-events: none;
+}
+
+.pdf-reader-layout.drag-over .pdf-viewer-area {
+  border: 3px dashed var(--c-primary);
 }
 
 /* Side Panel */
