@@ -13,6 +13,7 @@ import PanelContainer from '@/components/pdf-chat/layout/PanelContainer.vue'
 import PdfViewer from '@/components/pdf/PdfViewer.vue'
 import ChatPanel from '@/components/pdf/ChatPanel.vue'
 import SessionListEnhanced from '@/components/pdf-chat/session/SessionListEnhanced.vue'
+import PromptTemplatePanel from '@/components/pdf-chat/chat/PromptTemplatePanel.vue'
 
 import { useLayoutStore, type SidePanel } from '@/stores/pdfChatLayout'
 import { getSessions, getSession, uploadPdf, renameSession, type SessionInfo, type SessionDetail } from '@/api/pdfChat'
@@ -209,6 +210,13 @@ function handleQuickAction(_type: string, prompt?: string) {
   layout.sidePanel = 'chat'
   pendingPrompt.value = prompt
 }
+
+// ── Prompt Template Selection ───────────────────────────────────────────────
+function handlePromptTemplateUse(prompt: string) {
+  if (!currentSession.value) return
+  layout.sidePanel = 'chat'
+  pendingPrompt.value = prompt
+}
 </script>
 
 <template>
@@ -352,12 +360,11 @@ function handleQuickAction(_type: string, prompt?: string) {
               <p class="text-muted" style="font-size: 0.8rem;">Coming soon</p>
             </div>
 
-            <!-- Prompts Panel (placeholder) -->
-            <div v-else-if="layout.sidePanel === 'prompts'" class="placeholder-panel">
-              <span class="material-symbols-outlined" style="font-size: 40px; opacity: 0.3;">auto_fix_high</span>
-              <p class="text-muted">Prompt Templates</p>
-              <p class="text-muted" style="font-size: 0.8rem;">Coming soon</p>
-            </div>
+            <!-- Prompts Panel -->
+            <PromptTemplatePanel
+              v-else-if="layout.sidePanel === 'prompts'"
+              @use="handlePromptTemplateUse"
+            />
           </PanelContainer>
         </template>
       </SplitPane>
