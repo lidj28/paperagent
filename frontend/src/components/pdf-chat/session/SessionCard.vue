@@ -16,6 +16,7 @@ defineProps<{
 const emit = defineEmits<{
   (e: 'click'): void
   (e: 'contextmenu', event: MouseEvent): void
+  (e: 'delete'): void
   (e: 'update:renameValue', value: string): void
   (e: 'finishRename'): void
   (e: 'cancelRename'): void
@@ -40,6 +41,11 @@ function handleKeydown(e: KeyboardEvent) {
 function handleInput(e: Event) {
   const target = e.target as HTMLInputElement
   emit('update:renameValue', target.value)
+}
+
+function handleDelete(e: MouseEvent) {
+  e.stopPropagation()
+  emit('delete')
 }
 </script>
 
@@ -66,15 +72,21 @@ function handleInput(e: Event) {
       />
       <div v-else class="card-title">{{ session.title }}</div>
       <div class="card-meta">
-        <span>{{ session.page_count }}p</span>
-        <span class="dot">·</span>
-        <span>{{ session.message_count }}msg</span>
-        <span class="dot">·</span>
         <span>{{ formatDate(session.created_at) }}</span>
       </div>
     </div>
-    <div v-if="isPinned" class="pin-indicator">
-      <span class="material-symbols-outlined">push_pin</span>
+    <!-- 右侧操作区 -->
+    <div class="card-actions">
+      <div v-if="isPinned" class="pin-indicator">
+        <span class="material-symbols-outlined">push_pin</span>
+      </div>
+      <button
+        class="delete-btn"
+        title="Delete"
+        @click="handleDelete"
+      >
+        <span class="material-symbols-outlined">close</span>
+      </button>
     </div>
   </div>
 </template>
@@ -157,16 +169,17 @@ function handleInput(e: Event) {
 }
 
 .card-meta {
-  display: flex;
-  align-items: center;
-  gap: 4px;
   font-size: 0.7rem;
   color: var(--c-text-muted, #6b7280);
   margin-top: 2px;
 }
 
-.card-meta .dot {
-  opacity: 0.5;
+/* 右侧操作区 */
+.card-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .pin-indicator {
@@ -175,5 +188,33 @@ function handleInput(e: Event) {
 
 .pin-indicator .material-symbols-outlined {
   font-size: 14px;
+}
+
+.delete-btn {
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--c-text-muted, #6b7280);
+  cursor: pointer;
+  border-radius: 4px;
+  opacity: 0;
+  transition: all 0.12s ease;
+}
+
+.session-card:hover .delete-btn {
+  opacity: 1;
+}
+
+.delete-btn:hover {
+  background: rgba(255, 62, 62, 0.15);
+  color: var(--c-alert, #ff3e3e);
+}
+
+.delete-btn .material-symbols-outlined {
+  font-size: 16px;
 }
 </style>
