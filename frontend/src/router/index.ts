@@ -25,12 +25,12 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/pdf-reader',
     name: 'pdfReader',
-    component: () => import('@/views/PdfReaderView.vue'),
+    component: () => import('@/views/PdfChatView.vue'),
   },
   {
     path: '/pdf-reader/:sessionId',
     name: 'pdfSession',
-    component: () => import('@/views/PdfReaderView.vue'),
+    component: () => import('@/views/PdfChatView.vue'),
   },
   {
     path: '/agents',

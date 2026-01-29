@@ -1,0 +1,581 @@
+<script setup lang="ts">
+/**
+ * PdfChatView - PDF Chat 主视图
+ *
+ * VSCode 风格布局：ActivityBar + SplitPane(PDF Viewer | Side Panel)
+ */
+import { ref, computed, onMounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+
+import ActivityBar, { type ActivityItem } from '@/components/pdf-chat/layout/ActivityBar.vue'
+import SplitPane from '@/components/pdf-chat/layout/SplitPane.vue'
+import PanelContainer from '@/components/pdf-chat/layout/PanelContainer.vue'
+import PdfViewer from '@/components/pdf/PdfViewer.vue'
+import ChatPanel from '@/components/pdf/ChatPanel.vue'
+import SessionList from '@/components/pdf/SessionList.vue'
+
+import { useLayoutStore, type SidePanel } from '@/stores/pdfChatLayout'
+import { getSessions, getSession, uploadPdf, type SessionInfo, type SessionDetail } from '@/api/pdfChat'
+
+const route = useRoute()
+const router = useRouter()
+const layout = useLayoutStore()
+
+// ── Data ────────────────────────────────────────────────────────────────────
+const loading = ref(true)
+const error = ref<string | null>(null)
+const sessions = ref<SessionInfo[]>([])
+const currentSession = ref<SessionDetail | null>(null)
+const currentSessionId = computed(() => route.params.sessionId as string | undefined)
+
+const uploading = ref(false)
+const isDragOver = ref(false)
+const fileInput = ref<HTMLInputElement | null>(null)
+
+// ── Activity Bar Items ──────────────────────────────────────────────────────
+const activityItems = computed<ActivityItem[]>(() => [
+  { id: 'sessions', icon: 'folder_open', label: 'Sessions', badge: sessions.value.length || undefined },
+  { id: 'chat', icon: 'chat', label: 'Chat', disabled: !currentSession.value },
+  { id: 'tools', icon: 'build', label: 'Tools & Skills', separator: true },
+  { id: 'knowledge', icon: 'library_books', label: 'Knowledge Base' },
+  { id: 'search', icon: 'travel_explore', label: 'Web Search' },
+  { id: 'prompts', icon: 'auto_fix_high', label: 'Prompt Templates', separator: true },
+])
+
+const bottomItems: ActivityItem[] = [
+  { id: 'upload', icon: 'upload_file', label: 'Upload PDF' },
+]
+
+// ── Panel Visibility ────────────────────────────────────────────────────────
+const isPanelOpen = computed(() => layout.sidePanel !== null)
+
+const panelTitle = computed(() => {
+  const titles: Record<string, string> = {
+    sessions: 'Sessions',
+    chat: currentSession.value?.title || 'Chat',
+    tools: 'Tools & Skills',
+    knowledge: 'Knowledge Base',
+    search: 'Web Search',
+    prompts: 'Prompt Templates',
+  }
+  return titles[layout.sidePanel || ''] || ''
+})
+
+const panelIcon = computed(() => {
+  const icons: Record<string, string> = {
+    sessions: 'folder_open',
+    chat: 'chat',
+    tools: 'build',
+    knowledge: 'library_books',
+    search: 'travel_explore',
+    prompts: 'auto_fix_high',
+  }
+  return icons[layout.sidePanel || ''] || ''
+})
+
+// ── Lifecycle ───────────────────────────────────────────────────────────────
+onMounted(async () => {
+  await loadSessions()
+  if (currentSessionId.value) {
+    await loadSession(currentSessionId.value)
+  }
+  loading.value = false
+})
+
+watch(currentSessionId, async (newId) => {
+  if (newId) {
+    await loadSession(newId)
+  } else {
+    currentSession.value = null
+  }
+})
+
+// ── Session Management ──────────────────────────────────────────────────────
+async function loadSessions() {
+  try {
+    const result = await getSessions(50)
+    sessions.value = result.sessions
+  } catch (e) {
+    console.error('Failed to load sessions:', e)
+  }
+}
+
+async function loadSession(sessionId: string) {
+  try {
+    const result = await getSession(sessionId)
+    currentSession.value = result.session
+    // 自动切换到 chat 面板
+    layout.sidePanel = 'chat'
+  } catch (e) {
+    error.value = 'Session not found'
+    currentSession.value = null
+  }
+}
+
+function selectSession(session: SessionInfo) {
+  router.push(`/pdf-reader/${session.id}`)
+}
+
+function handleSessionDeleted(sessionId: string) {
+  sessions.value = sessions.value.filter(s => s.id !== sessionId)
+  if (currentSessionId.value === sessionId) {
+    router.push('/pdf-reader')
+  }
+}
+
+// ── Activity Bar Handling ───────────────────────────────────────────────────
+function handleActivitySelect(id: string) {
+  if (id === 'upload') {
+    triggerUpload()
+    return
+  }
+  layout.togglePanel(id as SidePanel)
+}
+
+// ── File Upload ─────────────────────────────────────────────────────────────
+function triggerUpload() {
+  fileInput.value?.click()
+}
+
+async function handleFileUpload(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  await processUpload(file)
+  input.value = ''
+}
+
+async function processUpload(file: File) {
+  if (!file.name.toLowerCase().endsWith('.pdf')) {
+    error.value = 'Only PDF files are supported'
+    return
+  }
+
+  uploading.value = true
+  try {
+    const result = await uploadPdf(file)
+    await loadSessions()
+    router.push(`/pdf-reader/${result.session_id}`)
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : 'Upload failed'
+  } finally {
+    uploading.value = false
+  }
+}
+
+// ── Drag & Drop ─────────────────────────────────────────────────────────────
+function handleDragOver(e: DragEvent) {
+  e.preventDefault()
+  isDragOver.value = true
+}
+
+function handleDragLeave(e: DragEvent) {
+  e.preventDefault()
+  isDragOver.value = false
+}
+
+async function handleDrop(e: DragEvent) {
+  e.preventDefault()
+  isDragOver.value = false
+  const files = e.dataTransfer?.files
+  if (files && files.length > 0) {
+    await processUpload(files[0])
+  }
+}
+</script>
+
+<template>
+  <div
+    class="pdf-chat-layout"
+    :class="{ 'drag-over': isDragOver }"
+    @dragover="handleDragOver"
+    @dragleave="handleDragLeave"
+    @drop="handleDrop"
+  >
+    <!-- Hidden file input -->
+    <input
+      ref="fileInput"
+      type="file"
+      accept=".pdf"
+      style="display: none;"
+      @change="handleFileUpload"
+    />
+
+    <!-- Left Activity Bar -->
+    <ActivityBar
+      :items="activityItems"
+      :active-id="layout.sidePanel"
+      position="left"
+      @select="handleActivitySelect"
+    />
+
+    <!-- Bottom actions in activity bar area -->
+    <div class="activity-bottom">
+      <button
+        v-for="item in bottomItems"
+        :key="item.id"
+        class="bottom-btn"
+        :title="item.label"
+        :disabled="uploading"
+        @click="handleActivitySelect(item.id)"
+      >
+        <span v-if="uploading && item.id === 'upload'" class="material-symbols-outlined spinning">sync</span>
+        <span v-else class="material-symbols-outlined">{{ item.icon }}</span>
+      </button>
+    </div>
+
+    <!-- Main Content Area -->
+    <div class="main-area">
+      <!-- 有侧面板时用 SplitPane -->
+      <SplitPane
+        v-if="isPanelOpen"
+        direction="horizontal"
+        :initial-size="layout.splitSize"
+        :min-size="25"
+        :max-size="75"
+        storage-key="pdf-chat-main"
+        @resize-end="layout.setSplitSize($event)"
+      >
+        <template #first>
+          <!-- PDF Viewer -->
+          <div class="viewer-area">
+            <!-- Drag overlay -->
+            <div v-if="isDragOver" class="drag-overlay">
+              <span class="material-symbols-outlined" style="font-size: 56px; color: var(--c-primary);">upload_file</span>
+              <p>Drop PDF here</p>
+            </div>
+
+            <!-- Loading -->
+            <div v-if="loading" class="center-placeholder">
+              <span class="material-symbols-outlined spinning" style="font-size: 40px; color: var(--c-primary);">sync</span>
+              <p class="text-muted">Loading...</p>
+            </div>
+
+            <!-- No session -->
+            <div v-else-if="!currentSession" class="center-placeholder">
+              <span class="material-symbols-outlined" style="font-size: 56px; opacity: 0.3;">picture_as_pdf</span>
+              <h2>PDF Reader</h2>
+              <p class="text-muted">Drag & drop a PDF or click upload</p>
+              <button class="btn-primary" @click="triggerUpload">
+                <span class="material-symbols-outlined">upload_file</span>
+                Upload PDF
+              </button>
+            </div>
+
+            <!-- PDF Viewer -->
+            <PdfViewer v-else :session="currentSession" />
+          </div>
+        </template>
+
+        <template #second>
+          <!-- Side Panel -->
+          <PanelContainer
+            :title="panelTitle"
+            :icon="panelIcon"
+            @close="layout.sidePanel = null"
+          >
+            <template #actions>
+              <!-- Panel-specific actions -->
+              <button
+                v-if="layout.sidePanel === 'sessions'"
+                class="hdr-btn"
+                title="Upload PDF"
+                @click="triggerUpload"
+              >
+                <span class="material-symbols-outlined">add</span>
+              </button>
+            </template>
+
+            <!-- Sessions Panel -->
+            <SessionList
+              v-if="layout.sidePanel === 'sessions'"
+              :sessions="sessions"
+              :current-session-id="currentSessionId"
+              @select="selectSession"
+              @deleted="handleSessionDeleted"
+            />
+
+            <!-- Chat Panel -->
+            <ChatPanel
+              v-else-if="layout.sidePanel === 'chat' && currentSession"
+              :session-id="currentSession.id"
+            />
+
+            <!-- Tools Panel (placeholder) -->
+            <div v-else-if="layout.sidePanel === 'tools'" class="placeholder-panel">
+              <span class="material-symbols-outlined" style="font-size: 40px; opacity: 0.3;">build</span>
+              <p class="text-muted">MCP Servers & Skills</p>
+              <p class="text-muted" style="font-size: 0.8rem;">Coming soon</p>
+            </div>
+
+            <!-- Knowledge Panel (placeholder) -->
+            <div v-else-if="layout.sidePanel === 'knowledge'" class="placeholder-panel">
+              <span class="material-symbols-outlined" style="font-size: 40px; opacity: 0.3;">library_books</span>
+              <p class="text-muted">Knowledge Base</p>
+              <p class="text-muted" style="font-size: 0.8rem;">Coming soon</p>
+            </div>
+
+            <!-- Search Panel (placeholder) -->
+            <div v-else-if="layout.sidePanel === 'search'" class="placeholder-panel">
+              <span class="material-symbols-outlined" style="font-size: 40px; opacity: 0.3;">travel_explore</span>
+              <p class="text-muted">Web Search</p>
+              <p class="text-muted" style="font-size: 0.8rem;">Coming soon</p>
+            </div>
+
+            <!-- Prompts Panel (placeholder) -->
+            <div v-else-if="layout.sidePanel === 'prompts'" class="placeholder-panel">
+              <span class="material-symbols-outlined" style="font-size: 40px; opacity: 0.3;">auto_fix_high</span>
+              <p class="text-muted">Prompt Templates</p>
+              <p class="text-muted" style="font-size: 0.8rem;">Coming soon</p>
+            </div>
+          </PanelContainer>
+        </template>
+      </SplitPane>
+
+      <!-- 无侧面板时，PDF 全屏 -->
+      <div v-else class="viewer-area">
+        <div v-if="isDragOver" class="drag-overlay">
+          <span class="material-symbols-outlined" style="font-size: 56px; color: var(--c-primary);">upload_file</span>
+          <p>Drop PDF here</p>
+        </div>
+
+        <div v-if="loading" class="center-placeholder">
+          <span class="material-symbols-outlined spinning" style="font-size: 40px; color: var(--c-primary);">sync</span>
+          <p class="text-muted">Loading...</p>
+        </div>
+
+        <div v-else-if="!currentSession" class="center-placeholder">
+          <span class="material-symbols-outlined" style="font-size: 56px; opacity: 0.3;">picture_as_pdf</span>
+          <h2>PDF Reader</h2>
+          <p class="text-muted">Drag & drop a PDF or click upload</p>
+          <button class="btn-primary" @click="triggerUpload">
+            <span class="material-symbols-outlined">upload_file</span>
+            Upload PDF
+          </button>
+        </div>
+
+        <PdfViewer v-else :session="currentSession" />
+      </div>
+    </div>
+
+    <!-- Error Toast -->
+    <Transition name="toast">
+      <div v-if="error" class="error-toast" @click="error = null">
+        <span class="material-symbols-outlined">error</span>
+        {{ error }}
+      </div>
+    </Transition>
+  </div>
+</template>
+
+<style scoped>
+.pdf-chat-layout {
+  display: flex;
+  /* Fill parent container and negate main-view padding */
+  height: calc(100% + 32px);
+  width: calc(100% + 32px);
+  margin: -16px;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Activity bar bottom section - overlaid at bottom of activity bar */
+.activity-bottom {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 44px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 6px 0;
+  gap: 2px;
+  z-index: 5;
+}
+
+.bottom-btn {
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--c-text-muted, #6b7280);
+  cursor: pointer;
+  border-radius: 6px;
+  transition: all 0.15s ease;
+}
+
+.bottom-btn:hover:not(:disabled) {
+  background: rgba(0, 255, 157, 0.15);
+  color: var(--c-secondary, #00ff9d);
+}
+
+.bottom-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+.bottom-btn .material-symbols-outlined {
+  font-size: 22px;
+}
+
+/* Main content area */
+.main-area {
+  flex: 1;
+  overflow: hidden;
+  min-width: 0;
+}
+
+/* Viewer area */
+.viewer-area {
+  width: 100%;
+  height: 100%;
+  background: var(--bg-main, #0a0e14);
+  position: relative;
+  overflow: hidden;
+}
+
+/* Center placeholder */
+.center-placeholder {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+}
+
+.center-placeholder h2 {
+  margin: 8px 0 0;
+  font-size: 1.2rem;
+}
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 20px;
+  margin-top: 8px;
+  background: var(--c-primary, #00f2ff);
+  color: var(--bg-main, #0a0e14);
+  border: none;
+  border-radius: 8px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.btn-primary:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(0, 242, 255, 0.3);
+}
+
+.btn-primary .material-symbols-outlined {
+  font-size: 18px;
+}
+
+/* Drag overlay */
+.drag-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 242, 255, 0.05);
+  border: 2px dashed var(--c-primary, #00f2ff);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  pointer-events: none;
+}
+
+.drag-overlay p {
+  margin-top: 12px;
+  font-size: 1rem;
+  color: var(--c-primary, #00f2ff);
+}
+
+/* Placeholder panels */
+.placeholder-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  gap: 8px;
+  text-align: center;
+  padding: 20px;
+}
+
+/* Header button (used in PanelContainer slot) */
+.hdr-btn {
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--c-text-muted, #6b7280);
+  cursor: pointer;
+  border-radius: 4px;
+  transition: all 0.12s ease;
+}
+
+.hdr-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--c-text-main, #e6e6e6);
+}
+
+.hdr-btn .material-symbols-outlined {
+  font-size: 16px;
+}
+
+/* Error toast */
+.error-toast {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--c-alert, #ff3e3e);
+  color: #fff;
+  padding: 10px 20px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9rem;
+  cursor: pointer;
+  z-index: 1000;
+  box-shadow: 0 4px 16px rgba(255, 62, 62, 0.3);
+}
+
+.toast-enter-active,
+.toast-leave-active {
+  transition: all 0.25s ease;
+}
+
+.toast-enter-from,
+.toast-leave-to {
+  opacity: 0;
+  transform: translateX(-50%) translateY(20px);
+}
+
+/* Utilities */
+.text-muted {
+  color: var(--c-text-muted, #6b7280);
+  font-size: 0.9rem;
+}
+
+.spinning {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+</style>
