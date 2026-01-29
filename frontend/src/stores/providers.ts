@@ -1,101 +1,325 @@
 /**
- * Provider Store - 管理 LLM Provider 配置
- * TODO: 实现完整功能
+ * LLM Providers Store - Pinia state management
  */
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
+import type { LLMProvider, LLMModel, ActiveModel, ProviderType, TestConnectionResult } from '@/types/llm'
+import { BUILT_IN_PROVIDERS, getBuiltInProviderConfig } from '@/config/providers'
+import { testProviderConnection, fetchProviderModels } from '@/services/llm'
 
-interface Provider {
-  id: string
-  name: string
-  type: string
-  apiHost: string
-  hasApiKey: boolean
-  enabled: boolean
-  defaultModel?: string
-  models: Model[]
-}
-
-interface Model {
-  id: string
-  name: string
-}
+const STORAGE_KEY = 'paperagent_llm_providers'
+const ACTIVE_MODEL_KEY = 'paperagent_active_model'
+const MIGRATION_KEY = 'paperagent_providers_migration_v1'
 
 export const useProvidersStore = defineStore('providers', () => {
-  const providers = ref<Provider[]>([])
-  const defaultProviderId = ref<string | null>(null)
-  const selectedProviderId = ref<string | null>(null)
-  const selectedModelId = ref<string | null>(null)
+  // ==================== State ====================
+  const providers = ref<LLMProvider[]>([])
+  const activeModel = ref<ActiveModel | null>(null)
   const isLoading = ref(false)
   const error = ref<string | null>(null)
 
-  const defaultProvider = computed(() =>
-    providers.value.find(p => p.id === defaultProviderId.value)
+  // ==================== Getters ====================
+  const enabledProviders = computed(() => providers.value.filter((p) => p.enabled))
+
+  const currentProvider = computed(() =>
+    activeModel.value ? providers.value.find((p) => p.id === activeModel.value?.providerId) : null
   )
 
-  const selectedProvider = computed(() =>
-    providers.value.find(p => p.id === selectedProviderId.value)
-  )
-
-  const selectedModel = computed(() => {
-    const provider = selectedProvider.value
-    if (!provider) return null
-    return provider.models.find(m => m.id === selectedModelId.value)
+  const currentModel = computed(() => {
+    if (!activeModel.value || !currentProvider.value) return null
+    return currentProvider.value.models.find((m) => m.id === activeModel.value?.modelId)
   })
 
-  const availableModels = computed(() => {
-    const provider = selectedProvider.value
-    return provider?.models || []
+  const allModels = computed(() => {
+    const result: Array<{ provider: LLMProvider; model: LLMModel }> = []
+    for (const provider of enabledProviders.value) {
+      for (const model of provider.models) {
+        result.push({ provider, model })
+      }
+    }
+    return result
   })
 
-  async function fetchProviders() {
+  function getProviderById(id: string): LLMProvider | undefined {
+    return providers.value.find((p) => p.id === id)
+  }
+
+  // ==================== Actions ====================
+
+  /**
+   * Initialize providers from localStorage
+   */
+  function initialize() {
     isLoading.value = true
     error.value = null
-    try {
-      const res = await fetch('/api/providers')
-      const data = await res.json()
-      providers.value = data.providers || []
-      defaultProviderId.value = data.defaultProvider || null
 
-      // 默认选择第一个 provider
-      if (!selectedProviderId.value && providers.value.length > 0) {
-        selectedProviderId.value = providers.value[0].id
-        if (providers.value[0].models.length > 0) {
-          selectedModelId.value = providers.value[0].models[0].id
+    try {
+      // Load from localStorage
+      const stored = localStorage.getItem(STORAGE_KEY)
+      if (stored) {
+        providers.value = JSON.parse(stored)
+
+        // One-time migration: clear default models from built-in providers
+        const migrated = localStorage.getItem(MIGRATION_KEY)
+        if (!migrated) {
+          for (const provider of providers.value) {
+            if (provider.isBuiltIn) {
+              provider.models = []
+            }
+          }
+          localStorage.setItem(MIGRATION_KEY, 'done')
+          persist()
+        }
+      }
+
+      // Load active model
+      const storedActive = localStorage.getItem(ACTIVE_MODEL_KEY)
+      if (storedActive) {
+        activeModel.value = JSON.parse(storedActive)
+      }
+
+      // Initialize built-in providers if empty
+      if (providers.value.length === 0) {
+        providers.value = BUILT_IN_PROVIDERS.map((config) => ({
+          id: crypto.randomUUID(),
+          type: config.type,
+          name: config.name,
+          apiHost: config.defaultApiHost,
+          apiKey: '',
+          models: config.defaultModels,
+          enabled: false, // Disabled until configured
+          isBuiltIn: true,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        }))
+        persist()
+      }
+
+      // Set default active model if none and there are enabled providers
+      if (!activeModel.value && enabledProviders.value.length > 0) {
+        const firstProvider = enabledProviders.value[0]
+        if (firstProvider.models.length > 0) {
+          setActiveModel(firstProvider.id, firstProvider.models[0].id)
         }
       }
     } catch (e) {
-      error.value = String(e)
+      error.value = e instanceof Error ? e.message : 'Failed to load providers'
     } finally {
       isLoading.value = false
     }
   }
 
-  function selectProvider(id: string) {
-    selectedProviderId.value = id
-    const provider = providers.value.find(p => p.id === id)
-    if (provider && provider.models.length > 0) {
-      selectedModelId.value = provider.defaultModel || provider.models[0].id
+  /**
+   * Add or update a provider
+   */
+  function upsertProvider(provider: Partial<LLMProvider> & { type: ProviderType }) {
+    const now = new Date().toISOString()
+
+    if (provider.id) {
+      // Update existing
+      const index = providers.value.findIndex((p) => p.id === provider.id)
+      if (index !== -1) {
+        providers.value[index] = {
+          ...providers.value[index],
+          ...provider,
+          updatedAt: now,
+        }
+      }
+    } else {
+      // Create new
+      const builtInConfig = getBuiltInProviderConfig(provider.type)
+      const newProvider: LLMProvider = {
+        id: crypto.randomUUID(),
+        type: provider.type,
+        name: provider.name || builtInConfig?.name || 'Custom Provider',
+        apiHost: provider.apiHost || builtInConfig?.defaultApiHost || '',
+        apiKey: provider.apiKey || '',
+        models: provider.models || builtInConfig?.defaultModels || [],
+        enabled: provider.enabled ?? false,
+        isBuiltIn: false,
+        createdAt: now,
+        updatedAt: now,
+      }
+      providers.value.push(newProvider)
+    }
+
+    persist()
+  }
+
+  /**
+   * Remove a provider (only custom providers)
+   */
+  function removeProvider(id: string) {
+    const provider = providers.value.find((p) => p.id === id)
+    if (provider?.isBuiltIn) {
+      throw new Error('Cannot delete built-in provider')
+    }
+
+    providers.value = providers.value.filter((p) => p.id !== id)
+    persist()
+
+    // Clear active model if it was using this provider
+    if (activeModel.value?.providerId === id) {
+      activeModel.value = null
+      localStorage.removeItem(ACTIVE_MODEL_KEY)
     }
   }
 
-  function selectModel(modelId: string) {
-    selectedModelId.value = modelId
+  /**
+   * Toggle provider enabled state
+   */
+  function toggleProvider(id: string, enabled?: boolean) {
+    const provider = providers.value.find((p) => p.id === id)
+    if (provider) {
+      provider.enabled = enabled ?? !provider.enabled
+      provider.updatedAt = new Date().toISOString()
+      persist()
+    }
+  }
+
+  /**
+   * Update provider API key
+   */
+  function updateApiKey(id: string, apiKey: string) {
+    const provider = providers.value.find((p) => p.id === id)
+    if (provider) {
+      provider.apiKey = apiKey
+      provider.updatedAt = new Date().toISOString()
+      persist()
+    }
+  }
+
+  /**
+   * Update provider API host
+   */
+  function updateApiHost(id: string, apiHost: string) {
+    const provider = providers.value.find((p) => p.id === id)
+    if (provider) {
+      provider.apiHost = apiHost
+      provider.updatedAt = new Date().toISOString()
+      persist()
+    }
+  }
+
+  /**
+   * Set the active model for chat
+   */
+  function setActiveModel(providerId: string, modelId: string) {
+    activeModel.value = { providerId, modelId }
+    localStorage.setItem(ACTIVE_MODEL_KEY, JSON.stringify(activeModel.value))
+  }
+
+  /**
+   * Test provider connection
+   */
+  async function testConnection(providerId: string): Promise<TestConnectionResult> {
+    const provider = providers.value.find((p) => p.id === providerId)
+    if (!provider) {
+      return { success: false, error: 'Provider not found' }
+    }
+
+    try {
+      const result = await testProviderConnection(provider.type, provider.apiHost, provider.apiKey)
+
+      // Update models if returned
+      if (result.success && result.models && result.models.length > 0) {
+        provider.models = result.models
+        provider.updatedAt = new Date().toISOString()
+        persist()
+      }
+
+      return result
+    } catch (e) {
+      return {
+        success: false,
+        error: e instanceof Error ? e.message : 'Connection failed',
+      }
+    }
+  }
+
+  /**
+   * Fetch available models from provider
+   */
+  async function refreshModels(providerId: string): Promise<LLMModel[]> {
+    const provider = providers.value.find((p) => p.id === providerId)
+    if (!provider) return []
+
+    try {
+      const models = await fetchProviderModels(provider.type, provider.apiHost, provider.apiKey)
+      if (models.length > 0) {
+        provider.models = models
+        provider.updatedAt = new Date().toISOString()
+        persist()
+      }
+      return models
+    } catch (e) {
+      console.error('Failed to fetch models:', e)
+      return []
+    }
+  }
+
+  /**
+   * Add a custom model to a provider
+   */
+  function addCustomModel(providerId: string, model: LLMModel) {
+    const provider = providers.value.find((p) => p.id === providerId)
+    if (provider) {
+      model.isCustom = true
+      provider.models.push(model)
+      provider.updatedAt = new Date().toISOString()
+      persist()
+    }
+  }
+
+  /**
+   * Remove a model from a provider
+   */
+  function removeModel(providerId: string, modelId: string) {
+    const provider = providers.value.find((p) => p.id === providerId)
+    if (provider) {
+      provider.models = provider.models.filter((m) => m.id !== modelId)
+      provider.updatedAt = new Date().toISOString()
+      persist()
+
+      // Clear active model if it was this one
+      if (activeModel.value?.providerId === providerId && activeModel.value?.modelId === modelId) {
+        activeModel.value = null
+        localStorage.removeItem(ACTIVE_MODEL_KEY)
+      }
+    }
+  }
+
+  // ==================== Helpers ====================
+
+  function persist() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(providers.value))
   }
 
   return {
+    // State
     providers,
-    defaultProviderId,
-    selectedProviderId,
-    selectedModelId,
-    defaultProvider,
-    selectedProvider,
-    selectedModel,
-    availableModels,
+    activeModel,
     isLoading,
     error,
-    fetchProviders,
-    selectProvider,
-    selectModel,
+
+    // Getters
+    enabledProviders,
+    currentProvider,
+    currentModel,
+    allModels,
+    getProviderById,
+
+    // Actions
+    initialize,
+    upsertProvider,
+    removeProvider,
+    toggleProvider,
+    updateApiKey,
+    updateApiHost,
+    setActiveModel,
+    testConnection,
+    refreshModels,
+    addCustomModel,
+    removeModel,
   }
 })

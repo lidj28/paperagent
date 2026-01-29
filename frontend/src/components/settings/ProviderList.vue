@@ -1,310 +1,357 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useProvidersStore } from '@/stores/providers'
+import { getBuiltInProviderConfig, BUILT_IN_PROVIDERS } from '@/config/providers'
+import ProviderEditModal from './ProviderEditModal.vue'
+import type { LLMProvider, ProviderType } from '@/types/llm'
 
-const providersStore = useProvidersStore()
+const store = useProvidersStore()
 
-const isAddingProvider = ref(false)
-const newProvider = ref({
-  name: '',
-  type: 'openai',
-  apiHost: 'https://api.openai.com/v1',
-  apiKey: '',
-})
-
-const providerTypes = [
-  { value: 'openai', label: 'OpenAI', defaultHost: 'https://api.openai.com/v1' },
-  { value: 'anthropic', label: 'Anthropic', defaultHost: 'https://api.anthropic.com' },
-  { value: 'gemini', label: 'Google Gemini', defaultHost: 'https://generativelanguage.googleapis.com' },
-  { value: 'openai-response', label: 'OpenAI Responses', defaultHost: 'https://api.openai.com/v1' },
-]
+const editingProvider = ref<LLMProvider | null>(null)
+const isModalOpen = ref(false)
+const testingId = ref<string | null>(null)
+const testResults = ref<Record<string, { success: boolean; error?: string }>>({})
 
 onMounted(() => {
-  providersStore.fetchProviders()
+  store.initialize()
 })
 
-function onTypeChange() {
-  const type = providerTypes.find(t => t.value === newProvider.value.type)
-  if (type) {
-    newProvider.value.apiHost = type.defaultHost
-  }
+function openEditModal(provider?: LLMProvider) {
+  editingProvider.value = provider || null
+  isModalOpen.value = true
 }
 
-async function addProvider() {
-  try {
-    const res = await fetch('/api/providers', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: newProvider.value.name,
-        type: newProvider.value.type,
-        apiHost: newProvider.value.apiHost,
-        apiKey: newProvider.value.apiKey,
-      }),
-    })
-    if (res.ok) {
-      await providersStore.fetchProviders()
-      isAddingProvider.value = false
-      newProvider.value = { name: '', type: 'openai', apiHost: 'https://api.openai.com/v1', apiKey: '' }
-    }
-  } catch (e) {
-    console.error('Failed to add provider:', e)
-  }
+function closeModal() {
+  isModalOpen.value = false
+  editingProvider.value = null
 }
 
-async function deleteProvider(id: string) {
-  if (!confirm('确定删除此提供商?')) return
-  try {
-    const res = await fetch(`/api/providers/${id}`, { method: 'DELETE' })
-    if (res.ok) {
-      await providersStore.fetchProviders()
-    }
-  } catch (e) {
-    console.error('Failed to delete provider:', e)
-  }
+async function handleTest(provider: LLMProvider) {
+  testingId.value = provider.id
+  testResults.value[provider.id] = { success: false }
+
+  const result = await store.testConnection(provider.id)
+  testResults.value[provider.id] = result
+  testingId.value = null
 }
 
-async function testProvider(id: string) {
-  try {
-    const res = await fetch(`/api/providers/${id}/test`, { method: 'POST' })
-    const data = await res.json()
-    if (res.ok) {
-      alert(`连接成功! 发现 ${data.models?.length || 0} 个模型`)
-    } else {
-      alert(`连接失败: ${data.detail || '未知错误'}`)
-    }
-  } catch (e) {
-    alert(`测试失败: ${e}`)
+function handleToggle(provider: LLMProvider) {
+  // Only allow enabling if API key is set (or not required)
+  const config = getBuiltInProviderConfig(provider.type)
+  if (!provider.enabled && config?.apiKeyRequired && !provider.apiKey) {
+    openEditModal(provider)
+    return
   }
+  store.toggleProvider(provider.id)
 }
 
-async function refreshModels(id: string) {
-  try {
-    const res = await fetch(`/api/providers/${id}/models/refresh`, { method: 'POST' })
-    if (res.ok) {
-      await providersStore.fetchProviders()
-      alert('模型列表已刷新')
-    }
-  } catch (e) {
-    console.error('Failed to refresh models:', e)
+function getProviderIcon(type: ProviderType): string {
+  const icons: Record<string, string> = {
+    openai: 'auto_awesome',
+    anthropic: 'psychology',
+    google: 'token',
+    deepseek: 'explore',
+    ollama: 'computer',
+    siliconflow: 'memory',
+    yi: 'lightbulb',
+    zhipu: 'model_training',
+    newapi: 'hub',
+    custom: 'settings',
   }
+  return icons[type] || 'smart_toy'
 }
+
+const sortedProviders = computed(() => {
+  // Built-in first, then custom, sorted by name
+  return [...store.providers].sort((a, b) => {
+    if (a.isBuiltIn !== b.isBuiltIn) return a.isBuiltIn ? -1 : 1
+    return a.name.localeCompare(b.name)
+  })
+})
 </script>
 
 <template>
   <div class="provider-list">
-    <div class="provider-actions">
-      <button class="btn btn-primary" @click="isAddingProvider = true" v-if="!isAddingProvider">
-        + 添加提供商
+    <div class="list-header">
+      <div class="header-info">
+        <span class="header-count">{{ store.enabledProviders.length }} / {{ store.providers.length }} 已启用</span>
+      </div>
+      <button class="btn-ghost" @click="openEditModal()">
+        <span class="material-symbols-outlined">add</span>
+        添加提供商
       </button>
     </div>
 
-    <!-- Add Provider Form -->
-    <div v-if="isAddingProvider" class="add-provider-form">
-      <div class="form-row">
-        <label>名称</label>
-        <input v-model="newProvider.name" placeholder="如: My OpenAI" />
-      </div>
-      <div class="form-row">
-        <label>类型</label>
-        <select v-model="newProvider.type" @change="onTypeChange">
-          <option v-for="t in providerTypes" :key="t.value" :value="t.value">
-            {{ t.label }}
-          </option>
-        </select>
-      </div>
-      <div class="form-row">
-        <label>API Host</label>
-        <input v-model="newProvider.apiHost" placeholder="https://api.openai.com/v1" />
-      </div>
-      <div class="form-row">
-        <label>API Key</label>
-        <input v-model="newProvider.apiKey" type="password" placeholder="sk-..." />
-      </div>
-      <div class="form-actions">
-        <button class="btn btn-primary" @click="addProvider">保存</button>
-        <button class="btn btn-secondary" @click="isAddingProvider = false">取消</button>
+    <div class="providers-grid">
+      <div
+        v-for="provider in sortedProviders"
+        :key="provider.id"
+        class="provider-card"
+        :class="{ enabled: provider.enabled, testing: testingId === provider.id }"
+      >
+        <div class="provider-header">
+          <span class="provider-icon material-symbols-outlined">{{ getProviderIcon(provider.type) }}</span>
+          <div class="provider-info">
+            <span class="provider-name">{{ provider.name }}</span>
+            <span class="provider-type">{{ provider.type.toUpperCase() }}</span>
+          </div>
+          <button
+            class="toggle-btn"
+            :class="{ active: provider.enabled }"
+            @click="handleToggle(provider)"
+          >
+            {{ provider.enabled ? 'ON' : 'OFF' }}
+          </button>
+        </div>
+
+        <div class="provider-details">
+          <div class="detail-row">
+            <span class="detail-label">API Host:</span>
+            <span class="detail-value truncate">{{ provider.apiHost }}</span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">API Key:</span>
+            <span class="detail-value">
+              {{ provider.apiKey ? '••••••••' + provider.apiKey.slice(-4) : '未设置' }}
+            </span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">模型数量:</span>
+            <span class="detail-value">{{ provider.models.length }}</span>
+          </div>
+        </div>
+
+        <div v-if="testResults[provider.id]" class="test-result" :class="{ success: testResults[provider.id].success }">
+          <span class="material-symbols-outlined">
+            {{ testResults[provider.id].success ? 'check_circle' : 'error' }}
+          </span>
+          <span>{{ testResults[provider.id].success ? '连接成功' : testResults[provider.id].error }}</span>
+        </div>
+
+        <div class="provider-actions">
+          <button class="btn-ghost" :disabled="testingId === provider.id" @click="handleTest(provider)">
+            <span v-if="testingId === provider.id" class="material-symbols-outlined spinning">sync</span>
+            <span v-else class="material-symbols-outlined">network_check</span>
+            测试
+          </button>
+          <button class="btn-ghost" @click="openEditModal(provider)">
+            <span class="material-symbols-outlined">edit</span>
+            编辑
+          </button>
+          <button
+            v-if="!provider.isBuiltIn"
+            class="btn-ghost danger"
+            @click="store.removeProvider(provider.id)"
+          >
+            <span class="material-symbols-outlined">delete</span>
+          </button>
+        </div>
       </div>
     </div>
 
-    <!-- Provider List -->
-    <div v-if="providersStore.isLoading" class="loading">加载中...</div>
-    <div v-else-if="providersStore.providers.length === 0" class="empty">
-      暂无提供商配置，点击上方按钮添加
-    </div>
-    <div v-else class="providers">
-      <div v-for="provider in providersStore.providers" :key="provider.id" class="provider-card">
-        <div class="provider-info">
-          <div class="provider-name">
-            {{ provider.name }}
-            <span class="provider-type">{{ provider.type }}</span>
-            <span v-if="provider.id === providersStore.defaultProviderId" class="default-badge">默认</span>
-          </div>
-          <div class="provider-host">{{ provider.apiHost }}</div>
-          <div class="provider-models" v-if="provider.models.length > 0">
-            {{ provider.models.length }} 个模型
-          </div>
-        </div>
-        <div class="provider-actions">
-          <button class="btn btn-sm" @click="testProvider(provider.id)">测试</button>
-          <button class="btn btn-sm" @click="refreshModels(provider.id)">刷新模型</button>
-          <button class="btn btn-sm btn-danger" @click="deleteProvider(provider.id)">删除</button>
-        </div>
-      </div>
-    </div>
+    <ProviderEditModal
+      :is-open="isModalOpen"
+      :provider="editingProvider"
+      @close="closeModal"
+      @saved="closeModal"
+    />
   </div>
 </template>
 
 <style scoped>
 .provider-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1rem;
+  width: 100%;
 }
 
-.add-provider-form {
-  background: var(--bg-panel);
-  border: var(--border-base);
-  border-radius: 8px;
-  padding: 1rem;
-}
-
-.form-row {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-  margin-bottom: 0.75rem;
-}
-
-.form-row label {
-  font-size: 0.875rem;
-  color: var(--c-text-muted);
-}
-
-.form-row input,
-.form-row select {
-  padding: 0.5rem;
-  border: var(--border-base);
-  border-radius: 4px;
-  background: var(--bg-main);
-  color: var(--c-text-main);
-}
-
-.form-actions {
-  display: flex;
-  gap: 0.5rem;
-  margin-top: 1rem;
-}
-
-.providers {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-}
-
-.provider-card {
+.list-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 0.75rem 1rem;
-  background: var(--bg-panel);
+  margin-bottom: 16px;
+}
+
+.header-count {
+  font-size: 0.8rem;
+  color: var(--c-text-muted);
+}
+
+.providers-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 16px;
+}
+
+.provider-card {
+  padding: 16px;
+  background: var(--bg-main);
   border: var(--border-base);
-  border-radius: 6px;
+  transition: all 0.2s ease;
+}
+
+.provider-card:hover {
+  border-color: var(--c-primary-dim);
+}
+
+.provider-card.enabled {
+  border-color: var(--c-primary);
+}
+
+.provider-card.testing {
+  opacity: 0.7;
+}
+
+.provider-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.provider-icon {
+  font-size: 28px;
+  color: var(--c-text-muted);
+}
+
+.provider-card.enabled .provider-icon {
+  color: var(--c-primary);
+}
+
+.provider-info {
+  flex: 1;
 }
 
 .provider-name {
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  color: var(--c-text-main);
+  display: block;
+  font-weight: 600;
+  font-size: 0.95rem;
 }
 
 .provider-type {
-  font-size: 0.75rem;
-  padding: 0.125rem 0.375rem;
-  background: var(--bg-card);
-  border-radius: 4px;
+  display: block;
+  font-size: 0.7rem;
   color: var(--c-text-muted);
+  letter-spacing: 0.05em;
 }
 
-.default-badge {
-  font-size: 0.75rem;
-  padding: 0.125rem 0.375rem;
-  background: var(--c-secondary);
+.toggle-btn {
+  padding: 4px 12px;
+  font-size: 0.7rem;
+  background: transparent;
+  border: 1px solid var(--c-primary);
+  color: var(--c-primary);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.toggle-btn.active {
+  background: var(--c-primary);
   color: var(--bg-main);
-  border-radius: 4px;
 }
 
-.provider-host {
-  font-size: 0.75rem;
+.provider-details {
+  margin-bottom: 12px;
+  padding: 8px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.detail-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.8rem;
+  padding: 4px 0;
+}
+
+.detail-label {
   color: var(--c-text-muted);
 }
 
-.provider-models {
-  font-size: 0.75rem;
-  color: var(--c-text-muted);
+.detail-value {
+  color: var(--c-text-main);
+}
+
+.detail-value.truncate {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.test-result {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  margin-bottom: 12px;
+  background: rgba(255, 100, 100, 0.1);
+  border: 1px solid rgba(255, 100, 100, 0.3);
+  font-size: 0.8rem;
+  color: var(--c-alert);
+}
+
+.test-result.success {
+  background: rgba(100, 255, 150, 0.1);
+  border-color: rgba(100, 255, 150, 0.3);
+  color: var(--c-secondary);
+}
+
+.test-result .material-symbols-outlined {
+  font-size: 16px;
 }
 
 .provider-actions {
   display: flex;
-  gap: 0.25rem;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
 }
 
-.btn {
-  padding: 0.375rem 0.75rem;
+.btn-ghost {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  background: transparent;
   border: var(--border-base);
-  border-radius: 4px;
-  background: var(--bg-main);
-  color: var(--c-text-main);
+  color: var(--c-text-muted);
+  font-size: 0.75rem;
   cursor: pointer;
-  font-size: 0.875rem;
   transition: all 0.2s ease;
 }
 
-.btn:hover {
-  background: var(--bg-panel-hover);
-}
-
-.btn-primary {
-  background: var(--c-primary);
-  border-color: var(--c-primary);
-  color: var(--bg-main);
-}
-
-.btn-primary:hover {
-  background: var(--c-primary-bright);
-}
-
-.btn-secondary {
-  background: transparent;
-  border: var(--border-accent);
-  color: var(--c-primary);
-}
-
-.btn-secondary:hover {
+.btn-ghost:hover {
   background: var(--c-primary-dim);
+  color: var(--c-primary);
+  border-color: var(--c-primary);
 }
 
-.btn-danger {
+.btn-ghost:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-ghost.danger:hover {
+  background: rgba(255, 100, 100, 0.1);
   color: var(--c-alert);
   border-color: var(--c-alert);
 }
 
-.btn-danger:hover {
-  background: var(--c-alert);
-  color: white;
+.btn-ghost .material-symbols-outlined {
+  font-size: 16px;
 }
 
-.btn-sm {
-  padding: 0.25rem 0.5rem;
-  font-size: 0.75rem;
+.spinning {
+  animation: spin 1s linear infinite;
 }
 
-.loading,
-.empty {
-  text-align: center;
-  padding: 2rem;
-  color: var(--c-text-muted);
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@media (max-width: 900px) {
+  .providers-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>
