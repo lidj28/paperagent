@@ -1,0 +1,429 @@
+"""OpenAI Chat/Completions API 适配器
+
+支持 OpenAI Chat API (GPT-3.5, GPT-4, GPT-4o 等)。
+也兼容使用 OpenAI API 格式的第三方服务。
+
+使用示例:
+    adapter = OpenAIChatAdapter(
+        api_key="sk-xxx",
+        base_url="https://api.openai.com/v1",  # 可选
+        default_model="gpt-4o"
+    )
+
+    result = await adapter.test_connection()
+    if result.success:
+        response = await adapter.complete(CompletionRequest(
+            messages=[create_message("user", "Hello!")],
+            max_tokens=100
+        ))
+        print(response.text)
+"""
+
+import json
+import logging
+import time
+from typing import Any, AsyncIterator, Optional
+
+import httpx
+
+from .base import (
+    LLMAdapter,
+    AdapterType,
+    CompletionRequest,
+    CompletionResponse,
+    StreamChunk,
+    ModelInfo,
+    AdapterTestResult,
+    UsageInfo,
+    ToolCall,
+    ToolDefinition,
+    Message,
+    MessageRole,
+    MessageContent,
+    AdapterError,
+    AuthenticationError,
+    RateLimitError,
+    InvalidRequestError,
+    ConnectionError,
+)
+
+logger = logging.getLogger(__name__)
+
+# 默认 OpenAI API URL
+DEFAULT_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_MODEL = "gpt-4o"
+
+# 请求超时配置
+CONNECT_TIMEOUT = 10.0
+READ_TIMEOUT = 120.0
+STREAM_TIMEOUT = 60.0
+
+
+class OpenAIChatAdapter(LLMAdapter):
+    """OpenAI Chat/Completions API 适配器
+
+    支持:
+    - 文本生成
+    - 流式输出
+    - 工具调用 (Function Calling)
+    - Vision (图像输入)
+    """
+
+    adapter_type = AdapterType.OPENAI_CHAT
+
+    def __init__(self, api_key: str, base_url: Optional[str] = None,
+                 default_model: Optional[str] = None, **kwargs):
+        """初始化 OpenAI Chat 适配器
+
+        Args:
+            api_key: OpenAI API 密钥
+            base_url: API 基础 URL，支持带或不带 /v1
+            default_model: 默认模型，如 gpt-4o
+        """
+        super().__init__(api_key, base_url, default_model, **kwargs)
+        self.base_url = self._normalize_openai_url(base_url or DEFAULT_BASE_URL)
+        self._timeout = httpx.Timeout(
+            connect=CONNECT_TIMEOUT,
+            read=READ_TIMEOUT,
+            write=30.0,
+            pool=5.0
+        )
+
+    def _normalize_openai_url(self, url: str) -> str:
+        """归一化 OpenAI URL，确保以 /v1 结尾"""
+        url = url.rstrip("/")
+        if not url.endswith("/v1"):
+            url = f"{url}/v1"
+        return url
+
+    def _get_default_model(self) -> str:
+        return DEFAULT_MODEL
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        """获取 HTTP 客户端"""
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(
+                base_url=self.base_url,
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                timeout=self._timeout,
+            )
+        return self._http_client
+
+    def _convert_messages(self, messages: list[Message]) -> list[dict]:
+        """转换消息格式为 OpenAI API 格式"""
+        result = []
+        for msg in messages:
+            role = msg.role.value
+
+            # 简单文本消息
+            if isinstance(msg.content, str):
+                result.append({"role": role, "content": msg.content})
+                continue
+
+            # 复杂内容
+            content_parts = []
+            for c in msg.content:
+                if c.type == "text":
+                    content_parts.append({"type": "text", "text": c.text or ""})
+                elif c.type == "image_url":
+                    content_parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": c.image_url}
+                    })
+                elif c.type == "tool_result":
+                    # 工具结果作为单独消息
+                    result.append({
+                        "role": "tool",
+                        "tool_call_id": c.tool_call_id,
+                        "content": c.tool_result or ""
+                    })
+                    continue
+
+            if content_parts:
+                if len(content_parts) == 1 and content_parts[0]["type"] == "text":
+                    result.append({"role": role, "content": content_parts[0]["text"]})
+                else:
+                    result.append({"role": role, "content": content_parts})
+
+        return result
+
+    def _convert_tools(self, tools: Optional[list[ToolDefinition]]) -> Optional[list[dict]]:
+        """转换工具定义为 OpenAI API 格式"""
+        if not tools:
+            return None
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                }
+            }
+            for t in tools
+        ]
+
+    def _parse_tool_calls(self, raw_tool_calls: list[dict]) -> list[ToolCall]:
+        """解析工具调用"""
+        result = []
+        for tc in raw_tool_calls:
+            try:
+                args = tc.get("function", {}).get("arguments", "{}")
+                if isinstance(args, str):
+                    args = json.loads(args)
+                result.append(ToolCall(
+                    id=tc.get("id", ""),
+                    name=tc.get("function", {}).get("name", ""),
+                    arguments=args
+                ))
+            except json.JSONDecodeError:
+                logger.warning(f"Failed to parse tool call arguments: {tc}")
+        return result
+
+    def _handle_error_response(self, response: httpx.Response) -> None:
+        """处理错误响应"""
+        status = response.status_code
+        try:
+            error_data = response.json()
+            error_msg = error_data.get("error", {}).get("message", response.text)
+        except Exception:
+            error_msg = response.text
+
+        if status == 401:
+            raise AuthenticationError(
+                f"Authentication failed: {error_msg}",
+                status_code=status,
+                adapter_type=self.adapter_type
+            )
+        elif status == 429:
+            retry_after = response.headers.get("retry-after")
+            raise RateLimitError(
+                f"Rate limit exceeded: {error_msg}",
+                status_code=status,
+                retry_after=int(retry_after) if retry_after else None,
+                adapter_type=self.adapter_type
+            )
+        elif status == 400:
+            raise InvalidRequestError(
+                f"Invalid request: {error_msg}",
+                status_code=status,
+                adapter_type=self.adapter_type
+            )
+        else:
+            raise AdapterError(
+                f"API error ({status}): {error_msg}",
+                status_code=status,
+                adapter_type=self.adapter_type
+            )
+
+    async def test_connection(self) -> AdapterTestResult:
+        """测试连接"""
+        start = time.monotonic()
+        try:
+            models = await self.fetch_models()
+            latency = int((time.monotonic() - start) * 1000)
+            return AdapterTestResult(
+                success=True,
+                models=models,
+                latency_ms=latency
+            )
+        except Exception as e:
+            latency = int((time.monotonic() - start) * 1000)
+            return AdapterTestResult(
+                success=False,
+                error=AdapterError._sanitize(str(e)),
+                latency_ms=latency
+            )
+
+    async def fetch_models(self) -> list[ModelInfo]:
+        """获取模型列表"""
+        client = self._get_http_client()
+        try:
+            response = await client.get("/models")
+            if response.status_code != 200:
+                self._handle_error_response(response)
+
+            data = response.json()
+            models = []
+            for m in data.get("data", []):
+                model_id = m.get("id", "")
+                # 过滤只保留 chat 模型
+                if any(x in model_id for x in ["gpt", "o1", "chatgpt"]):
+                    models.append(ModelInfo(
+                        id=model_id,
+                        name=model_id,
+                        supports_tools="gpt-4" in model_id or "gpt-3.5-turbo" in model_id,
+                        supports_vision="vision" in model_id or "gpt-4o" in model_id or "o1" in model_id,
+                    ))
+            return sorted(models, key=lambda x: x.id)
+        except httpx.ConnectError as e:
+            raise ConnectionError(
+                f"Failed to connect to OpenAI API: {e}",
+                adapter_type=self.adapter_type
+            )
+
+    async def complete(self, request: CompletionRequest) -> CompletionResponse:
+        """完成请求"""
+        client = self._get_http_client()
+        model = self._get_model(request)
+
+        payload = {
+            "model": model,
+            "messages": self._convert_messages(request.messages),
+        }
+
+        if request.max_tokens:
+            payload["max_tokens"] = request.max_tokens
+        if request.temperature is not None:
+            payload["temperature"] = request.temperature
+        if request.tools:
+            payload["tools"] = self._convert_tools(request.tools)
+            if request.tool_choice:
+                payload["tool_choice"] = request.tool_choice
+
+        # 添加额外参数
+        payload.update(request.extra)
+
+        try:
+            response = await client.post("/chat/completions", json=payload)
+            if response.status_code != 200:
+                self._handle_error_response(response)
+
+            data = response.json()
+            choice = data.get("choices", [{}])[0]
+            message = choice.get("message", {})
+            usage_data = data.get("usage", {})
+
+            # 解析工具调用
+            tool_calls = []
+            if message.get("tool_calls"):
+                tool_calls = self._parse_tool_calls(message["tool_calls"])
+
+            return CompletionResponse(
+                text=message.get("content", "") or "",
+                usage=UsageInfo(
+                    input_tokens=usage_data.get("prompt_tokens", 0),
+                    output_tokens=usage_data.get("completion_tokens", 0),
+                    total_tokens=usage_data.get("total_tokens", 0),
+                ),
+                tool_calls=tool_calls,
+                finish_reason=choice.get("finish_reason", "stop"),
+                model=data.get("model", model),
+                raw_response=data,
+            )
+        except httpx.ConnectError as e:
+            raise ConnectionError(
+                f"Failed to connect to OpenAI API: {e}",
+                adapter_type=self.adapter_type
+            )
+
+    async def stream(self, request: CompletionRequest) -> AsyncIterator[StreamChunk]:
+        """流式生成"""
+        client = self._get_http_client()
+        model = self._get_model(request)
+
+        payload = {
+            "model": model,
+            "messages": self._convert_messages(request.messages),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+
+        if request.max_tokens:
+            payload["max_tokens"] = request.max_tokens
+        if request.temperature is not None:
+            payload["temperature"] = request.temperature
+        if request.tools:
+            payload["tools"] = self._convert_tools(request.tools)
+            if request.tool_choice:
+                payload["tool_choice"] = request.tool_choice
+
+        payload.update(request.extra)
+
+        try:
+            async with client.stream(
+                "POST",
+                "/chat/completions",
+                json=payload,
+                timeout=httpx.Timeout(
+                    connect=CONNECT_TIMEOUT,
+                    read=STREAM_TIMEOUT,
+                    write=30.0,
+                    pool=5.0
+                )
+            ) as response:
+                if response.status_code != 200:
+                    await response.aread()
+                    self._handle_error_response(response)
+
+                collected_tool_calls: dict[int, dict] = {}
+
+                async for line in response.aiter_lines():
+                    if not line or not line.startswith("data: "):
+                        continue
+
+                    data_str = line[6:]  # 移除 "data: " 前缀
+                    if data_str == "[DONE]":
+                        break
+
+                    try:
+                        data = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+
+                    choice = data.get("choices", [{}])[0] if data.get("choices") else {}
+                    delta = choice.get("delta", {})
+                    finish_reason = choice.get("finish_reason")
+
+                    # 处理工具调用增量
+                    if delta.get("tool_calls"):
+                        for tc in delta["tool_calls"]:
+                            idx = tc.get("index", 0)
+                            if idx not in collected_tool_calls:
+                                collected_tool_calls[idx] = {
+                                    "id": tc.get("id", ""),
+                                    "function": {
+                                        "name": tc.get("function", {}).get("name", ""),
+                                        "arguments": ""
+                                    }
+                                }
+                            if tc.get("function", {}).get("arguments"):
+                                collected_tool_calls[idx]["function"]["arguments"] += tc["function"]["arguments"]
+
+                    # 文本内容
+                    text = delta.get("content", "") or ""
+
+                    # 使用信息（最后一个块）
+                    usage = None
+                    if data.get("usage"):
+                        usage_data = data["usage"]
+                        usage = UsageInfo(
+                            input_tokens=usage_data.get("prompt_tokens", 0),
+                            output_tokens=usage_data.get("completion_tokens", 0),
+                            total_tokens=usage_data.get("total_tokens", 0),
+                        )
+
+                    # 解析完成的工具调用
+                    tool_calls = None
+                    if finish_reason and collected_tool_calls:
+                        tool_calls = self._parse_tool_calls(list(collected_tool_calls.values()))
+
+                    yield StreamChunk(
+                        text=text,
+                        is_final=finish_reason is not None,
+                        usage=usage,
+                        tool_calls=tool_calls,
+                        finish_reason=finish_reason,
+                    )
+
+        except httpx.ConnectError as e:
+            raise ConnectionError(
+                f"Failed to connect to OpenAI API: {e}",
+                adapter_type=self.adapter_type
+            )
+
+
+__all__ = ["OpenAIChatAdapter"]
