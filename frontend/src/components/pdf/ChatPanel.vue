@@ -358,7 +358,7 @@ watch(currentResponse, addCopyButtons)
         </button>
         <textarea
           v-model="inputText"
-          placeholder="Ask a question about this PDF..."
+          placeholder="Ask about this PDF..."
           :disabled="isStreaming"
           rows="1"
           @keydown="handleKeyDown"
@@ -663,14 +663,14 @@ watch(currentResponse, addCopyButtons)
 
 .input-row {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   align-items: flex-end;
-  padding: 12px;
+  padding: 10px 12px;
 }
 
 .attach-btn {
-  width: 36px;
-  height: 36px;
+  width: 32px;
+  height: 32px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -694,19 +694,19 @@ watch(currentResponse, addCopyButtons)
 }
 
 .attach-btn .material-symbols-outlined {
-  font-size: 20px;
+  font-size: 18px;
 }
 
 .input-row textarea {
   flex: 1;
-  min-height: 40px;
+  min-height: 36px;
   max-height: 120px;
-  padding: 10px 14px;
+  padding: 8px 14px;
   background: var(--bg-main);
   border: var(--border-base);
-  border-radius: 20px;
+  border-radius: 18px;
   color: var(--c-text-main);
-  font-size: 0.9rem;
+  font-size: 0.875rem;
   font-family: inherit;
   resize: none;
   outline: none;
@@ -728,8 +728,8 @@ watch(currentResponse, addCopyButtons)
 }
 
 .action-btn {
-  width: 36px;
-  height: 36px;
+  width: 32px;
+  height: 32px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -756,7 +756,7 @@ watch(currentResponse, addCopyButtons)
 }
 
 .action-btn .material-symbols-outlined {
-  font-size: 20px;
+  font-size: 18px;
 }
 
 .spinning {
