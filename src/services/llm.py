@@ -477,11 +477,17 @@ class LLMService:
         temperature: float | None = None,
         job_id: str | None = None,
         paper_id: str | None = None,
+        provider_id: str | None = None,
+        model_id: str | None = None,
     ) -> str:
         """生成文本 - 自动选择 CLI 或 SDK 模式
 
         CLI模式已集成熔断器，SDK模式也添加熔断器保护。
         集成审计服务和预算管理。
+
+        Args:
+            provider_id: LLM提供商ID（如果提供则覆盖默认）
+            model_id: 模型ID（如果提供则覆盖tier选择）
         """
         # 预算检查
         estimated_tokens = estimate_tokens(prompt)
@@ -506,7 +512,7 @@ class LLMService:
             if self.use_cli:
                 result = await self._call_cli(prompt, system_prompt, max_tokens)
             else:
-                result = await self._generate_sdk(prompt, system_prompt, tier, max_tokens, temperature)
+                result = await self._generate_sdk(prompt, system_prompt, tier, max_tokens, temperature, model_id)
 
             # 记录 token 使用
             output_tokens = estimate_tokens(result)
@@ -530,6 +536,7 @@ class LLMService:
         tier: ModelTier = ModelTier.SONNET,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        model_id: str | None = None,
     ) -> str:
         """SDK 模式生成（带熔断器保护）"""
         self._stats["total_calls"] += 1
@@ -542,7 +549,8 @@ class LLMService:
                 return await self._generate_chunked(prompt, system_prompt, tier, max_tokens)
 
             client = anthropic.Anthropic()
-            model = self._get_model_name(tier)
+            # 优先使用显式指定的 model_id，否则使用 tier 映射
+            model = model_id if model_id else self._get_model_name(tier)
 
             response = client.messages.create(
                 model=model,
@@ -1105,6 +1113,8 @@ class LLMService:
         max_tokens: int | None = None,
         job_id: str | None = None,
         paper_id: str | None = None,
+        provider_id: str | None = None,
+        model_id: str | None = None,
     ) -> AsyncGenerator[str, None]:
         """流式生成文本
 
@@ -1115,6 +1125,8 @@ class LLMService:
             max_tokens: 最大token数
             job_id: 任务ID（用于审计）
             paper_id: 论文ID（用于审计）
+            provider_id: LLM提供商ID（如果提供则覆盖默认）
+            model_id: 模型ID（如果提供则覆盖tier选择）
 
         Yields:
             文本块
@@ -1144,7 +1156,8 @@ class LLMService:
         try:
             # 使用异步客户端
             client = anthropic.AsyncAnthropic()
-            model = self._get_model_name(tier)
+            # 优先使用显式指定的 model_id，否则使用 tier 映射
+            model = model_id if model_id else self._get_model_name(tier)
 
             full_response = ""
 

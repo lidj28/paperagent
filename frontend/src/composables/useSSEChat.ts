@@ -1,5 +1,6 @@
 import { ref, shallowRef } from 'vue'
 import type { ChatEvent, SelectionContext, ChatMessage } from '@/api/pdfChat'
+import { useProvidersStore } from '@/stores/providers'
 
 export interface UseSSEChatOptions {
   onChunk?: (content: string) => void
@@ -15,6 +16,7 @@ export function useSSEChat(sessionId: ref<string>, options: UseSSEChatOptions = 
   const error = ref<string | null>(null)
   const messages = shallowRef<ChatMessage[]>([])
   const abortController = shallowRef<AbortController | null>(null)
+  const providersStore = useProvidersStore()
 
   /**
    * Send a message and stream the response
@@ -40,11 +42,19 @@ export function useSSEChat(sessionId: ref<string>, options: UseSSEChatOptions = 
     // Create abort controller for cancellation
     abortController.value = new AbortController()
 
+    // Get current model selection
+    const activeModel = providersStore.activeModel
+
     try {
       const response = await fetch(`/api/pdf-chat/sessions/${sessionId.value}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message, selection }),
+        body: JSON.stringify({
+          message,
+          selection,
+          provider_id: activeModel?.providerId || null,
+          model_id: activeModel?.modelId || null,
+        }),
         signal: abortController.value.signal,
       })
 

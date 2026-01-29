@@ -120,6 +120,8 @@ class ChatRequest(BaseModel):
 
     message: str = Field(..., min_length=1, description="用户消息")
     selection: Optional[SelectionContext] = Field(None, description="选区上下文")
+    provider_id: Optional[str] = Field(None, description="LLM提供商ID")
+    model_id: Optional[str] = Field(None, description="模型ID")
 
 
 class ChatResponse(BaseModel):

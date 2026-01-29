@@ -191,7 +191,9 @@ class PDFChatService:
         session_id: str,
         message: str,
         selection: Optional[SelectionContext] = None,
-        max_history: int = 10
+        max_history: int = 10,
+        provider_id: Optional[str] = None,
+        model_id: Optional[str] = None,
     ) -> AsyncGenerator[dict, None]:
         """执行问答（流式输出）(v2.0)
 
@@ -200,6 +202,8 @@ class PDFChatService:
             message: 用户消息
             selection: 选区上下文
             max_history: 包含的历史消息轮数
+            provider_id: LLM提供商ID
+            model_id: 模型ID
 
         Yields:
             流式响应块：
@@ -245,7 +249,7 @@ class PDFChatService:
 
         # 生成回复
         assistant_content = ""
-        async for chunk in self._generate_response(prompt):
+        async for chunk in self._generate_response(prompt, provider_id, model_id):
             assistant_content += chunk
             yield {"type": "chunk", "content": chunk}
 
@@ -652,16 +656,28 @@ class PDFChatService:
 
         return prompt
 
-    async def _generate_response(self, prompt: str) -> AsyncGenerator[str, None]:
+    async def _generate_response(
+        self,
+        prompt: str,
+        provider_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+    ) -> AsyncGenerator[str, None]:
         """生成LLM响应（真正的流式输出）
 
         使用 LLM 服务的流式生成 API，实现真正的流式输出。
+
+        Args:
+            prompt: 提示词
+            provider_id: LLM提供商ID (如果为None则使用默认)
+            model_id: 模型ID (如果为None则使用默认)
         """
         try:
             # 使用 LLM 服务的流式生成
             async for chunk in self.llm.generate_stream(
                 prompt=prompt,
-                tier=ModelTier.SONNET,
+                tier=ModelTier.SONNET,  # fallback tier
+                provider_id=provider_id,
+                model_id=model_id,
             ):
                 yield chunk
         except Exception as e:
@@ -673,6 +689,8 @@ class PDFChatService:
             response = await self.llm.generate(
                 prompt=prompt,
                 tier=ModelTier.SONNET,
+                provider_id=provider_id,
+                model_id=model_id,
             )
 
             # 按句子分割，模拟流式输出
