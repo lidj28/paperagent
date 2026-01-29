@@ -15,9 +15,13 @@
     --bg-main: #0B0E14;
     --bg-panel: rgba(20, 26, 35, 0.7);
     --bg-panel-hover: rgba(30, 40, 50, 0.85);
+    --bg-card: #1a1a2e;
+    --bg-dropdown: #1a1a2e;
 
     --c-primary: #00F2FF;
     --c-primary-dim: rgba(0, 242, 255, 0.15);
+    --c-primary-bright: #33f5ff;
+    --c-tag-bg: rgba(0, 150, 160, 0.8);
     --c-secondary: #00FF9D;
     --c-alert: #FF3E3E;
 
@@ -35,16 +39,20 @@
     --bg-main: #F3F4F6;
     --bg-panel: rgba(255, 255, 255, 0.85);
     --bg-panel-hover: #FFFFFF;
+    --bg-card: #FFFFFF;
+    --bg-dropdown: #FFFFFF;
 
     --c-primary: #006064;
     --c-primary-dim: rgba(0, 96, 100, 0.08);
+    --c-primary-bright: #00838f;
+    --c-tag-bg: #006064;
     --c-secondary: #00897B;
     --c-alert: #D32F2F;
 
     --c-text-main: #111827;
     --c-text-muted: #4B5563;
 
-    --border-base: 1px solid rgba(0, 0, 0, 0.08);
+    --border-base: 1px solid rgba(0, 0, 0, 0.12);
     --border-accent: 1px solid rgba(0, 96, 100, 0.3);
 
     --grid-opacity: 0.4;

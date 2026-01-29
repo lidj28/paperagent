@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, nextTick, watch } from 'vue'
 import { useSSEChat } from '@/composables/useSSEChat'
+import { useProvidersStore } from '@/stores/providers'
+import ModelSelector from '@/components/chat/ModelSelector.vue'
 import { marked } from 'marked'
 import hljs from 'highlight.js'
 
@@ -22,6 +24,7 @@ const props = defineProps<{
 
 const sessionIdRef = computed(() => props.sessionId)
 const { isStreaming, currentResponse, error, messages, sendMessage, cancelStream, loadMessages } = useSSEChat(sessionIdRef)
+const providersStore = useProvidersStore()
 
 const inputText = ref('')
 const messagesContainer = ref<HTMLDivElement | null>(null)
@@ -36,6 +39,7 @@ const quickPrompts = [
 
 // Load message history on mount
 onMounted(async () => {
+  providersStore.initialize()
   await loadMessages()
   scrollToBottom()
 })
@@ -160,12 +164,10 @@ watch(currentResponse, addCopyButtons)
   <div class="chat-panel">
     <!-- Header -->
     <div class="chat-header">
-      <span class="header-title">AI Assistant</span>
-      <div class="header-actions">
-        <button class="header-btn" title="Clear conversation" @click="clearMessages">
-          <span class="material-symbols-outlined">delete_sweep</span>
-        </button>
-      </div>
+      <ModelSelector :compact="true" :show-provider-name="false" />
+      <button class="header-btn" title="清空对话" @click="clearMessages">
+        <span class="material-symbols-outlined">delete_sweep</span>
+      </button>
     </div>
 
     <!-- Messages -->
@@ -319,19 +321,10 @@ watch(currentResponse, addCopyButtons)
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 12px;
+  gap: 8px;
+  padding: 8px 12px;
   border-bottom: var(--border-base);
   background: var(--bg-panel);
-}
-
-.header-title {
-  font-size: 0.85rem;
-  font-weight: 600;
-}
-
-.header-actions {
-  display: flex;
-  gap: 4px;
 }
 
 .header-btn {

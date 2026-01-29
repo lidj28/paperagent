@@ -39,7 +39,7 @@ const categoryColor = computed(() => {
   if (props.paper.recommendation === 'recommended') return 'var(--c-primary)'
   if (props.paper.source === 'arxiv') return '#B31B1B'
   if (props.paper.source === 'huggingface') return '#FFD21E'
-  return 'var(--c-primary-dim)'
+  return 'var(--c-tag-bg)'
 })
 
 function handleRead() {
@@ -106,11 +106,11 @@ function handleAnalysis() {
     <!-- Score (if analyzed) -->
     <div v-if="paper.score" style="margin-bottom: 12px;">
       <div style="display: flex; align-items: center; gap: 8px;">
-        <div style="flex: 1; height: 4px; background: #333; border-radius: 2px; overflow: hidden;">
+        <div class="score-bar-bg">
           <div
+            class="score-bar-fill"
             :style="{
               width: (paper.score * 10) + '%',
-              height: '100%',
               background: paper.score >= 8 ? 'var(--c-secondary)' : paper.score >= 6 ? 'var(--c-primary)' : 'var(--c-alert)',
             }"
           ></div>
@@ -164,6 +164,18 @@ function handleAnalysis() {
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.5px;
+}
+
+.score-bar-bg {
+  flex: 1;
+  height: 4px;
+  background: var(--c-primary-dim);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.score-bar-fill {
+  height: 100%;
 }
 
 .btn-report {

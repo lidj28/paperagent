@@ -1,4 +1,4 @@
-import { ref, shallowRef, type Ref } from 'vue'
+import { ref, shallowRef } from 'vue'
 import type { ChatEvent, SelectionContext, ChatMessage } from '@/api/pdfChat'
 
 export interface UseSSEChatOptions {
@@ -9,7 +9,7 @@ export interface UseSSEChatOptions {
   onError?: (error: string) => void
 }
 
-export function useSSEChat(sessionId: Ref<string>, options: UseSSEChatOptions = {}) {
+export function useSSEChat(sessionId: ref<string>, options: UseSSEChatOptions = {}) {
   const isStreaming = ref(false)
   const currentResponse = ref('')
   const error = ref<string | null>(null)

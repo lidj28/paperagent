@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import HudCard from '@/components/common/HudCard.vue'
+import ProviderList from '@/components/settings/ProviderList.vue'
 import { useTheme } from '@/composables/useTheme'
 import { getSettings, saveSettings, type Settings } from '@/api/settings'
 import api from '@/api/client'
 
 const { isDark, toggleTheme } = useTheme()
+
+// Active tab for settings sections
+const activeTab = ref<'providers' | 'general'>('providers')
 
 const loading = ref(true)
 const error = ref<string | null>(null)
@@ -120,20 +124,54 @@ async function exportData() {
         <span v-if="saveMessage" :class="saveMessage.includes('Failed') ? 'text-red' : 'text-green'">
           {{ saveMessage }}
         </span>
-        <button class="btn-cyber" :disabled="saving" @click="handleSave">
+        <button v-if="activeTab === 'general'" class="btn-cyber" :disabled="saving" @click="handleSave">
           <span v-if="saving" class="material-symbols-outlined spinning">sync</span>
           {{ saving ? 'SAVING...' : 'SAVE ALL' }}
         </button>
       </div>
     </div>
 
-    <!-- Loading State -->
-    <div v-if="loading" class="loading-state">
-      <span class="material-symbols-outlined spinning text-cyan">sync</span>
-      <p class="text-muted">Loading settings...</p>
+    <!-- Tab Navigation -->
+    <div class="settings-tabs">
+      <button
+        class="tab-btn"
+        :class="{ active: activeTab === 'providers' }"
+        @click="activeTab = 'providers'"
+      >
+        <span class="material-symbols-outlined">smart_toy</span>
+        模型提供商
+      </button>
+      <button
+        class="tab-btn"
+        :class="{ active: activeTab === 'general' }"
+        @click="activeTab = 'general'"
+      >
+        <span class="material-symbols-outlined">settings</span>
+        通用设置
+      </button>
     </div>
 
-    <div v-else class="settings-grid">
+    <!-- Tab Content: Providers -->
+    <div v-if="activeTab === 'providers'" class="tab-content">
+      <HudCard class="full-width">
+        <h3 class="section-title">
+          <span class="material-symbols-outlined text-cyan">smart_toy</span>
+          LLM 提供商配置
+        </h3>
+        <p class="section-desc">配置 AI 模型提供商，支持 OpenAI、Anthropic、Gemini 等多种服务</p>
+        <ProviderList />
+      </HudCard>
+    </div>
+
+    <!-- Tab Content: General Settings -->
+    <div v-else-if="activeTab === 'general'" class="tab-content">
+      <!-- Loading State -->
+      <div v-if="loading" class="loading-state">
+        <span class="material-symbols-outlined spinning text-cyan">sync</span>
+        <p class="text-muted">Loading settings...</p>
+      </div>
+
+      <div v-else class="settings-grid">
       <!-- API Configuration -->
       <HudCard>
         <h3 class="section-title">
@@ -378,6 +416,7 @@ async function exportData() {
           Export includes papers, analyses, and settings. Cache includes local storage data.
         </p>
       </HudCard>
+      </div>
     </div>
   </div>
 </template>
@@ -391,7 +430,7 @@ async function exportData() {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  margin-bottom: 30px;
+  margin-bottom: 20px;
 }
 
 .view-header h1 {
@@ -404,6 +443,62 @@ async function exportData() {
   align-items: center;
   gap: 12px;
   font-size: 0.85rem;
+}
+
+/* Tab Navigation */
+.settings-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 24px;
+  border-bottom: var(--border-base);
+  padding-bottom: 0;
+}
+
+.tab-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 20px;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--c-text-muted);
+  font-size: 0.9rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  margin-bottom: -1px;
+}
+
+.tab-btn:hover {
+  color: var(--c-text-main);
+}
+
+.tab-btn.active {
+  color: var(--c-primary);
+  border-bottom-color: var(--c-primary);
+}
+
+.tab-btn .material-symbols-outlined {
+  font-size: 20px;
+}
+
+.tab-content {
+  animation: fadeIn 0.2s ease;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.full-width {
+  width: 100%;
+}
+
+.section-desc {
+  font-size: 0.85rem;
+  color: var(--c-text-muted);
+  margin-bottom: 20px;
 }
 
 .loading-state {

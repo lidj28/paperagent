@@ -45,17 +45,11 @@ export interface ChatMessage {
   timestamp: string
 }
 
-// 选区类型 - 与后端 SelectionType 对齐（使用小写）
-export type SelectionType = 'text' | 'bbox' | 'table_cell' | 'element'
-
 export interface SelectionContext {
-  type: SelectionType
-  text?: string
-  page_index?: number
-  bbox?: { x0: number; y0: number; x1: number; y1: number } | null
-  element_id?: string
-  row?: number
-  col?: number
+  text: string
+  type?: 'TEXT' | 'BBOX' | 'TABLE_CELL' | 'ELEMENT'
+  page?: number
+  bbox?: number[]
 }
 
 export interface ChatEvent {
