@@ -35,6 +35,7 @@ from src.web.routes import lectures as lectures_routes
 from src.web.routes import tools as tools_routes
 from src.web.routes import knowledge as knowledge_routes
 from src.web import mcp_routes
+from src.web.routes import providers as providers_routes
 
 # 创建FastAPI应用
 app = FastAPI(
@@ -72,6 +73,7 @@ app.include_router(lectures_routes.router)
 app.include_router(tools_routes.router)
 app.include_router(knowledge_routes.router)
 app.include_router(mcp_routes.router)
+app.include_router(providers_routes.router)
 
 
 # ==================== MCP 生命周期 ====================
