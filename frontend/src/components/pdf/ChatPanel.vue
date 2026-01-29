@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, nextTick, watch } from 'vue'
 import { useSSEChat } from '@/composables/useSSEChat'
+import { useAttachments } from '@/composables/useAttachments'
 import { useProvidersStore } from '@/stores/providers'
 import ModelSelector from '@/components/chat/ModelSelector.vue'
+import AttachmentBar from '@/components/pdf-chat/chat/AttachmentBar.vue'
 import { marked } from 'marked'
 import hljs from 'highlight.js'
 
@@ -28,6 +30,18 @@ const providersStore = useProvidersStore()
 
 const inputText = ref('')
 const messagesContainer = ref<HTMLDivElement | null>(null)
+const fileInputRef = ref<HTMLInputElement | null>(null)
+
+// Attachments
+const {
+  attachments,
+  hasAttachments,
+  addFile,
+  addFiles,
+  removeAttachment,
+  clearAttachments: clearAtts,
+  handlePaste,
+} = useAttachments()
 
 // Quick prompts
 const quickPrompts = [
@@ -82,6 +96,7 @@ async function handleSend() {
   if (!text || isStreaming.value) return
 
   inputText.value = ''
+  clearAtts()
   await sendMessage(text)
 }
 
@@ -90,6 +105,25 @@ function handleKeyDown(event: KeyboardEvent) {
     event.preventDefault()
     handleSend()
   }
+}
+
+async function handleInputPaste(event: ClipboardEvent) {
+  const handled = await handlePaste(event)
+  if (handled) {
+    event.preventDefault()
+  }
+}
+
+function triggerFileAttach() {
+  fileInputRef.value?.click()
+}
+
+async function handleFileAttach(event: Event) {
+  const input = event.target as HTMLInputElement
+  if (input.files) {
+    await addFiles(input.files)
+  }
+  input.value = ''
 }
 
 function handleQuickPrompt(prompt: string) {
@@ -276,32 +310,59 @@ watch(currentResponse, addCopyButtons)
 
     <!-- Input area -->
     <div class="input-area">
-      <textarea
-        v-model="inputText"
-        placeholder="Ask a question about this PDF..."
-        :disabled="isStreaming"
-        rows="1"
-        @keydown="handleKeyDown"
-        @input="(e) => { const t = e.target as HTMLTextAreaElement; t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 120) + 'px' }"
+      <!-- Hidden file input for attachments -->
+      <input
+        ref="fileInputRef"
+        type="file"
+        multiple
+        accept="image/*,.pdf,.txt,.md,.csv,.json,.py,.js,.ts,.yaml,.yml,.log"
+        style="display: none;"
+        @change="handleFileAttach"
       />
-      <div class="input-actions">
+
+      <!-- Attachment bar -->
+      <AttachmentBar
+        :attachments="attachments"
+        @remove="removeAttachment"
+      />
+
+      <div class="input-row">
         <button
-          v-if="isStreaming"
-          class="action-btn stop"
-          title="Stop generating"
-          @click="cancelStream"
+          class="attach-btn"
+          title="Attach file"
+          :disabled="isStreaming"
+          @click="triggerFileAttach"
         >
-          <span class="material-symbols-outlined">stop</span>
+          <span class="material-symbols-outlined">attach_file</span>
         </button>
-        <button
-          v-else
-          class="action-btn send"
-          :disabled="!inputText.trim()"
-          title="Send message"
-          @click="handleSend"
-        >
-          <span class="material-symbols-outlined">arrow_upward</span>
-        </button>
+        <textarea
+          v-model="inputText"
+          placeholder="Ask a question about this PDF..."
+          :disabled="isStreaming"
+          rows="1"
+          @keydown="handleKeyDown"
+          @paste="handleInputPaste"
+          @input="(e) => { const t = e.target as HTMLTextAreaElement; t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 120) + 'px' }"
+        />
+        <div class="input-actions">
+          <button
+            v-if="isStreaming"
+            class="action-btn stop"
+            title="Stop generating"
+            @click="cancelStream"
+          >
+            <span class="material-symbols-outlined">stop</span>
+          </button>
+          <button
+            v-else
+            class="action-btn send"
+            :disabled="!inputText.trim() && !hasAttachments"
+            title="Send message"
+            @click="handleSend"
+          >
+            <span class="material-symbols-outlined">arrow_upward</span>
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -573,15 +634,49 @@ watch(currentResponse, addCopyButtons)
 
 /* Input area */
 .input-area {
-  padding: 12px;
   border-top: var(--border-base);
   display: flex;
-  gap: 8px;
-  align-items: flex-end;
+  flex-direction: column;
   background: var(--bg-panel);
 }
 
-.input-area textarea {
+.input-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  padding: 12px;
+}
+
+.attach-btn {
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--c-text-muted);
+  cursor: pointer;
+  border-radius: 50%;
+  transition: all 0.15s ease;
+  flex-shrink: 0;
+}
+
+.attach-btn:hover:not(:disabled) {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
+.attach-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+.attach-btn .material-symbols-outlined {
+  font-size: 20px;
+}
+
+.input-row textarea {
   flex: 1;
   min-height: 40px;
   max-height: 120px;
@@ -598,11 +693,11 @@ watch(currentResponse, addCopyButtons)
   overflow-y: auto;
 }
 
-.input-area textarea:focus {
+.input-row textarea:focus {
   border-color: var(--c-primary);
 }
 
-.input-area textarea:disabled {
+.input-row textarea:disabled {
   opacity: 0.5;
 }
 
