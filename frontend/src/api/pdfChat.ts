@@ -114,6 +114,17 @@ export async function deleteSession(sessionId: string): Promise<{
 }
 
 /**
+ * Rename a session
+ */
+export async function renameSession(sessionId: string, title: string): Promise<{
+  success: boolean
+  message: string
+}> {
+  const response = await api.patch(`/pdf-chat/sessions/${sessionId}`, { title })
+  return response.data
+}
+
+/**
  * Get message history for a session
  */
 export async function getMessages(sessionId: string, limit = 50, offset = 0): Promise<{

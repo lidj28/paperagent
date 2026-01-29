@@ -1034,6 +1034,10 @@ class DatabaseService:
             print(f"Error clearing PDF chat messages: {e}")
             return False
 
+    def rename_pdf_chat_session(self, session_id: str, new_title: str) -> bool:
+        """重命名PDF问答会话"""
+        return self.update_pdf_chat_session(session_id, {"title": new_title})
+
     # ==================== Module A: 文档契约相关方法 ====================
 
     def add_document(self, document_data: dict) -> bool:

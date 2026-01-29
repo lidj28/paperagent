@@ -206,6 +206,27 @@ async def delete_session(session_id: str):
     )
 
 
+class RenameRequest(BaseModel):
+    title: str
+
+
+@router.patch("/sessions/{session_id}", response_model=DeleteResponse)
+async def rename_session(session_id: str, request: RenameRequest):
+    """重命名会话"""
+    service = get_pdf_chat_service()
+
+    session = service.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    success = service.rename_session(session_id, request.title)
+
+    return DeleteResponse(
+        success=success,
+        message="会话已重命名" if success else "重命名失败",
+    )
+
+
 @router.post("/sessions/{session_id}/chat")
 async def chat(session_id: str, request: ChatRequest):
     """发送消息并获取流式响应

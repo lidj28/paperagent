@@ -482,6 +482,10 @@ class PDFChatService:
         """清空会话消息"""
         return self.db.clear_pdf_chat_messages(session_id)
 
+    def rename_session(self, session_id: str, new_title: str) -> bool:
+        """重命名会话"""
+        return self.db.rename_pdf_chat_session(session_id, new_title)
+
     # =========================================================================
     # 私有方法
     # =========================================================================

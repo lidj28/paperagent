@@ -12,10 +12,10 @@ import SplitPane from '@/components/pdf-chat/layout/SplitPane.vue'
 import PanelContainer from '@/components/pdf-chat/layout/PanelContainer.vue'
 import PdfViewer from '@/components/pdf/PdfViewer.vue'
 import ChatPanel from '@/components/pdf/ChatPanel.vue'
-import SessionList from '@/components/pdf/SessionList.vue'
+import SessionListEnhanced from '@/components/pdf-chat/session/SessionListEnhanced.vue'
 
 import { useLayoutStore, type SidePanel } from '@/stores/pdfChatLayout'
-import { getSessions, getSession, uploadPdf, type SessionInfo, type SessionDetail } from '@/api/pdfChat'
+import { getSessions, getSession, uploadPdf, renameSession, type SessionInfo, type SessionDetail } from '@/api/pdfChat'
 
 const route = useRoute()
 const router = useRouter()
@@ -120,6 +120,22 @@ function handleSessionDeleted(sessionId: string) {
   sessions.value = sessions.value.filter(s => s.id !== sessionId)
   if (currentSessionId.value === sessionId) {
     router.push('/pdf-reader')
+  }
+}
+
+async function handleSessionRename(sessionId: string, newTitle: string) {
+  try {
+    await renameSession(sessionId, newTitle)
+    // 更新本地数据
+    const session = sessions.value.find(s => s.id === sessionId)
+    if (session) {
+      session.title = newTitle
+    }
+    if (currentSession.value?.id === sessionId) {
+      currentSession.value.title = newTitle
+    }
+  } catch (e) {
+    error.value = 'Failed to rename session'
   }
 }
 
@@ -287,12 +303,13 @@ async function handleDrop(e: DragEvent) {
             </template>
 
             <!-- Sessions Panel -->
-            <SessionList
+            <SessionListEnhanced
               v-if="layout.sidePanel === 'sessions'"
               :sessions="sessions"
               :current-session-id="currentSessionId"
               @select="selectSession"
               @deleted="handleSessionDeleted"
+              @rename="handleSessionRename"
             />
 
             <!-- Chat Panel -->
