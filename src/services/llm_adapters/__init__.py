@@ -5,6 +5,8 @@
 - OpenAI Responses API (o1/o3 推理模型)
 - Anthropic Messages API (Claude 系列)
 - Google Gemini API
+- OpenAI Images API (DALL-E)
+- Jina Rerank API
 
 使用示例:
     from src.services.llm_adapters import (
@@ -13,6 +15,8 @@
         GeminiAdapter,
         CompletionRequest,
         create_message,
+        ImageGenerator,
+        RerankService,
     )
 
     # 创建适配器
@@ -36,6 +40,14 @@
 
     # 使用完毕后关闭
     await adapter.close()
+
+    # OpenAI Images
+    gen = ImageGenerator(api_key="sk-...")
+    result = await gen.generate(prompt="A cat", size="1024x1024")
+
+    # Jina Rerank
+    rerank = RerankService(api_key="jina_...")
+    result = await rerank.rerank(query="search query", documents=["doc1", "doc2"])
 """
 
 from .base import (
@@ -70,6 +82,10 @@ from .openai_chat import OpenAIChatAdapter
 from .openai_responses import OpenAIResponsesAdapter
 from .anthropic import AnthropicAdapter
 from .gemini import GeminiAdapter
+
+# Special capabilities
+from .llm_images import ImageGenerator, ImageGenerateRequest, ImageGenerateResponse
+from .llm_rerank import RerankService, RerankRequest, RerankResponse
 
 
 def create_adapter(
@@ -138,6 +154,13 @@ __all__ = [
     "OpenAIResponsesAdapter",
     "AnthropicAdapter",
     "GeminiAdapter",
+    # Special capabilities
+    "ImageGenerator",
+    "ImageGenerateRequest",
+    "ImageGenerateResponse",
+    "RerankService",
+    "RerankRequest",
+    "RerankResponse",
     # 工厂函数
     "create_adapter",
     # 辅助函数
