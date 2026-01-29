@@ -198,6 +198,17 @@ async function handleDrop(e: DragEvent) {
     await processUpload(files[0])
   }
 }
+
+// ── Quick Actions from PDF Viewer ──────────────────────────────────────────
+const pendingPrompt = ref<string | null>(null)
+const chatPanelRef = ref<InstanceType<typeof ChatPanel> | null>(null)
+
+function handleQuickAction(_type: string, prompt?: string) {
+  if (!prompt || !currentSession.value) return
+  // Switch to chat panel and set the prompt
+  layout.sidePanel = 'chat'
+  pendingPrompt.value = prompt
+}
 </script>
 
 <template>
@@ -279,7 +290,7 @@ async function handleDrop(e: DragEvent) {
             </div>
 
             <!-- PDF Viewer -->
-            <PdfViewer v-else :session="currentSession" />
+            <PdfViewer v-else :session="currentSession" @quick-action="handleQuickAction" />
           </div>
         </template>
 
@@ -316,6 +327,8 @@ async function handleDrop(e: DragEvent) {
             <ChatPanel
               v-else-if="layout.sidePanel === 'chat' && currentSession"
               :session-id="currentSession.id"
+              :pending-prompt="pendingPrompt"
+              @prompt-consumed="pendingPrompt = null"
             />
 
             <!-- Tools Panel (placeholder) -->
@@ -371,7 +384,7 @@ async function handleDrop(e: DragEvent) {
           </button>
         </div>
 
-        <PdfViewer v-else :session="currentSession" />
+        <PdfViewer v-else :session="currentSession" @quick-action="handleQuickAction" />
       </div>
     </div>
 

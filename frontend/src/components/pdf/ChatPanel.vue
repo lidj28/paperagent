@@ -22,6 +22,12 @@ marked.setOptions({
 
 const props = defineProps<{
   sessionId: string
+  /** Prompt injected from external source (e.g. quick action toolbar) */
+  pendingPrompt?: string | null
+}>()
+
+const emit = defineEmits<{
+  promptConsumed: []
 }>()
 
 const sessionIdRef = computed(() => props.sessionId)
@@ -62,6 +68,15 @@ onMounted(async () => {
 watch(() => props.sessionId, async () => {
   await loadMessages()
   scrollToBottom()
+})
+
+// Watch for injected prompts from quick actions
+watch(() => props.pendingPrompt, (prompt) => {
+  if (prompt && !isStreaming.value) {
+    inputText.value = prompt
+    emit('promptConsumed')
+    nextTick(() => handleSend())
+  }
 })
 
 // Scroll to bottom when new messages arrive

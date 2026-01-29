@@ -1,14 +1,26 @@
 <script setup lang="ts">
+/**
+ * PdfViewer - PDF document viewer with quick actions toolbar
+ *
+ * Uses browser's native PDF viewer via iframe.
+ * Includes a toggleable quick-actions toolbar for common AI prompts.
+ */
 import { ref, computed, watch } from 'vue'
 import { getPdfUrl, type SessionDetail } from '@/api/pdfChat'
+import SelectionToolbar from '@/components/pdf-chat/viewer/SelectionToolbar.vue'
 
 const props = defineProps<{
   session: SessionDetail
 }>()
 
+const emit = defineEmits<{
+  quickAction: [type: string, prompt?: string]
+}>()
+
 const iframeRef = ref<HTMLIFrameElement | null>(null)
 const isLoading = ref(true)
 const loadError = ref(false)
+const showToolbar = ref(false)
 
 const pdfUrl = computed(() => getPdfUrl(props.session.id))
 
@@ -16,6 +28,7 @@ const pdfUrl = computed(() => getPdfUrl(props.session.id))
 watch(() => props.session.id, () => {
   isLoading.value = true
   loadError.value = false
+  showToolbar.value = false
 })
 
 function handleLoad() {
@@ -25,6 +38,11 @@ function handleLoad() {
 function handleError() {
   isLoading.value = false
   loadError.value = true
+}
+
+function handleQuickAction(type: string, prompt?: string) {
+  emit('quickAction', type, prompt)
+  showToolbar.value = false
 }
 </script>
 
@@ -55,11 +73,28 @@ function handleError() {
       @error="handleError"
     />
 
+    <!-- Quick Actions Toolbar (floating) -->
+    <Transition name="toolbar">
+      <SelectionToolbar
+        v-if="showToolbar"
+        @action="handleQuickAction"
+      />
+    </Transition>
+
     <!-- Info Bar -->
     <div class="pdf-info-bar">
       <span class="material-symbols-outlined" style="font-size: 14px;">description</span>
       <span class="pdf-title">{{ session.filename }}</span>
       <span class="pdf-pages">{{ session.page_count }} pages</span>
+
+      <button
+        class="info-btn"
+        :class="{ active: showToolbar }"
+        title="Quick Actions"
+        @click="showToolbar = !showToolbar"
+      >
+        <span class="material-symbols-outlined">auto_fix_high</span>
+      </button>
     </div>
   </div>
 </template>
@@ -115,6 +150,43 @@ function handleError() {
 
 .pdf-pages {
   color: var(--c-text-muted);
+}
+
+.info-btn {
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--c-text-muted);
+  cursor: pointer;
+  border-radius: 4px;
+  transition: all 0.12s ease;
+  margin-left: 4px;
+}
+
+.info-btn:hover,
+.info-btn.active {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
+.info-btn .material-symbols-outlined {
+  font-size: 14px;
+}
+
+/* Toolbar transition */
+.toolbar-enter-active,
+.toolbar-leave-active {
+  transition: all 0.2s ease;
+}
+
+.toolbar-enter-from,
+.toolbar-leave-to {
+  opacity: 0;
+  transform: translateY(10px);
 }
 
 .spinning {
