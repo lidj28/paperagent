@@ -8,13 +8,15 @@ const props = withDefaults(defineProps<{
   maxSize?: number      // 最大百分比
   resizerSize?: number  // 分割线宽度
   storageKey?: string   // localStorage 存储键
+  reversed?: boolean    // 是否反转面板顺序（第二面板在左/上）
 }>(), {
   direction: 'horizontal',
   initialSize: 50,
   minSize: 20,
   maxSize: 80,
   resizerSize: 4,
-  storageKey: ''
+  storageKey: '',
+  reversed: false
 })
 
 const emit = defineEmits<{
@@ -49,9 +51,12 @@ watch(panelSize, (size) => {
 
 const isHorizontal = computed(() => props.direction === 'horizontal')
 
-const containerStyle = computed(() => ({
-  flexDirection: isHorizontal.value ? 'row' : 'column'
-}))
+const containerStyle = computed(() => {
+  if (isHorizontal.value) {
+    return { flexDirection: props.reversed ? 'row-reverse' : 'row' }
+  }
+  return { flexDirection: props.reversed ? 'column-reverse' : 'column' }
+})
 
 const firstPaneStyle = computed(() => {
   const prop = isHorizontal.value ? 'width' : 'height'
@@ -90,6 +95,11 @@ function onDrag(e: MouseEvent) {
     newSize = ((e.clientX - rect.left) / rect.width) * 100
   } else {
     newSize = ((e.clientY - rect.top) / rect.height) * 100
+  }
+
+  // 反转模式下，计算逆向位置
+  if (props.reversed) {
+    newSize = 100 - newSize
   }
 
   // 限制范围

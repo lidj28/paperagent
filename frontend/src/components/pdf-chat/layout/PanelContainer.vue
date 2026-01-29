@@ -3,13 +3,21 @@
  * PanelContainer - 侧面板容器
  * 包含标题栏和内容区域的可关闭面板
  */
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   title: string
   icon?: string
-}>()
+  /** 是否显示位置切换按钮 */
+  showPositionToggle?: boolean
+  /** 当前面板位置 */
+  position?: 'left' | 'right'
+}>(), {
+  showPositionToggle: false,
+  position: 'right'
+})
 
 const emit = defineEmits<{
   (e: 'close'): void
+  (e: 'togglePosition'): void
 }>()
 </script>
 
@@ -22,6 +30,16 @@ const emit = defineEmits<{
       </div>
       <div class="panel-actions">
         <slot name="actions"></slot>
+        <button
+          v-if="showPositionToggle"
+          class="hdr-btn"
+          :title="position === 'right' ? 'Move to left' : 'Move to right'"
+          @click="emit('togglePosition')"
+        >
+          <span class="material-symbols-outlined">
+            {{ position === 'right' ? 'chevron_left' : 'chevron_right' }}
+          </span>
+        </button>
         <button class="hdr-btn" title="Close" @click="emit('close')">
           <span class="material-symbols-outlined">close</span>
         </button>

@@ -268,6 +268,7 @@ function handlePromptTemplateUse(prompt: string) {
         :initial-size="layout.splitSize"
         :min-size="25"
         :max-size="75"
+        :reversed="layout.panelPosition === 'left'"
         storage-key="pdf-chat-main"
         @resize-end="layout.setSplitSize($event)"
       >
@@ -307,7 +308,10 @@ function handlePromptTemplateUse(prompt: string) {
           <PanelContainer
             :title="panelTitle"
             :icon="panelIcon"
+            :show-position-toggle="true"
+            :position="layout.panelPosition"
             @close="layout.sidePanel = null"
+            @toggle-position="layout.togglePanelPosition"
           >
             <template #actions>
               <!-- Panel-specific actions -->

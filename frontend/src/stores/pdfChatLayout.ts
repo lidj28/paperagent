@@ -2,11 +2,13 @@ import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
 
 export type SidePanel = 'sessions' | 'chat' | 'tools' | 'knowledge' | 'search' | 'prompts' | null
+export type PanelPosition = 'left' | 'right'
 
 export interface LayoutState {
   sidePanel: SidePanel
   splitSize: number       // PDF viewer 占比百分比
   sidePanelWidth: number  // 侧面板宽度百分比
+  panelPosition: PanelPosition  // 侧面板位置
 }
 
 const STORAGE_KEY = 'pdfchat_layout'
@@ -16,7 +18,7 @@ function loadState(): LayoutState {
     const saved = localStorage.getItem(STORAGE_KEY)
     if (saved) return JSON.parse(saved)
   } catch { /* ignore */ }
-  return { sidePanel: 'sessions', splitSize: 55, sidePanelWidth: 35 }
+  return { sidePanel: 'sessions', splitSize: 55, sidePanelWidth: 35, panelPosition: 'right' }
 }
 
 export const useLayoutStore = defineStore('pdfChatLayout', () => {
@@ -25,16 +27,18 @@ export const useLayoutStore = defineStore('pdfChatLayout', () => {
   const sidePanel = ref<SidePanel>(saved.sidePanel)
   const splitSize = ref(saved.splitSize)
   const sidePanelWidth = ref(saved.sidePanelWidth)
+  const panelPosition = ref<PanelPosition>(saved.panelPosition || 'right')
 
   function persist() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       sidePanel: sidePanel.value,
       splitSize: splitSize.value,
-      sidePanelWidth: sidePanelWidth.value
+      sidePanelWidth: sidePanelWidth.value,
+      panelPosition: panelPosition.value
     }))
   }
 
-  watch([sidePanel, splitSize, sidePanelWidth], persist, { deep: true })
+  watch([sidePanel, splitSize, sidePanelWidth, panelPosition], persist, { deep: true })
 
   function togglePanel(panel: SidePanel) {
     sidePanel.value = sidePanel.value === panel ? null : panel
@@ -44,11 +48,17 @@ export const useLayoutStore = defineStore('pdfChatLayout', () => {
     splitSize.value = Math.max(20, Math.min(80, size))
   }
 
+  function togglePanelPosition() {
+    panelPosition.value = panelPosition.value === 'right' ? 'left' : 'right'
+  }
+
   return {
     sidePanel,
     splitSize,
     sidePanelWidth,
+    panelPosition,
     togglePanel,
-    setSplitSize
+    setSplitSize,
+    togglePanelPosition
   }
 })
