@@ -15,6 +15,7 @@ defineProps<{
 
 const emit = defineEmits<{
   (e: 'click'): void
+  (e: 'dblclick'): void
   (e: 'contextmenu', event: MouseEvent): void
   (e: 'delete'): void
   (e: 'update:renameValue', value: string): void
@@ -54,6 +55,7 @@ function handleDelete(e: MouseEvent) {
     class="session-card"
     :class="{ active: isActive, pinned: isPinned, deleting: isDeleting }"
     @click="emit('click')"
+    @dblclick.stop="emit('dblclick')"
     @contextmenu="emit('contextmenu', $event)"
   >
     <div class="card-icon">

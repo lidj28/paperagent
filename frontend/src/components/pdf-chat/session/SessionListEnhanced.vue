@@ -46,6 +46,11 @@ const renameValue = ref('')
 // Delete state
 const deletingId = ref<string | null>(null)
 
+// Delete confirm dialog
+const deleteDialog = ref<{ visible: boolean; session: SessionInfo | null }>({
+  visible: false, session: null
+})
+
 // ── Computed ────────────────────────────────────────────────────────────────
 
 const filteredSessions = computed(() => {
@@ -145,9 +150,19 @@ function cancelRename() {
 }
 
 // Delete
-async function handleDelete(session: SessionInfo) {
+function showDeleteDialog(session: SessionInfo) {
   closeContextMenu()
-  if (!confirm(`Delete "${session.title}"?`)) return
+  deleteDialog.value = { visible: true, session }
+}
+
+function cancelDelete() {
+  deleteDialog.value = { visible: false, session: null }
+}
+
+async function confirmDelete() {
+  const session = deleteDialog.value.session
+  if (!session) return
+  deleteDialog.value = { visible: false, session: null }
 
   deletingId.value = session.id
   try {
@@ -222,8 +237,9 @@ if (typeof window !== 'undefined') {
             :is-deleting="deletingId === session.id"
             :rename-value="renameValue"
             @click="emit('select', session)"
+            @dblclick="startRename(session)"
             @contextmenu="showContextMenu($event, session)"
-            @delete="handleDelete(session)"
+            @delete="showDeleteDialog(session)"
             @update:rename-value="renameValue = $event"
             @finish-rename="finishRename"
             @cancel-rename="cancelRename"
@@ -243,8 +259,9 @@ if (typeof window !== 'undefined') {
             :is-deleting="deletingId === session.id"
             :rename-value="renameValue"
             @click="emit('select', session)"
+            @dblclick="startRename(session)"
             @contextmenu="showContextMenu($event, session)"
-            @delete="handleDelete(session)"
+            @delete="showDeleteDialog(session)"
             @update:rename-value="renameValue = $event"
             @finish-rename="finishRename"
             @cancel-rename="cancelRename"
@@ -264,8 +281,9 @@ if (typeof window !== 'undefined') {
             :is-deleting="deletingId === session.id"
             :rename-value="renameValue"
             @click="emit('select', session)"
+            @dblclick="startRename(session)"
             @contextmenu="showContextMenu($event, session)"
-            @delete="handleDelete(session)"
+            @delete="showDeleteDialog(session)"
             @update:rename-value="renameValue = $event"
             @finish-rename="finishRename"
             @cancel-rename="cancelRename"
@@ -285,8 +303,9 @@ if (typeof window !== 'undefined') {
             :is-deleting="deletingId === session.id"
             :rename-value="renameValue"
             @click="emit('select', session)"
+            @dblclick="startRename(session)"
             @contextmenu="showContextMenu($event, session)"
-            @delete="handleDelete(session)"
+            @delete="showDeleteDialog(session)"
             @update:rename-value="renameValue = $event"
             @finish-rename="finishRename"
             @cancel-rename="cancelRename"
@@ -314,10 +333,33 @@ if (typeof window !== 'undefined') {
             {{ isPinned(contextMenu.session!.id) ? 'Unpin' : 'Pin to top' }}
           </button>
           <div class="menu-divider"></div>
-          <button class="menu-item danger" @click="handleDelete(contextMenu.session!)">
+          <button class="menu-item danger" @click="showDeleteDialog(contextMenu.session!)">
             <span class="material-symbols-outlined">delete</span>
             Delete
           </button>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- Delete Confirmation Dialog -->
+    <Teleport to="body">
+      <Transition name="modal">
+        <div v-if="deleteDialog.visible" class="dialog-overlay" @click.self="cancelDelete">
+          <div class="delete-dialog">
+            <div class="dialog-icon">
+              <span class="material-symbols-outlined">warning</span>
+            </div>
+            <h3 class="dialog-title">Delete Session</h3>
+            <p class="dialog-message">
+              Are you sure you want to delete
+              <strong>"{{ deleteDialog.session?.title }}"</strong>?
+              This action cannot be undone.
+            </p>
+            <div class="dialog-actions">
+              <button class="btn-cancel" @click="cancelDelete">Cancel</button>
+              <button class="btn-delete" @click="confirmDelete">Delete</button>
+            </div>
+          </div>
         </div>
       </Transition>
     </Teleport>
@@ -491,6 +533,120 @@ if (typeof window !== 'undefined') {
 .fade-enter-from,
 .fade-leave-to {
   opacity: 0;
+  transform: scale(0.95);
+}
+
+/* Delete Dialog */
+.dialog-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 10001;
+}
+
+.delete-dialog {
+  background: var(--bg-panel, #111822);
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  border-radius: 12px;
+  padding: 24px;
+  width: 320px;
+  text-align: center;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+}
+
+.dialog-icon {
+  width: 48px;
+  height: 48px;
+  margin: 0 auto 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 62, 62, 0.12);
+  border-radius: 50%;
+}
+
+.dialog-icon .material-symbols-outlined {
+  font-size: 24px;
+  color: var(--c-alert, #ff3e3e);
+}
+
+.dialog-title {
+  margin: 0 0 8px;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--c-text-main, #e6e6e6);
+}
+
+.dialog-message {
+  margin: 0 0 20px;
+  font-size: 0.85rem;
+  color: var(--c-text-muted, #6b7280);
+  line-height: 1.5;
+}
+
+.dialog-message strong {
+  color: var(--c-text-main, #e6e6e6);
+}
+
+.dialog-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+}
+
+.btn-cancel,
+.btn-delete {
+  padding: 8px 20px;
+  border-radius: 6px;
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  border: none;
+  transition: all 0.15s ease;
+}
+
+.btn-cancel {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--c-text-main, #e6e6e6);
+}
+
+.btn-cancel:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.btn-delete {
+  background: var(--c-alert, #ff3e3e);
+  color: #fff;
+}
+
+.btn-delete:hover {
+  background: #e63535;
+}
+
+/* Modal transition */
+.modal-enter-active,
+.modal-leave-active {
+  transition: opacity 0.2s ease;
+}
+
+.modal-enter-active .delete-dialog,
+.modal-leave-active .delete-dialog {
+  transition: transform 0.2s ease;
+}
+
+.modal-enter-from,
+.modal-leave-to {
+  opacity: 0;
+}
+
+.modal-enter-from .delete-dialog {
+  transform: scale(0.9);
+}
+
+.modal-leave-to .delete-dialog {
   transform: scale(0.95);
 }
 </style>
