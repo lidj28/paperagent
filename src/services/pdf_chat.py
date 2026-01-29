@@ -175,8 +175,8 @@ class PDFChatService:
             indexed_chunks=len(chunks),
         )
 
-        # 保存到数据库
-        self.db.add_pdf_chat_session(session.model_dump())
+        # 保存到数据库 - 使用 mode='json' 确保 datetime 序列化为字符串
+        self.db.add_pdf_chat_session(session.model_dump(mode='json'))
 
         # 缓存索引
         self._session_indexes[session_id] = index

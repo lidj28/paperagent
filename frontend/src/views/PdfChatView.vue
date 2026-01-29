@@ -308,7 +308,7 @@ function handlePromptTemplateUse(prompt: string) {
           <PanelContainer
             :title="panelTitle"
             :icon="panelIcon"
-            :show-position-toggle="true"
+            :draggable="true"
             :position="layout.panelPosition"
             @close="layout.sidePanel = null"
             @toggle-position="layout.togglePanelPosition"
