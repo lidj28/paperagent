@@ -176,7 +176,9 @@ class PDFChatService:
         )
 
         # 保存到数据库 - 使用 mode='json' 确保 datetime 序列化为字符串
-        self.db.add_pdf_chat_session(session.model_dump(mode='json'))
+        session_data = session.model_dump(mode='json')
+        if not self.db.add_pdf_chat_session(session_data):
+            raise ValueError(f"Failed to save session to database: {session_id}")
 
         # 缓存索引
         self._session_indexes[session_id] = index

@@ -888,7 +888,9 @@ class DatabaseService:
                 conn.commit()
                 return True
         except Exception as e:
+            import traceback
             print(f"Error adding PDF chat session: {e}")
+            traceback.print_exc()
             return False
 
     def get_pdf_chat_session(self, session_id: str) -> Optional[dict]:

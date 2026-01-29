@@ -36,8 +36,8 @@ from src.web.routes import tools as tools_routes
 from src.web.routes import knowledge as knowledge_routes
 from src.web.routes import skills as skills_routes
 from src.web.routes import providers as providers_routes
+from src.web.routes import llm as llm_routes
 from src.web import mcp_routes
-from src.web.routes import providers as providers_routes
 
 # 创建FastAPI应用
 app = FastAPI(
@@ -52,6 +52,8 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:3000",  # Vite dev server
         "http://127.0.0.1:3000",
+        "http://localhost:5000",  # PDF Chat frontend
+        "http://127.0.0.1:5000",
         "http://localhost:8000",  # Backend default
         "http://127.0.0.1:8000",
         "http://localhost:8080",
@@ -76,8 +78,8 @@ app.include_router(tools_routes.router)
 app.include_router(knowledge_routes.router)
 app.include_router(skills_routes.router)
 app.include_router(providers_routes.router)
+app.include_router(llm_routes.router)
 app.include_router(mcp_routes.router)
-app.include_router(providers_routes.router)
 
 
 # ==================== MCP 生命周期 ====================

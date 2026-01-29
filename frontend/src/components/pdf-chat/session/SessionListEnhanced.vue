@@ -399,6 +399,11 @@ const SessionCard = {
     </div>
   `
 }
+
+// 注册组件 - Vue 3 需要这个来让 <script setup> 的模板识别 SessionCard
+export default {
+  components: { SessionCard }
+}
 </script>
 
 <style scoped>
