@@ -3,6 +3,7 @@ import { ref, computed, onMounted, nextTick, watch } from 'vue'
 import { useSSEChat } from '@/composables/useSSEChat'
 import { useAttachments } from '@/composables/useAttachments'
 import { useProvidersStore } from '@/stores/providers'
+import { clearMessages as clearMessagesApi } from '@/api/pdfChat'
 import ModelSelector from '@/components/chat/ModelSelector.vue'
 import AttachmentBar from '@/components/pdf-chat/chat/AttachmentBar.vue'
 import { marked } from 'marked'
@@ -170,8 +171,13 @@ async function copyCode(event: Event) {
 }
 
 // Clear all messages
-function clearMessages() {
-  messages.value = []
+async function clearMessages() {
+  try {
+    await clearMessagesApi(props.sessionId)
+    messages.value = []
+  } catch (e) {
+    console.error('Failed to clear messages:', e)
+  }
 }
 
 // Regenerate last response
