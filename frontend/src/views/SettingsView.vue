@@ -1,0 +1,670 @@
+<script setup lang="ts">
+import { ref, onMounted } from 'vue'
+import HudCard from '@/components/common/HudCard.vue'
+import { useTheme } from '@/composables/useTheme'
+import { getSettings, saveSettings, type Settings } from '@/api/settings'
+import api from '@/api/client'
+
+const { isDark, toggleTheme } = useTheme()
+
+const loading = ref(true)
+const error = ref<string | null>(null)
+const saving = ref(false)
+const saveMessage = ref<string | null>(null)
+
+// Health check state
+const healthStatus = ref<'unknown' | 'checking' | 'healthy' | 'error'>('unknown')
+const healthDetails = ref<Record<string, unknown> | null>(null)
+
+// Data sources configuration
+const DATA_SOURCES = [
+  { key: 'arxiv', name: 'arXiv', icon: 'school', description: 'Open-access academic papers' },
+  { key: 'semantic_scholar', name: 'Semantic Scholar', icon: 'hub', description: 'AI-powered research tool' },
+  { key: 'huggingface', name: 'Hugging Face', icon: 'smart_toy', description: 'ML models & datasets' },
+  { key: 'papers_with_code', name: 'Papers With Code', icon: 'code', description: 'ML papers with code' },
+  { key: 'pubmed', name: 'PubMed', icon: 'medical_services', description: 'Biomedical literature' },
+  { key: 'openreview', name: 'OpenReview', icon: 'rate_review', description: 'Open peer review' },
+  { key: 'dblp', name: 'DBLP', icon: 'computer', description: 'CS bibliography' },
+  { key: 'crossref', name: 'CrossRef', icon: 'link', description: 'DOI metadata' },
+]
+
+const settings = ref<Settings>({
+  sources: Object.fromEntries(DATA_SOURCES.map(s => [s.key, true])),
+  scheduler: { crawl_time: '08:00', report_time: '18:00', enabled: true },
+  notifications: { email: false, desktop: true, webhook: '' },
+  api_key: '',
+  auto_analyze: true,
+  analysis_depth: 'standard',
+})
+
+// Backend URL (local storage)
+const backendUrl = ref(localStorage.getItem('backend_url') || 'http://localhost:8100')
+
+onMounted(async () => {
+  try {
+    loading.value = true
+    const data = await getSettings()
+    settings.value = { ...settings.value, ...data }
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : 'Failed to load settings'
+  } finally {
+    loading.value = false
+  }
+})
+
+async function handleSave() {
+  try {
+    saving.value = true
+    saveMessage.value = null
+    localStorage.setItem('backend_url', backendUrl.value)
+    const result = await saveSettings(settings.value)
+    saveMessage.value = result.message || 'Settings saved'
+    setTimeout(() => { saveMessage.value = null }, 3000)
+  } catch (err) {
+    saveMessage.value = 'Failed to save settings'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function checkHealth() {
+  try {
+    healthStatus.value = 'checking'
+    healthDetails.value = null
+    const response = await api.get('/health')
+    healthDetails.value = response.data
+    healthStatus.value = 'healthy'
+  } catch {
+    healthStatus.value = 'error'
+  }
+}
+
+function toggleSource(key: string) {
+  settings.value.sources[key] = !settings.value.sources[key]
+}
+
+function clearCache() {
+  if (confirm('Clear all cached data? This cannot be undone.')) {
+    localStorage.clear()
+    sessionStorage.clear()
+    alert('Cache cleared. Please refresh the page.')
+    window.location.reload()
+  }
+}
+
+async function exportData() {
+  try {
+    const response = await api.get('/export', { responseType: 'blob' })
+    const blob = new Blob([response.data], { type: 'application/json' })
+    const url = window.URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `paperagent-export-${new Date().toISOString().split('T')[0]}.json`
+    a.click()
+    window.URL.revokeObjectURL(url)
+  } catch {
+    alert('Export failed. Check if backend is running.')
+  }
+}
+</script>
+
+<template>
+  <div class="settings-view">
+    <!-- Page Header -->
+    <div class="view-header">
+      <div>
+        <h1>SETTINGS</h1>
+        <p class="text-muted">Configure system preferences</p>
+      </div>
+      <div class="header-actions">
+        <span v-if="saveMessage" :class="saveMessage.includes('Failed') ? 'text-red' : 'text-green'">
+          {{ saveMessage }}
+        </span>
+        <button class="btn-cyber" :disabled="saving" @click="handleSave">
+          <span v-if="saving" class="material-symbols-outlined spinning">sync</span>
+          {{ saving ? 'SAVING...' : 'SAVE ALL' }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Loading State -->
+    <div v-if="loading" class="loading-state">
+      <span class="material-symbols-outlined spinning text-cyan">sync</span>
+      <p class="text-muted">Loading settings...</p>
+    </div>
+
+    <div v-else class="settings-grid">
+      <!-- API Configuration -->
+      <HudCard>
+        <h3 class="section-title">
+          <span class="material-symbols-outlined text-cyan">key</span>
+          API CONFIGURATION
+        </h3>
+
+        <div class="form-group">
+          <label>ANTHROPIC API KEY</label>
+          <input
+            v-model="settings.api_key"
+            type="password"
+            class="form-input"
+            placeholder="sk-ant-..."
+          />
+        </div>
+
+        <div class="form-group">
+          <label>ANALYSIS DEPTH</label>
+          <select v-model="settings.analysis_depth" class="form-input">
+            <option value="quick">Quick - Basic summary</option>
+            <option value="standard">Standard - Full analysis</option>
+            <option value="deep">Deep - Comprehensive review</option>
+          </select>
+        </div>
+      </HudCard>
+
+      <!-- Data Sources -->
+      <HudCard class="span-2">
+        <h3 class="section-title">
+          <span class="material-symbols-outlined text-cyan">source</span>
+          DATA SOURCES
+        </h3>
+
+        <div class="sources-grid">
+          <div
+            v-for="source in DATA_SOURCES"
+            :key="source.key"
+            class="source-item"
+            :class="{ enabled: settings.sources[source.key] }"
+            @click="toggleSource(source.key)"
+          >
+            <span class="material-symbols-outlined source-icon">{{ source.icon }}</span>
+            <div class="source-info">
+              <span class="source-name">{{ source.name }}</span>
+              <span class="source-desc">{{ source.description }}</span>
+            </div>
+            <span class="source-toggle material-symbols-outlined">
+              {{ settings.sources[source.key] ? 'toggle_on' : 'toggle_off' }}
+            </span>
+          </div>
+        </div>
+      </HudCard>
+
+      <!-- Appearance -->
+      <HudCard>
+        <h3 class="section-title">
+          <span class="material-symbols-outlined text-cyan">palette</span>
+          APPEARANCE
+        </h3>
+
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-label">Dark Mode</div>
+            <div class="toggle-desc">Use dark theme</div>
+          </div>
+          <button class="toggle-btn" :class="{ active: isDark }" @click="toggleTheme">
+            {{ isDark ? 'ON' : 'OFF' }}
+          </button>
+        </div>
+      </HudCard>
+
+      <!-- Analysis Settings -->
+      <HudCard>
+        <h3 class="section-title">
+          <span class="material-symbols-outlined text-cyan">analytics</span>
+          ANALYSIS
+        </h3>
+
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-label">Auto Analyze</div>
+            <div class="toggle-desc">Analyze papers on import</div>
+          </div>
+          <button
+            class="toggle-btn"
+            :class="{ active: settings.auto_analyze }"
+            @click="settings.auto_analyze = !settings.auto_analyze"
+          >
+            {{ settings.auto_analyze ? 'ON' : 'OFF' }}
+          </button>
+        </div>
+      </HudCard>
+
+      <!-- Notifications -->
+      <HudCard>
+        <h3 class="section-title">
+          <span class="material-symbols-outlined text-cyan">notifications</span>
+          NOTIFICATIONS
+        </h3>
+
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-label">Desktop Notifications</div>
+            <div class="toggle-desc">Browser push notifications</div>
+          </div>
+          <button
+            class="toggle-btn"
+            :class="{ active: settings.notifications.desktop }"
+            @click="settings.notifications.desktop = !settings.notifications.desktop"
+          >
+            {{ settings.notifications.desktop ? 'ON' : 'OFF' }}
+          </button>
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-label">Email Notifications</div>
+            <div class="toggle-desc">Daily digest emails</div>
+          </div>
+          <button
+            class="toggle-btn"
+            :class="{ active: settings.notifications.email }"
+            @click="settings.notifications.email = !settings.notifications.email"
+          >
+            {{ settings.notifications.email ? 'ON' : 'OFF' }}
+          </button>
+        </div>
+
+        <div class="form-group" style="margin-top: 16px;">
+          <label>WEBHOOK URL (OPTIONAL)</label>
+          <input
+            v-model="settings.notifications.webhook"
+            type="url"
+            class="form-input"
+            placeholder="https://hooks.slack.com/..."
+          />
+        </div>
+      </HudCard>
+
+      <!-- Scheduler -->
+      <HudCard>
+        <h3 class="section-title">
+          <span class="material-symbols-outlined text-cyan">schedule</span>
+          SCHEDULER
+        </h3>
+
+        <div class="toggle-row">
+          <div>
+            <div class="toggle-label">Scheduler Enabled</div>
+            <div class="toggle-desc">Automatic daily tasks</div>
+          </div>
+          <button
+            class="toggle-btn"
+            :class="{ active: settings.scheduler.enabled }"
+            @click="settings.scheduler.enabled = !settings.scheduler.enabled"
+          >
+            {{ settings.scheduler.enabled ? 'ON' : 'OFF' }}
+          </button>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label>CRAWL TIME</label>
+            <input
+              v-model="settings.scheduler.crawl_time"
+              type="time"
+              class="form-input"
+            />
+          </div>
+          <div class="form-group">
+            <label>REPORT TIME</label>
+            <input
+              v-model="settings.scheduler.report_time"
+              type="time"
+              class="form-input"
+            />
+          </div>
+        </div>
+      </HudCard>
+
+      <!-- Backend Configuration -->
+      <HudCard>
+        <h3 class="section-title">
+          <span class="material-symbols-outlined text-cyan">dns</span>
+          BACKEND
+        </h3>
+
+        <div class="form-group">
+          <label>BACKEND URL</label>
+          <input
+            v-model="backendUrl"
+            type="url"
+            class="form-input"
+            placeholder="http://localhost:8100"
+          />
+        </div>
+
+        <div class="health-check">
+          <button class="btn-ghost" @click="checkHealth">
+            <span v-if="healthStatus === 'checking'" class="material-symbols-outlined spinning">sync</span>
+            <span v-else class="material-symbols-outlined">monitor_heart</span>
+            CHECK HEALTH
+          </button>
+          <span v-if="healthStatus === 'healthy'" class="health-status healthy">
+            <span class="material-symbols-outlined">check_circle</span>
+            Connected
+          </span>
+          <span v-else-if="healthStatus === 'error'" class="health-status error">
+            <span class="material-symbols-outlined">error</span>
+            Disconnected
+          </span>
+        </div>
+
+        <div v-if="healthDetails" class="health-details">
+          <div v-for="(value, key) in healthDetails" :key="key" class="health-item">
+            <span class="health-key">{{ key }}:</span>
+            <span class="health-value">{{ value }}</span>
+          </div>
+        </div>
+      </HudCard>
+
+      <!-- Data Management -->
+      <HudCard>
+        <h3 class="section-title">
+          <span class="material-symbols-outlined text-cyan">storage</span>
+          DATA MANAGEMENT
+        </h3>
+
+        <div class="data-actions">
+          <button class="btn-ghost" @click="exportData">
+            <span class="material-symbols-outlined">download</span>
+            EXPORT DATA
+          </button>
+          <button class="btn-ghost danger" @click="clearCache">
+            <span class="material-symbols-outlined">delete_sweep</span>
+            CLEAR CACHE
+          </button>
+        </div>
+
+        <p class="text-muted" style="font-size: 0.75rem; margin-top: 12px;">
+          Export includes papers, analyses, and settings. Cache includes local storage data.
+        </p>
+      </HudCard>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.settings-view {
+  max-width: 1200px;
+}
+
+.view-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 30px;
+}
+
+.view-header h1 {
+  font-size: 1.8rem;
+  margin-bottom: 4px;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 0.85rem;
+}
+
+.loading-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 60px;
+}
+
+.loading-state .material-symbols-outlined {
+  font-size: 48px;
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+}
+
+.span-2 {
+  grid-column: span 2;
+}
+
+.section-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.95rem;
+  margin-bottom: 20px;
+  padding-bottom: 12px;
+  border-bottom: var(--border-base);
+}
+
+.section-title .material-symbols-outlined {
+  font-size: 20px;
+}
+
+.form-group {
+  margin-bottom: 16px;
+}
+
+.form-group label {
+  display: block;
+  font-size: 0.7rem;
+  color: var(--c-text-muted);
+  margin-bottom: 6px;
+  letter-spacing: 0.05em;
+}
+
+.form-input {
+  width: 100%;
+  padding: 10px 12px;
+  background: var(--bg-main);
+  border: var(--border-base);
+  color: var(--c-text-main);
+  font-size: 0.9rem;
+}
+
+.form-input:focus {
+  outline: none;
+  border-color: var(--c-primary);
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.toggle-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.toggle-row:last-of-type {
+  border-bottom: none;
+}
+
+.toggle-label {
+  font-weight: 500;
+  font-size: 0.9rem;
+}
+
+.toggle-desc {
+  font-size: 0.75rem;
+  color: var(--c-text-muted);
+  margin-top: 2px;
+}
+
+.toggle-btn {
+  padding: 6px 16px;
+  font-size: 0.75rem;
+  background: transparent;
+  border: 1px solid var(--c-primary);
+  color: var(--c-primary);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.toggle-btn.active {
+  background: var(--c-primary);
+  color: var(--bg-main);
+}
+
+/* Sources Grid */
+.sources-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+}
+
+.source-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  background: var(--bg-main);
+  border: var(--border-base);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.source-item:hover {
+  border-color: var(--c-primary-dim);
+}
+
+.source-item.enabled {
+  border-color: var(--c-primary);
+  background: var(--c-primary-dim);
+}
+
+.source-icon {
+  font-size: 24px;
+  color: var(--c-text-muted);
+}
+
+.source-item.enabled .source-icon {
+  color: var(--c-primary);
+}
+
+.source-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.source-name {
+  display: block;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.source-desc {
+  display: block;
+  font-size: 0.7rem;
+  color: var(--c-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.source-toggle {
+  font-size: 28px;
+  color: var(--c-text-muted);
+}
+
+.source-item.enabled .source-toggle {
+  color: var(--c-primary);
+}
+
+/* Health Check */
+.health-check {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.btn-ghost {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  background: transparent;
+  border: var(--border-base);
+  color: var(--c-text-muted);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.btn-ghost:hover {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+  border-color: var(--c-primary);
+}
+
+.btn-ghost.danger:hover {
+  background: rgba(255, 100, 100, 0.1);
+  color: var(--c-alert);
+  border-color: var(--c-alert);
+}
+
+.btn-ghost .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.health-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+}
+
+.health-status .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.health-status.healthy {
+  color: var(--c-secondary);
+}
+
+.health-status.error {
+  color: var(--c-alert);
+}
+
+.health-details {
+  margin-top: 12px;
+  padding: 12px;
+  background: var(--bg-main);
+  border: var(--border-base);
+  font-size: 0.8rem;
+}
+
+.health-item {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.health-key {
+  color: var(--c-text-muted);
+}
+
+.health-value {
+  color: var(--c-primary);
+}
+
+/* Data Actions */
+.data-actions {
+  display: flex;
+  gap: 12px;
+}
+
+.spinning {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+</style>

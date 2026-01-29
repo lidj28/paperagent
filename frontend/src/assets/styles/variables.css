@@ -1,0 +1,51 @@
+/* PaperAgent Design System v6.0 */
+/* CSS Variables for Theming */
+
+:root {
+    /* --- FONTS --- */
+    --font-head: "Rajdhani", sans-serif;
+    --font-body: "Inter", sans-serif;
+    --font-serif: "Merriweather", serif;
+
+    /* --- GEOMETRY --- */
+    --radius-cut: 15px;
+    --blur-val: 12px;
+
+    /* --- THEME: DARK/CYBER (DEFAULT) --- */
+    --bg-main: #0B0E14;
+    --bg-panel: rgba(20, 26, 35, 0.7);
+    --bg-panel-hover: rgba(30, 40, 50, 0.85);
+
+    --c-primary: #00F2FF;
+    --c-primary-dim: rgba(0, 242, 255, 0.15);
+    --c-secondary: #00FF9D;
+    --c-alert: #FF3E3E;
+
+    --c-text-main: #FFFFFF;
+    --c-text-muted: #94A3B8;
+
+    --border-base: 1px solid rgba(255, 255, 255, 0.1);
+    --border-accent: 1px solid rgba(0, 242, 255, 0.4);
+
+    --grid-opacity: 1;
+}
+
+/* --- LIGHT THEME --- */
+[data-theme="light"] {
+    --bg-main: #F3F4F6;
+    --bg-panel: rgba(255, 255, 255, 0.85);
+    --bg-panel-hover: #FFFFFF;
+
+    --c-primary: #006064;
+    --c-primary-dim: rgba(0, 96, 100, 0.08);
+    --c-secondary: #00897B;
+    --c-alert: #D32F2F;
+
+    --c-text-main: #111827;
+    --c-text-muted: #4B5563;
+
+    --border-base: 1px solid rgba(0, 0, 0, 0.08);
+    --border-accent: 1px solid rgba(0, 96, 100, 0.3);
+
+    --grid-opacity: 0.4;
+}

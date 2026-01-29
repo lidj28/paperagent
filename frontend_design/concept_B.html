@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Concept B: Neon Operator</title>
+    <link href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Orbitron:wght@500;700&display=swap"
+        rel="stylesheet">
+    <link rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0" />
+    <style>
+        :root {
+            --bg: #050505;
+            --panel: #0A0F0D;
+            --primary: #00FF41;
+            /* Terminal Green */
+            --primary-dim: rgba(0, 255, 65, 0.2);
+            --text: #E0E0E0;
+            --font-display: 'Orbitron', sans-serif;
+            --font-mono: 'Share Tech Mono', monospace;
+            --border: 1px solid var(--primary-dim);
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            background: var(--bg);
+            color: var(--text);
+            font-family: var(--font-mono);
+            height: 100vh;
+            overflow: hidden;
+            border: 4px solid var(--panel);
+        }
+
+        /* CRT Scanline Effect */
+        body::before {
+            content: " ";
+            display: block;
+            position: absolute;
+            top: 0;
+            left: 0;
+            bottom: 0;
+            right: 0;
+            background: linear-gradient(rgba(18, 16, 16, 0) 50%, rgba(0, 0, 0, 0.25) 50%), linear-gradient(90deg, rgba(255, 0, 0, 0.06), rgba(0, 255, 0, 0.02), rgba(0, 0, 255, 0.06));
+            z-index: 200;
+            background-size: 100% 2px, 3px 100%;
+            pointer-events: none;
+        }
+
+        .header {
+            border-bottom: var(--border);
+            padding: 16px 24px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background: rgba(0, 20, 0, 0.5);
+        }
+
+        .logo {
+            font-family: var(--font-display);
+            color: var(--primary);
+            font-size: 1.4rem;
+            text-transform: uppercase;
+            text-shadow: 0 0 10px var(--primary);
+        }
+
+        .status-bar {
+            display: flex;
+            gap: 20px;
+            font-size: 0.8rem;
+            color: #888;
+        }
+
+        .layout {
+            display: grid;
+            grid-template-columns: 240px 1fr;
+            height: calc(100vh - 60px);
+        }
+
+        .sidebar {
+            border-right: var(--border);
+            padding: 20px;
+        }
+
+        .menu-item {
+            padding: 12px;
+            margin-bottom: 8px;
+            color: #888;
+            cursor: pointer;
+            border: 1px solid transparent;
+        }
+
+        .menu-item:hover,
+        .menu-item.active {
+            color: var(--primary);
+            background: rgba(0, 255, 65, 0.05);
+            border-color: var(--primary-dim);
+            box-shadow: 0 0 8px var(--primary-dim);
+        }
+
+        .content {
+            padding: 30px;
+            background-image: radial-gradient(var(--primary-dim) 1px, transparent 1px);
+            background-size: 40px 40px;
+        }
+
+        .glitch-text {
+            font-family: var(--font-display);
+            font-size: 2rem;
+            color: #fff;
+            margin-bottom: 30px;
+        }
+
+        .dashboard-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 20px;
+        }
+
+        .panel {
+            background: rgba(0, 0, 0, 0.8);
+            border: var(--border);
+            padding: 20px;
+            position: relative;
+        }
+
+        .panel::after {
+            content: "";
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 8px;
+            height: 8px;
+            border-top: 2px solid var(--primary);
+            border-left: 2px solid var(--primary);
+        }
+
+        .panel::before {
+            content: "";
+            position: absolute;
+            bottom: 0;
+            right: 0;
+            width: 8px;
+            height: 8px;
+            border-bottom: 2px solid var(--primary);
+            border-right: 2px solid var(--primary);
+        }
+
+        .panel-title {
+            color: var(--primary);
+            text-transform: uppercase;
+            font-size: 0.9rem;
+            border-bottom: 1px solid #333;
+            padding-bottom: 8px;
+            margin-bottom: 16px;
+        }
+
+        .big-stat {
+            font-size: 3rem;
+            color: #fff;
+            text-shadow: 0 0 10px rgba(255, 255, 255, 0.5);
+        }
+
+        .log-list {
+            font-size: 0.85rem;
+            color: #aaa;
+        }
+
+        .log-item {
+            padding: 4px 0;
+            border-bottom: 1px dashed #333;
+        }
+
+        .log-item span {
+            color: var(--primary);
+            margin-right: 8px;
+        }
+
+        .btn {
+            background: var(--primary);
+            color: #000;
+            border: none;
+            padding: 8px 16px;
+            font-family: var(--font-mono);
+            font-weight: bold;
+            cursor: pointer;
+            text-transform: uppercase;
+        }
+
+        .btn:hover {
+            box-shadow: 0 0 15px var(--primary);
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="header">
+        <div class="logo">Paper_Agent_SYS</div>
+        <div class="status-bar">
+            <span>NET: ONLINE</span>
+            <span>MEM: 64%</span>
+            <span>SECURE</span>
+        </div>
+    </div>
+
+    <div class="layout">
+        <aside class="sidebar">
+            <div class="menu-item active">> DASHBOARD</div>
+            <div class="menu-item">> ARCHIVE_DB</div>
+            <div class="menu-item">> INTEL_REPORTS</div>
+            <div class="menu-item">> AGENT_SWARM</div>
+            <div class="menu-item">> CONFIG</div>
+        </aside>
+
+        <main class="content">
+            <h1 class="glitch-text">COMMAND_DECK</h1>
+
+            <div class="dashboard-grid">
+
+                <div class="panel">
+                    <div class="panel-title">Paper_Count</div>
+                    <div class="big-stat">1429</div>
+                    <div style="color: var(--primary);">+24 [SYNCED]</div>
+                </div>
+
+                <div class="panel">
+                    <div class="panel-title">Swarm_Status</div>
+                    <div class="big-stat">5<span style="font-size:1.5rem">/12</span></div>
+                    <div>AGENTS_ACTIVE</div>
+                </div>
+
+                <div class="panel">
+                    <div class="panel-title">Alerts</div>
+                    <div class="big-stat" style="color: #FF3333; text-shadow: 0 0 10px #FF3333;">08</div>
+                    <div>CRITICAL_REVIEWS</div>
+                </div>
+
+                <div class="panel" style="grid-column: span 2;">
+                    <div class="panel-title">System_Logs</div>
+                    <div class="log-list">
+                        <div class="log-item"><span>[21:42:01]</span> CRAWLER_01: Hitting arXiv endpoint... SUCCESS
+                        </div>
+                        <div class="log-item"><span>[21:41:55]</span> ANALYZER_CORE: Processing PDF "Generative
+                            Agents"...</div>
+                        <div class="log-item"><span>[21:40:12]</span> DB: Index update complete. 204ms.</div>
+                        <div class="log-item"><span>[21:38:00]</span> SYSTEM: Daily digest generated.</div>
+                    </div>
+                </div>
+
+                <div class="panel">
+                    <div class="panel-title">Quick_Action</div>
+                    <div style="display: flex; flex-direction: column; gap: 10px;">
+                        <button class="btn">EXECUTE_CRAWL</button>
+                        <button class="btn"
+                            style="background: transparent; border: 1px solid var(--primary); color: var(--primary);">SYS_DIAGNOSE</button>
+                    </div>
+                </div>
+
+            </div>
+        </main>
+    </div>
+
+</body>
+
+</html>

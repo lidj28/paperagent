@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PAPER_WAR // SECURE LOGIN</title>
+    <link rel="stylesheet" href="styles.css">
+    <style>
+        body {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            perspective: 1000px;
+        }
+
+        .hero-container {
+            text-align: center;
+            position: relative;
+            z-index: 10;
+        }
+
+        /* 3D CUBE ANIMATION */
+        .cube {
+            width: 100px;
+            height: 100px;
+            position: relative;
+            transform-style: preserve-3d;
+            animation: rotate 10s infinite linear;
+            margin: 0 auto 40px;
+        }
+
+        .face {
+            position: absolute;
+            width: 100px;
+            height: 100px;
+            border: 2px solid var(--c-cyan);
+            background: rgba(0, 242, 255, 0.1);
+            box-shadow: 0 0 15px var(--c-cyan-dim);
+        }
+
+        .front {
+            transform: rotateY(0deg) translateZ(50px);
+        }
+
+        .back {
+            transform: rotateY(180deg) translateZ(50px);
+        }
+
+        .right {
+            transform: rotateY(90deg) translateZ(50px);
+        }
+
+        .left {
+            transform: rotateY(-90deg) translateZ(50px);
+        }
+
+        .top {
+            transform: rotateX(90deg) translateZ(50px);
+        }
+
+        .bottom {
+            transform: rotateX(-90deg) translateZ(50px);
+        }
+
+        @keyframes rotate {
+            from {
+                transform: rotateX(0deg) rotateY(0deg);
+            }
+
+            to {
+                transform: rotateX(360deg) rotateY(360deg);
+            }
+        }
+
+        /* GLITCH TEXT */
+        .title {
+            font-size: 4rem;
+            font-weight: 700;
+            color: #FFF;
+            text-shadow: 2px 2px 0 var(--c-cyan), -2px -2px 0 var(--c-red);
+            animation: glitch 1s infinite alternate;
+            margin-bottom: 20px;
+        }
+
+        @keyframes glitch {
+            0% {
+                text-shadow: 2px 2px 0 var(--c-red), -2px -2px 0 var(--c-blue);
+            }
+
+            50% {
+                text-shadow: -2px 2px 0 var(--c-red), 2px -2px 0 var(--c-blue);
+            }
+
+            100% {
+                text-shadow: 2px -2px 0 var(--c-red), -2px 2px 0 var(--c-blue);
+            }
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="hero-container">
+
+        <div class="cube">
+            <div class="face front"></div>
+            <div class="face back"></div>
+            <div class="face right"></div>
+            <div class="face left"></div>
+            <div class="face top"></div>
+            <div class="face bottom"></div>
+        </div>
+
+        <h1 class="title">PAPER_WAR</h1>
+        <div style="color: var(--c-cyan); letter-spacing: 4px; margin-bottom: 40px;">SECURE INTELLIGENCE PLATFORM</div>
+
+        <a href="index.html" class="btn-cyber" style="text-decoration: none; padding: 15px 40px; font-size: 1.2rem;">
+            INITIALIZE SYSTEM
+        </a>
+
+    </div>
+
+</body>
+
+</html>

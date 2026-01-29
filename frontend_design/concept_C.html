@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Concept C: Soft Modern</title>
+    <!-- Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@24,400,0,0" />
+    <style>
+        :root {
+            --bg: #F5F7FA;
+            --surface: #FFFFFF;
+            --text-main: #2D3748;
+            --text-light: #718096;
+            --primary: #667EEA;
+            --primary-light: #C3DAFE;
+            --accent: #ED64A6;
+            --font: 'Outfit', sans-serif;
+            --shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+            --radius: 20px;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            background: var(--bg);
+            color: var(--text-main);
+            font-family: var(--font);
+            height: 100vh;
+            overflow: hidden;
+            display: flex;
+        }
+
+        .sidebar {
+            width: 280px;
+            padding: 30px;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .logo {
+            font-size: 1.5rem;
+            font-weight: 700;
+            color: var(--primary);
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 50px;
+        }
+
+        .logo span {
+            background: var(--primary-light);
+            color: var(--primary);
+            padding: 8px;
+            border-radius: 12px;
+        }
+
+        .nav-item {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 12px 16px;
+            border-radius: 16px;
+            color: var(--text-light);
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.2s;
+            margin-bottom: 8px;
+        }
+
+        .nav-item:hover {
+            background: #fff;
+            color: var(--primary);
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.02);
+        }
+
+        .nav-item.active {
+            background: #fff;
+            color: var(--primary);
+            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.15);
+            font-weight: 600;
+        }
+
+        .main {
+            flex: 1;
+            padding: 30px;
+            overflow-y: auto;
+            position: relative;
+        }
+
+        .top-bar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 40px;
+        }
+
+        .greeting h1 {
+            margin: 0;
+            font-weight: 600;
+            font-size: 1.8rem;
+        }
+
+        .greeting p {
+            margin: 4px 0 0 0;
+            color: var(--text-light);
+        }
+
+        .search {
+            background: #fff;
+            padding: 12px 20px;
+            border-radius: 50px;
+            box-shadow: var(--shadow);
+            width: 300px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: var(--text-light);
+        }
+
+        .cards-container {
+            display: flex;
+            gap: 24px;
+            margin-bottom: 40px;
+        }
+
+        .card {
+            background: var(--surface);
+            border-radius: var(--radius);
+            padding: 24px;
+            flex: 1;
+            box-shadow: var(--shadow);
+            transition: transform 0.2s;
+            position: relative;
+            overflow: hidden;
+        }
+
+        .card:hover {
+            transform: translateY(-5px);
+        }
+
+        /* Soft gradient blobs */
+        .card::before {
+            content: "";
+            position: absolute;
+            top: -20px;
+            right: -20px;
+            width: 100px;
+            height: 100px;
+            background: radial-gradient(circle, var(--primary-light) 0%, transparent 70%);
+            opacity: 0.5;
+        }
+
+        .stat-val {
+            font-size: 2.5rem;
+            font-weight: 700;
+            color: var(--text-main);
+            margin: 10px 0;
+        }
+
+        .stat-label {
+            font-size: 0.9rem;
+            color: var(--text-light);
+            font-weight: 500;
+        }
+
+        .content-grid {
+            display: grid;
+            grid-template-columns: 2fr 1fr;
+            gap: 24px;
+        }
+
+        .panel {
+            background: var(--surface);
+            border-radius: var(--radius);
+            padding: 30px;
+            box-shadow: var(--shadow);
+        }
+
+        .panel-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 24px;
+        }
+
+        .panel-title {
+            font-size: 1.1rem;
+            font-weight: 700;
+        }
+
+        .list-item {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+            padding: 16px 0;
+            border-bottom: 1px solid #f0f0f0;
+        }
+
+        .icon-box {
+            width: 48px;
+            height: 48px;
+            border-radius: 14px;
+            background: #EDF2F7;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: var(--text-main);
+        }
+    </style>
+</head>
+
+<body>
+
+    <aside class="sidebar">
+        <div class="logo">
+            <span class="material-symbols-rounded">layers</span> PaperAgent
+        </div>
+        <div class="nav-item active">
+            <span class="material-symbols-rounded">dashboard</span> Dashboard
+        </div>
+        <div class="nav-item">
+            <span class="material-symbols-rounded">folder_open</span> Papers
+        </div>
+        <div class="nav-item">
+            <span class="material-symbols-rounded">pie_chart</span> Analysis
+        </div>
+        <div class="nav-item">
+            <span class="material-symbols-rounded">groups</span> Agents
+        </div>
+        <div class="nav-item">
+            <span class="material-symbols-rounded">settings</span> Settings
+        </div>
+    </aside>
+
+    <main class="main">
+        <div class="top-bar">
+            <div class="greeting">
+                <h1>Hello, Researcher</h1>
+                <p>You have 12 new insights waiting.</p>
+            </div>
+            <div class="search">
+                <span class="material-symbols-rounded">search</span>
+                <span>Search...</span>
+            </div>
+        </div>
+
+        <div class="cards-container">
+            <div class="card">
+                <div class="stat-label">Total Archive</div>
+                <div class="stat-val">1,429</div>
+                <div class="stat-label" style="color: #48BB78;">+24 this week</div>
+            </div>
+            <div class="card">
+                <div class="stat-label">Agents Working</div>
+                <div class="stat-val">5</div>
+                <div class="stat-label">Active now</div>
+            </div>
+            <div class="card" style="background: var(--primary); color: #fff;">
+                <div class="stat-label" style="color: rgba(255,255,255,0.8);">Pending</div>
+                <div class="stat-val" style="color: #fff;">08</div>
+                <div class="stat-label" style="color: rgba(255,255,255,0.8);">Need Review</div>
+            </div>
+        </div>
+
+        <div class="content-grid">
+            <div class="panel">
+                <div class="panel-header">
+                    <div class="panel-title">Recent Intelligence</div>
+                    <span class="material-symbols-rounded" style="color: var(--text-light);">more_horiz</span>
+                </div>
+
+                <div class="list-item">
+                    <div class="icon-box" style="background: #EBF8FF; color: #4299E1;">
+                        <span class="material-symbols-rounded">article</span>
+                    </div>
+                    <div>
+                        <div style="font-weight: 600;">Generative Agents</div>
+                        <div style="font-size: 0.85rem; color: var(--text-light);">Park et al. • High Priority</div>
+                    </div>
+                    <div style="margin-left: auto; font-weight: 700; color: var(--primary);">9.2</div>
+                </div>
+
+                <div class="list-item">
+                    <div class="icon-box" style="background: #FAF5FF; color: #9F7AEA;">
+                        <span class="material-symbols-rounded">psychology</span>
+                    </div>
+                    <div>
+                        <div style="font-weight: 600;">Tree of Thoughts</div>
+                        <div style="font-size: 0.85rem; color: var(--text-light);">Yao et al. • Analysis Ready</div>
+                    </div>
+                    <div style="margin-left: auto; font-weight: 700; color: var(--primary);">8.8</div>
+                </div>
+
+            </div>
+
+            <div class="panel">
+                <div class="panel-header">
+                    <div class="panel-title">System Health</div>
+                </div>
+                <div style="text-align: center; padding: 20px;">
+                    <div
+                        style="width: 120px; height: 120px; border-radius: 50%; border: 8px solid #EDF2F7; border-top-color: var(--primary); margin: 0 auto 20px auto;">
+                    </div>
+                    <div style="font-weight: 700; font-size: 1.2rem;">Good</div>
+                    <div style="color: var(--text-light); font-size: 0.9rem;">All systems operational</div>
+                </div>
+            </div>
+        </div>
+
+    </main>
+
+</body>
+
+</html>
