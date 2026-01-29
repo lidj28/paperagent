@@ -35,7 +35,7 @@ const fileInput = ref<HTMLInputElement | null>(null)
 
 // ── Activity Bar Items ──────────────────────────────────────────────────────
 const activityItems = computed<ActivityItem[]>(() => [
-  { id: 'sessions', icon: 'folder_open', label: 'Sessions', badge: sessions.value.length || undefined },
+  { id: 'sessions', icon: 'folder_open', label: 'Sessions' },
   { id: 'chat', icon: 'chat', label: 'Chat', disabled: !currentSession.value },
   { id: 'tools', icon: 'build', label: 'Tools & Skills', separator: true },
   { id: 'knowledge', icon: 'library_books', label: 'Knowledge Base' },
