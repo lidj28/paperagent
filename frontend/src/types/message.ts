@@ -217,6 +217,101 @@ export interface ChatSession {
   knowledgeBaseIds?: string[]
   /** Active tools */
   toolIds?: string[]
+  /** Pinned session */
+  pinned?: boolean
+  /** Session color/tag */
+  color?: string
+  /** Summary for display */
+  summary?: string
+}
+
+// ==================== Streaming Block Management ====================
+
+/**
+ * Active streaming block state
+ */
+export interface StreamingBlockState {
+  /** Message ID being streamed */
+  messageId: string
+  /** Current active block ID */
+  activeBlockId: string
+  /** Block type being streamed */
+  blockType: MessageBlockType
+  /** Start timestamp */
+  startedAt: number
+  /** Bytes received */
+  bytesReceived: number
+  /** Is currently paused */
+  paused: boolean
+}
+
+/**
+ * Block operation for streaming updates
+ */
+export type BlockOperation =
+  | { type: 'create'; block: MessageBlock }
+  | { type: 'append'; blockId: string; content: string }
+  | { type: 'update'; blockId: string; updates: Partial<MessageBlock> }
+  | { type: 'complete'; blockId: string }
+  | { type: 'error'; blockId: string; error: string }
+
+// ==================== Search Types ====================
+
+export interface MessageSearchQuery {
+  /** Text to search for */
+  text: string
+  /** Filter by session ID */
+  sessionId?: string
+  /** Filter by role */
+  role?: MessageRole
+  /** Filter by date range */
+  dateFrom?: string
+  dateTo?: string
+  /** Filter by status */
+  status?: MessageStatus
+  /** Include block content in search */
+  includeBlocks?: boolean
+  /** Max results */
+  limit?: number
+}
+
+export interface MessageSearchResult {
+  message: Message
+  /** Matched content snippets */
+  snippets: string[]
+  /** Match score */
+  score: number
+  /** Highlight positions */
+  highlights: Array<{ start: number; end: number }>
+}
+
+// ==================== Export Types ====================
+
+export type ExportFormat = 'json' | 'markdown' | 'html' | 'txt'
+
+export interface ExportOptions {
+  format: ExportFormat
+  /** Include metadata (timestamps, model info) */
+  includeMetadata?: boolean
+  /** Include thinking blocks */
+  includeThinking?: boolean
+  /** Include tool calls */
+  includeToolCalls?: boolean
+  /** Include raw blocks or just text */
+  includeBlocks?: boolean
+  /** Sessions to export (empty = all) */
+  sessionIds?: string[]
+  /** Date range filter */
+  dateFrom?: string
+  dateTo?: string
+}
+
+export interface ExportResult {
+  content: string
+  filename: string
+  mimeType: string
+  messageCount: number
+  sessionCount: number
 }
 
 // ==================== Helper Functions ====================
@@ -299,5 +394,172 @@ export function createAssistantMessage(sessionId: string): Message {
     status: 'pending',
     content: '',
     createdAt: new Date().toISOString(),
+  }
+}
+
+/**
+ * Create a code block
+ */
+export function createCodeBlock(
+  content: string,
+  language?: string,
+  filename?: string
+): CodeBlock {
+  return {
+    id: crypto.randomUUID(),
+    type: MessageBlockType.CODE,
+    content,
+    language,
+    filename,
+    status: 'complete',
+    createdAt: Date.now(),
+  }
+}
+
+/**
+ * Create a tool call block
+ */
+export function createToolCallBlock(
+  toolName: string,
+  toolId: string,
+  args: Record<string, unknown>
+): ToolCallBlock {
+  return {
+    id: crypto.randomUUID(),
+    type: MessageBlockType.TOOL_CALL,
+    toolName,
+    toolId,
+    arguments: args,
+    approval: 'pending',
+    status: 'streaming',
+    createdAt: Date.now(),
+  }
+}
+
+/**
+ * Create a tool result block
+ */
+export function createToolResultBlock(
+  toolCallId: string,
+  toolName: string,
+  content: string | Record<string, unknown>,
+  isError = false
+): ToolResultBlock {
+  return {
+    id: crypto.randomUUID(),
+    type: MessageBlockType.TOOL_RESULT,
+    toolCallId,
+    toolName,
+    content,
+    isError,
+    status: 'complete',
+    createdAt: Date.now(),
+  }
+}
+
+/**
+ * Create a web search block
+ */
+export function createWebSearchBlock(query: string): WebSearchBlock {
+  return {
+    id: crypto.randomUUID(),
+    type: MessageBlockType.WEB_SEARCH,
+    query,
+    results: [],
+    status: 'streaming',
+    createdAt: Date.now(),
+  }
+}
+
+/**
+ * Create an image block
+ */
+export function createImageBlock(url: string, alt?: string): ImageBlock {
+  return {
+    id: crypto.randomUUID(),
+    type: MessageBlockType.IMAGE,
+    url,
+    alt,
+    status: 'complete',
+    createdAt: Date.now(),
+  }
+}
+
+/**
+ * Format message for export
+ */
+export function formatMessageForExport(message: Message, format: ExportFormat): string {
+  const timestamp = new Date(message.createdAt).toLocaleString()
+  const role = message.role.charAt(0).toUpperCase() + message.role.slice(1)
+  const text = getMessageText(message)
+
+  switch (format) {
+    case 'markdown':
+      return `### ${role} (${timestamp})\n\n${text}\n\n---\n`
+    case 'html':
+      return `<div class="message ${message.role}">
+  <div class="header">${role} - ${timestamp}</div>
+  <div class="content">${text.replace(/\n/g, '<br>')}</div>
+</div>\n`
+    case 'txt':
+      return `[${timestamp}] ${role}:\n${text}\n\n`
+    case 'json':
+    default:
+      return JSON.stringify(message)
+  }
+}
+
+/**
+ * Export session to specified format
+ */
+export function exportSession(
+  session: ChatSession,
+  messages: Message[],
+  options: ExportOptions
+): string {
+  const sortedMessages = messages
+    .filter((m) => m.sessionId === session.id)
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+
+  switch (options.format) {
+    case 'markdown': {
+      let md = `# ${session.title}\n\n`
+      if (options.includeMetadata) {
+        md += `Created: ${session.createdAt}\n`
+        md += `Messages: ${session.messageCount}\n\n`
+      }
+      md += sortedMessages.map((m) => formatMessageForExport(m, 'markdown')).join('\n')
+      return md
+    }
+    case 'html': {
+      let html = `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>${session.title}</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; }
+    .message { margin: 16px 0; padding: 12px; border-radius: 8px; }
+    .user { background: #e3f2fd; }
+    .assistant { background: #f5f5f5; }
+    .header { font-size: 12px; color: #666; margin-bottom: 8px; }
+    .content { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>${session.title}</h1>
+`
+      html += sortedMessages.map((m) => formatMessageForExport(m, 'html')).join('\n')
+      html += '</body>\n</html>'
+      return html
+    }
+    case 'txt': {
+      let txt = `${session.title}\n${'='.repeat(session.title.length)}\n\n`
+      txt += sortedMessages.map((m) => formatMessageForExport(m, 'txt')).join('')
+      return txt
+    }
+    case 'json':
+    default:
+      return JSON.stringify({ session, messages: sortedMessages }, null, 2)
   }
 }

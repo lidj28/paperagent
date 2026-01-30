@@ -1,0 +1,595 @@
+/**
+ * useChat Composable
+ * Unified chat interface integrating all services:
+ * - Skills (prompt templates, variables)
+ * - Tools (execution, approval)
+ * - Knowledge Base (RAG search)
+ * - Web Search (intent analysis)
+ * - Messages (streaming, blocks)
+ */
+import { ref, computed, watch, shallowRef, type Ref } from 'vue'
+import { useMessagesStore } from '@/stores/messages'
+import { useSkillsStore } from '@/stores/skills'
+import { useToolsStore } from '@/stores/tools'
+import { useKnowledgeStore } from '@/stores/knowledge'
+import { useProvidersStore } from '@/stores/providers'
+import { getWebSearchService } from '@/services/websearch'
+import type { Message, ChatSession, MessageStatus, TokenUsage } from '@/types/message'
+import type { Skill, SkillContext } from '@/types/skill'
+import type { ToolCall } from '@/types/tool'
+import type { RAGResult } from '@/types/knowledge'
+import type { SearchResult } from '@/types/websearch'
+import { createUserMessage } from '@/types/message'
+
+export interface UseChatOptions {
+  /** Auto-load messages on session change */
+  autoLoadMessages?: boolean
+  /** Enable web search */
+  enableWebSearch?: boolean
+  /** Enable knowledge base */
+  enableKnowledge?: boolean
+  /** Enable tool execution */
+  enableTools?: boolean
+  /** Custom API endpoint */
+  apiEndpoint?: string
+}
+
+export interface ChatState {
+  isStreaming: boolean
+  isSearching: boolean
+  isThinking: boolean
+  isPaused: boolean
+  error: string | null
+}
+
+export interface SendOptions {
+  /** Override skill for this message */
+  skillId?: string
+  /** Skill variables */
+  variables?: Record<string, string>
+  /** Force web search */
+  forceWebSearch?: boolean
+  /** Skip web search */
+  skipWebSearch?: boolean
+  /** Knowledge base IDs to search */
+  knowledgeBaseIds?: string[]
+  /** Additional context */
+  context?: string
+}
+
+type ChatEventType =
+  | 'message:sent'
+  | 'message:received'
+  | 'stream:start'
+  | 'stream:chunk'
+  | 'stream:end'
+  | 'search:start'
+  | 'search:done'
+  | 'thinking:start'
+  | 'thinking:end'
+  | 'tool:call'
+  | 'tool:result'
+  | 'error'
+
+type ChatEventHandler = (data: unknown) => void
+
+export function useChat(sessionId: Ref<string | null>, options: UseChatOptions = {}) {
+  const {
+    autoLoadMessages = true,
+    enableWebSearch = true,
+    enableKnowledge = true,
+    enableTools = true,
+    apiEndpoint = '/api/pdf-chat/sessions',
+  } = options
+
+  // Stores
+  const messagesStore = useMessagesStore()
+  const skillsStore = useSkillsStore()
+  const toolsStore = useToolsStore()
+  const knowledgeStore = useKnowledgeStore()
+  const providersStore = useProvidersStore()
+
+  // State
+  const state = ref<ChatState>({
+    isStreaming: false,
+    isSearching: false,
+    isThinking: false,
+    isPaused: false,
+    error: null,
+  })
+
+  const abortController = shallowRef<AbortController | null>(null)
+  const currentMessageId = ref<string | null>(null)
+  const lastSearchResults = shallowRef<SearchResult[]>([])
+  const lastRAGResults = shallowRef<RAGResult[]>([])
+  const pendingToolCalls = ref<ToolCall[]>([])
+  const tokenUsage = ref<TokenUsage | null>(null)
+
+  // Event system
+  const listeners = new Map<ChatEventType, Set<ChatEventHandler>>()
+
+  function emit(event: ChatEventType, data?: unknown): void {
+    listeners.get(event)?.forEach((fn) => fn(data))
+  }
+
+  function on(event: ChatEventType, handler: ChatEventHandler): () => void {
+    if (!listeners.has(event)) listeners.set(event, new Set())
+    listeners.get(event)!.add(handler)
+    return () => listeners.get(event)?.delete(handler)
+  }
+
+  // Computed
+  const currentSession = computed(() => {
+    if (!sessionId.value) return null
+    return messagesStore.getSession(sessionId.value)
+  })
+
+  const messages = computed(() => {
+    if (!sessionId.value) return []
+    return messagesStore.getMessagesForSession(sessionId.value)
+  })
+
+  const activeSkill = computed(() => skillsStore.activeSkill)
+
+  const canSend = computed(
+    () => !state.value.isStreaming && !state.value.isPaused && sessionId.value !== null
+  )
+
+  // Session management
+  function createSession(
+    data: Omit<ChatSession, 'id' | 'createdAt' | 'messageCount'>
+  ): ChatSession {
+    const session = messagesStore.createSession(data)
+    return session
+  }
+
+  function switchSession(newSessionId: string): void {
+    sessionId.value = newSessionId
+    messagesStore.setActiveSession(newSessionId)
+  }
+
+  // Load messages when session changes
+  watch(
+    sessionId,
+    async (newId) => {
+      if (newId && autoLoadMessages) {
+        messagesStore.setActiveSession(newId)
+        await loadMessages()
+      }
+    },
+    { immediate: true }
+  )
+
+  async function loadMessages(): Promise<void> {
+    if (!sessionId.value) return
+
+    try {
+      const response = await fetch(`${apiEndpoint}/${sessionId.value}/messages`)
+      if (response.ok) {
+        const data = await response.json()
+        // Sync with store
+        for (const msg of data.messages || []) {
+          if (!messagesStore.getMessage(msg.id)) {
+            messagesStore.addMessage({
+              ...msg,
+              blocks: msg.blocks || [],
+            })
+          }
+        }
+      }
+    } catch (e) {
+      console.error('Failed to load messages:', e)
+    }
+  }
+
+  // Web search
+  async function performWebSearch(query: string): Promise<SearchResult[]> {
+    if (!enableWebSearch) return []
+
+    state.value.isSearching = true
+    emit('search:start', { query })
+
+    try {
+      const service = getWebSearchService()
+      const response = await service.search({ query })
+      lastSearchResults.value = response.results
+      emit('search:done', { results: response.results })
+      return response.results
+    } catch (e) {
+      console.error('Web search failed:', e)
+      return []
+    } finally {
+      state.value.isSearching = false
+    }
+  }
+
+  // Knowledge base search
+  async function performRAGSearch(
+    query: string,
+    baseIds: string[]
+  ): Promise<RAGResult[]> {
+    if (!enableKnowledge || baseIds.length === 0) return []
+
+    try {
+      const results = await knowledgeStore.search({
+        query,
+        baseIds,
+        topK: 5,
+        threshold: 0.5,
+      })
+      lastRAGResults.value = results.results
+      return results.results
+    } catch (e) {
+      console.error('RAG search failed:', e)
+      return []
+    }
+  }
+
+  // Build context from search results
+  function buildContext(
+    searchResults: SearchResult[],
+    ragResults: RAGResult[],
+    skill?: Skill,
+    variables?: Record<string, string>
+  ): string {
+    const parts: string[] = []
+
+    // Skill system prompt
+    if (skill) {
+      const systemPrompt = skillsStore.buildSystemPrompt(skill.id, variables)
+      if (systemPrompt) parts.push(systemPrompt)
+    }
+
+    // Web search context
+    if (searchResults.length > 0) {
+      parts.push('\n## Web Search Results:\n')
+      searchResults.slice(0, 5).forEach((r, i) => {
+        parts.push(`[${i + 1}] ${r.title}\n${r.snippet}\nSource: ${r.url}\n`)
+      })
+    }
+
+    // RAG context
+    if (ragResults.length > 0) {
+      parts.push('\n## Knowledge Base Context:\n')
+      ragResults.forEach((r, i) => {
+        parts.push(`[${i + 1}] ${r.content}\nSource: ${r.source}\n`)
+      })
+    }
+
+    return parts.join('\n')
+  }
+
+  // Main send function
+  async function send(content: string, sendOptions: SendOptions = {}): Promise<void> {
+    if (!sessionId.value || !canSend.value) return
+
+    const {
+      skillId,
+      variables = {},
+      forceWebSearch = false,
+      skipWebSearch = false,
+      knowledgeBaseIds = [],
+      context: additionalContext,
+    } = sendOptions
+
+    // Reset state
+    state.value = {
+      isStreaming: true,
+      isSearching: false,
+      isThinking: false,
+      isPaused: false,
+      error: null,
+    }
+    tokenUsage.value = null
+    pendingToolCalls.value = []
+
+    // Create abort controller
+    abortController.value = new AbortController()
+
+    // Get skill
+    const skill = skillId ? skillsStore.getSkill(skillId) : activeSkill.value
+    if (skill) {
+      skillsStore.recordUsage(skill.id)
+    }
+
+    // Add user message
+    const userMessage = createUserMessage(sessionId.value, content)
+    messagesStore.addMessage(userMessage)
+    emit('message:sent', userMessage)
+
+    // Gather context
+    let searchResults: SearchResult[] = []
+    let ragResults: RAGResult[] = []
+
+    // Web search (if enabled and not skipped)
+    const shouldSearch =
+      enableWebSearch &&
+      !skipWebSearch &&
+      (forceWebSearch || (skill?.webSearchEnabled ?? false))
+
+    if (shouldSearch) {
+      searchResults = await performWebSearch(content)
+    }
+
+    // RAG search
+    const ragBaseIds =
+      knowledgeBaseIds.length > 0
+        ? knowledgeBaseIds
+        : skill?.knowledgeBaseIds || []
+    if (enableKnowledge && ragBaseIds.length > 0) {
+      ragResults = await performRAGSearch(content, ragBaseIds)
+    }
+
+    // Build context
+    const contextContent = buildContext(searchResults, ragResults, skill, variables)
+    const fullContext = additionalContext
+      ? `${contextContent}\n\n${additionalContext}`
+      : contextContent
+
+    // Start streaming response
+    const streamingMessage = messagesStore.startStreaming(sessionId.value)
+    currentMessageId.value = streamingMessage.id
+    emit('stream:start', { messageId: streamingMessage.id })
+
+    try {
+      // Get provider config
+      const activeModel = providersStore.activeModel
+      const provider = providersStore.currentProvider
+
+      const response = await fetch(`${apiEndpoint}/${sessionId.value}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: content,
+          context: fullContext,
+          provider_id: activeModel?.providerId || null,
+          model_id: activeModel?.modelId || null,
+          provider_type: provider?.type || null,
+          api_host: provider?.apiHost || null,
+          api_key: provider?.apiKey || null,
+          skill_id: skill?.id || null,
+          temperature: skill?.temperature,
+          max_tokens: skill?.maxTokens,
+        }),
+        signal: abortController.value.signal,
+      })
+
+      if (!response.ok) {
+        throw new Error(`Request failed: ${response.status}`)
+      }
+
+      const reader = response.body?.getReader()
+      if (!reader) {
+        throw new Error('Response body is not readable')
+      }
+
+      const decoder = new TextDecoder()
+      let buffer = ''
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+
+        if (state.value.isPaused) {
+          // Wait while paused
+          await new Promise((resolve) => {
+            const checkPause = setInterval(() => {
+              if (!state.value.isPaused) {
+                clearInterval(checkPause)
+                resolve(undefined)
+              }
+            }, 100)
+          })
+        }
+
+        buffer += decoder.decode(value, { stream: true })
+
+        // Parse SSE events
+        const lines = buffer.split('\n')
+        buffer = lines.pop() || ''
+
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            const data = line.slice(6).trim()
+            if (!data) continue
+
+            try {
+              const event = JSON.parse(data)
+              await handleStreamEvent(event, streamingMessage.id)
+            } catch (e) {
+              if (e instanceof SyntaxError) continue
+              throw e
+            }
+          }
+        }
+      }
+
+      // Finish streaming
+      messagesStore.finishStreaming(streamingMessage.id)
+      emit('stream:end', {
+        messageId: streamingMessage.id,
+        usage: tokenUsage.value,
+      })
+      emit('message:received', messagesStore.getMessage(streamingMessage.id))
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') {
+        messagesStore.abortStreaming(streamingMessage.id)
+        state.value.error = 'Request cancelled'
+      } else {
+        state.value.error = e instanceof Error ? e.message : 'Unknown error'
+        messagesStore.setMessageStatus(streamingMessage.id, 'error')
+        emit('error', { error: state.value.error })
+      }
+    } finally {
+      state.value.isStreaming = false
+      state.value.isThinking = false
+      abortController.value = null
+      currentMessageId.value = null
+    }
+  }
+
+  // Handle stream events
+  async function handleStreamEvent(
+    event: Record<string, unknown>,
+    messageId: string
+  ): Promise<void> {
+    switch (event.type) {
+      case 'chunk':
+        messagesStore.appendStreamingText(messageId, (event.content as string) || '')
+        emit('stream:chunk', { content: event.content })
+        break
+
+      case 'thinking_start':
+        state.value.isThinking = true
+        messagesStore.startThinkingBlock(messageId)
+        emit('thinking:start', {})
+        break
+
+      case 'thinking':
+        messagesStore.appendThinkingText(messageId, (event.content as string) || '')
+        break
+
+      case 'thinking_end':
+        state.value.isThinking = false
+        messagesStore.finishThinkingBlock(messageId)
+        emit('thinking:end', {})
+        break
+
+      case 'tool_call':
+        if (enableTools && event.tool_call) {
+          const toolCall = event.tool_call as ToolCall
+          pendingToolCalls.value.push(toolCall)
+          emit('tool:call', toolCall)
+
+          // Execute tool if auto-approve
+          const result = await toolsStore.executeToolCall(toolCall)
+          emit('tool:result', { toolCall, result })
+        }
+        break
+
+      case 'usage':
+        tokenUsage.value = event.usage as TokenUsage
+        break
+
+      case 'error':
+        throw new Error((event.content as string) || 'Stream error')
+    }
+  }
+
+  // Control functions
+  function pause(): void {
+    if (state.value.isStreaming) {
+      state.value.isPaused = true
+      messagesStore.pauseStreaming()
+    }
+  }
+
+  function resume(): void {
+    if (state.value.isPaused) {
+      state.value.isPaused = false
+      messagesStore.resumeStreaming()
+    }
+  }
+
+  function stop(): void {
+    if (abortController.value) {
+      abortController.value.abort()
+      abortController.value = null
+    }
+  }
+
+  function retry(): void {
+    const lastUserMsg = messages.value
+      .filter((m) => m.role === 'user')
+      .pop()
+    if (lastUserMsg) {
+      // Delete the failed assistant message
+      const lastAssistantMsg = messages.value
+        .filter((m) => m.role === 'assistant')
+        .pop()
+      if (lastAssistantMsg) {
+        messagesStore.deleteMessage(lastAssistantMsg.id)
+      }
+      // Resend
+      send(lastUserMsg.content)
+    }
+  }
+
+  function clearMessages(): void {
+    if (sessionId.value) {
+      messagesStore.clearSessionMessages(sessionId.value)
+    }
+  }
+
+  // Skill helpers
+  function setSkill(skillId: string | null): void {
+    skillsStore.setActiveSkill(skillId)
+  }
+
+  function getSkillVariables(): Record<string, string> {
+    if (!activeSkill.value) return {}
+    return skillsStore.getDefaultVariables(activeSkill.value.id)
+  }
+
+  // Export
+  function exportChat(format: 'json' | 'markdown' | 'txt' = 'markdown'): void {
+    if (!sessionId.value) return
+    const result = messagesStore.exportMessages({
+      format,
+      sessionIds: [sessionId.value],
+      includeMetadata: true,
+    })
+    messagesStore.downloadExport(result)
+  }
+
+  // Cleanup
+  function cleanup(): void {
+    stop()
+    listeners.clear()
+  }
+
+  return {
+    // State
+    state,
+    currentSession,
+    messages,
+    activeSkill,
+    canSend,
+    tokenUsage,
+    lastSearchResults,
+    lastRAGResults,
+    pendingToolCalls,
+
+    // Session
+    createSession,
+    switchSession,
+    loadMessages,
+
+    // Chat
+    send,
+    pause,
+    resume,
+    stop,
+    retry,
+    clearMessages,
+
+    // Skill
+    setSkill,
+    getSkillVariables,
+
+    // Search
+    performWebSearch,
+    performRAGSearch,
+
+    // Export
+    exportChat,
+
+    // Events
+    on,
+
+    // Cleanup
+    cleanup,
+  }
+}
+
+export type UseChatReturn = ReturnType<typeof useChat>
