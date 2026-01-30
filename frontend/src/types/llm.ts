@@ -1,77 +1,44 @@
 /**
  * Multi-LLM Provider Type Definitions
+ *
+ * Re-exports from provider.ts for backward compatibility
  */
 
-// ===== Provider Types =====
+// Re-export all types from the new provider module
+export type {
+  BuiltInProviderType,
+  ProviderType,
+  ProviderCapabilities,
+  ModelCapabilities,
+  EndpointType,
+  Model,
+  Provider,
+  ActiveModel,
+  BuiltInProviderConfig,
+  TestConnectionResult,
+  ModelPricing,
+  ProviderGroup,
+  ProviderApiOptions,
+} from './provider'
 
-export type BuiltInProviderType =
-  | 'openai'
-  | 'anthropic'
-  | 'google'
-  | 'deepseek'
-  | 'ollama'
-  | 'siliconflow'
-  | 'yi'
-  | 'zhipu'
-  | 'newapi'
+export {
+  PROVIDER_GROUPS,
+  DEFAULT_PROVIDER_CAPABILITIES,
+  DEFAULT_MODEL_CAPABILITIES,
+  isEmbeddingModel,
+  isVisionModel,
+  isReasoningModel,
+  isFunctionCallModel,
+} from './provider'
 
-export type ProviderType = BuiltInProviderType | 'custom'
+// Legacy type aliases for backward compatibility
+import type { Model, Provider } from './provider'
 
-export interface ModelCapabilities {
-  text: boolean
-  stream: boolean
-  vision: boolean
-}
+/** @deprecated Use Model instead */
+export type LLMModel = Model
 
-export type EndpointType =
-  | 'openai'
-  | 'openai-response'
-  | 'anthropic'
-  | 'gemini'
-  | 'openai-image'
-  | 'jina-rerank'
-  | 'embeddings'
-
-export interface LLMModel {
-  id: string
-  name: string
-  group?: string
-  endpointType?: EndpointType
-  contextLength: number
-  capabilities: ModelCapabilities
-  isCustom?: boolean
-}
-
-export interface LLMProvider {
-  id: string
-  type: ProviderType
-  name: string
-  apiHost: string
-  apiKey: string
-  models: LLMModel[]
-  enabled: boolean
-  isBuiltIn: boolean
-  createdAt: string
-  updatedAt: string
-}
-
-export interface ActiveModel {
-  providerId: string
-  modelId: string
-}
-
-// ===== Built-in Provider Config =====
-
-export interface BuiltInProviderConfig {
-  type: BuiltInProviderType
-  name: string
-  defaultApiHost: string
-  defaultModels: LLMModel[]
-  apiKeyPlaceholder: string
-  helpUrl: string
-  /** Whether API key is required (false for Ollama) */
-  apiKeyRequired: boolean
-}
+/** @deprecated Use Provider instead */
+export type LLMProvider = Provider
 
 // ===== Chat Types =====
 

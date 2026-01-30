@@ -3,7 +3,7 @@
  */
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { LLMProvider, LLMModel, ActiveModel, ProviderType, TestConnectionResult } from '@/types/llm'
+import type { LLMProvider, LLMModel, ActiveModel, ProviderType, TestConnectionResult, ProviderApiOptions } from '@/types/llm'
 import { BUILT_IN_PROVIDERS, getBuiltInProviderConfig } from '@/config/providers'
 import { testProviderConnection, fetchProviderModels } from '@/services/llm'
 
@@ -85,10 +85,15 @@ export const useProvidersStore = defineStore('providers', () => {
           type: config.type,
           name: config.name,
           apiHost: config.defaultApiHost,
+          anthropicApiHost: config.defaultAnthropicApiHost,
           apiKey: '',
           models: config.defaultModels,
           enabled: false, // Disabled until configured
           isBuiltIn: true,
+          capabilities: config.capabilities,
+          logo: config.logo,
+          apiOptions: config.apiOptions,
+          authType: 'apiKey' as const,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         }))
@@ -133,10 +138,22 @@ export const useProvidersStore = defineStore('providers', () => {
         type: provider.type,
         name: provider.name || builtInConfig?.name || 'Custom Provider',
         apiHost: provider.apiHost || builtInConfig?.defaultApiHost || '',
+        anthropicApiHost: provider.anthropicApiHost || builtInConfig?.defaultAnthropicApiHost,
         apiKey: provider.apiKey || '',
+        apiVersion: provider.apiVersion,
         models: provider.models || builtInConfig?.defaultModels || [],
         enabled: provider.enabled ?? false,
         isBuiltIn: false,
+        capabilities: provider.capabilities || builtInConfig?.capabilities,
+        customHeaders: provider.customHeaders,
+        timeout: provider.timeout,
+        sortOrder: provider.sortOrder,
+        logo: provider.logo || builtInConfig?.logo,
+        serviceTier: provider.serviceTier,
+        authType: provider.authType || 'apiKey',
+        apiOptions: provider.apiOptions || builtInConfig?.apiOptions,
+        rateLimit: provider.rateLimit,
+        notes: provider.notes,
         createdAt: now,
         updatedAt: now,
       }
@@ -199,6 +216,55 @@ export const useProvidersStore = defineStore('providers', () => {
       provider.updatedAt = new Date().toISOString()
       persist()
     }
+  }
+
+  /**
+   * Update provider Anthropic API host (dual endpoint)
+   */
+  function updateAnthropicApiHost(id: string, anthropicApiHost: string) {
+    const provider = providers.value.find((p) => p.id === id)
+    if (provider) {
+      provider.anthropicApiHost = anthropicApiHost
+      provider.updatedAt = new Date().toISOString()
+      persist()
+    }
+  }
+
+  /**
+   * Update provider API options
+   */
+  function updateApiOptions(id: string, apiOptions: ProviderApiOptions) {
+    const provider = providers.value.find((p) => p.id === id)
+    if (provider) {
+      provider.apiOptions = { ...provider.apiOptions, ...apiOptions }
+      provider.updatedAt = new Date().toISOString()
+      persist()
+    }
+  }
+
+  /**
+   * Update provider custom headers
+   */
+  function updateCustomHeaders(id: string, headers: Record<string, string>) {
+    const provider = providers.value.find((p) => p.id === id)
+    if (provider) {
+      provider.customHeaders = headers
+      provider.updatedAt = new Date().toISOString()
+      persist()
+    }
+  }
+
+  /**
+   * Update provider sort order
+   */
+  function reorderProviders(providerIds: string[]) {
+    providerIds.forEach((id, index) => {
+      const provider = providers.value.find((p) => p.id === id)
+      if (provider) {
+        provider.sortOrder = index
+      }
+    })
+    persist()
   }
 
   /**
@@ -316,6 +382,10 @@ export const useProvidersStore = defineStore('providers', () => {
     toggleProvider,
     updateApiKey,
     updateApiHost,
+    updateAnthropicApiHost,
+    updateApiOptions,
+    updateCustomHeaders,
+    reorderProviders,
     setActiveModel,
     testConnection,
     refreshModels,

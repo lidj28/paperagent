@@ -1,7 +1,9 @@
 /**
  * Built-in LLM Provider Configurations
+ * Enhanced with capabilities and endpoint types
  */
-import type { BuiltInProviderConfig, LLMModel } from '@/types/llm'
+import type { BuiltInProviderConfig } from '@/types/provider'
+import { DEFAULT_PROVIDER_CAPABILITIES } from '@/types/provider'
 
 // ===== Built-in Provider Configurations =====
 
@@ -14,6 +16,15 @@ export const BUILT_IN_PROVIDERS: BuiltInProviderConfig[] = [
     apiKeyPlaceholder: 'sk-...',
     helpUrl: 'https://platform.openai.com/api-keys',
     apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+      embeddings: true,
+      reasoningEffort: true,
+    },
+    logo: 'openai',
   },
   {
     type: 'anthropic',
@@ -23,6 +34,13 @@ export const BUILT_IN_PROVIDERS: BuiltInProviderConfig[] = [
     apiKeyPlaceholder: 'sk-ant-...',
     helpUrl: 'https://console.anthropic.com/settings/keys',
     apiKeyRequired: true,
+    endpointType: 'anthropic',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+    },
+    logo: 'anthropic',
   },
   {
     type: 'google',
@@ -32,6 +50,14 @@ export const BUILT_IN_PROVIDERS: BuiltInProviderConfig[] = [
     apiKeyPlaceholder: 'AI...',
     helpUrl: 'https://aistudio.google.com/apikey',
     apiKeyRequired: true,
+    endpointType: 'gemini',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+      webSearch: true,
+    },
+    logo: 'google',
   },
   {
     type: 'deepseek',
@@ -41,6 +67,12 @@ export const BUILT_IN_PROVIDERS: BuiltInProviderConfig[] = [
     apiKeyPlaceholder: 'sk-...',
     helpUrl: 'https://platform.deepseek.com/api_keys',
     apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+    },
+    logo: 'deepseek',
   },
   {
     type: 'ollama',
@@ -50,6 +82,12 @@ export const BUILT_IN_PROVIDERS: BuiltInProviderConfig[] = [
     apiKeyPlaceholder: '(不需要 API Key)',
     helpUrl: 'https://ollama.ai/',
     apiKeyRequired: false,
+    endpointType: 'ollama',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      embeddings: true,
+    },
+    logo: 'ollama',
   },
   {
     type: 'siliconflow',
@@ -59,6 +97,30 @@ export const BUILT_IN_PROVIDERS: BuiltInProviderConfig[] = [
     apiKeyPlaceholder: 'sk-...',
     helpUrl: 'https://cloud.siliconflow.cn/',
     apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+      embeddings: true,
+    },
+    logo: 'siliconflow',
+  },
+  {
+    type: 'moonshot',
+    name: 'Moonshot',
+    defaultApiHost: 'https://api.moonshot.cn/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'sk-...',
+    helpUrl: 'https://platform.moonshot.cn/',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      webSearch: true,
+    },
+    logo: 'moonshot',
   },
   {
     type: 'yi',
@@ -68,6 +130,13 @@ export const BUILT_IN_PROVIDERS: BuiltInProviderConfig[] = [
     apiKeyPlaceholder: 'sk-...',
     helpUrl: 'https://platform.lingyiwanwu.com/',
     apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+    },
+    logo: 'yi',
   },
   {
     type: 'zhipu',
@@ -77,18 +146,313 @@ export const BUILT_IN_PROVIDERS: BuiltInProviderConfig[] = [
     apiKeyPlaceholder: 'sk-...',
     helpUrl: 'https://open.bigmodel.cn/',
     apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+      webSearch: true,
+    },
+    logo: 'zhipu',
+  },
+  {
+    type: 'groq',
+    name: 'Groq',
+    defaultApiHost: 'https://api.groq.com/openai/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'gsk_...',
+    helpUrl: 'https://console.groq.com/keys',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+    },
+    logo: 'groq',
+  },
+  {
+    type: 'mistral',
+    name: 'Mistral AI',
+    defaultApiHost: 'https://api.mistral.ai/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'sk-...',
+    helpUrl: 'https://console.mistral.ai/api-keys/',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+    },
+    logo: 'mistral',
   },
   {
     type: 'newapi',
-    name: 'NewAPI',
+    name: 'NewAPI / OneAPI',
     defaultApiHost: 'http://localhost:3000/v1',
     defaultModels: [],
     apiKeyPlaceholder: 'sk-...',
     helpUrl: 'https://github.com/Calcium-Ion/new-api',
     apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+    },
+    logo: 'newapi',
+  },
+  // ===== New International Providers =====
+  {
+    type: 'openrouter',
+    name: 'OpenRouter',
+    defaultApiHost: 'https://openrouter.ai/api/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'sk-or-...',
+    helpUrl: 'https://openrouter.ai/keys',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+    },
+    logo: 'openrouter',
+  },
+  {
+    type: 'together',
+    name: 'Together AI',
+    defaultApiHost: 'https://api.together.xyz/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'sk-...',
+    helpUrl: 'https://api.together.xyz/settings/api-keys',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+      embeddings: true,
+    },
+    logo: 'together',
+  },
+  {
+    type: 'fireworks',
+    name: 'Fireworks AI',
+    defaultApiHost: 'https://api.fireworks.ai/inference/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'fw_...',
+    helpUrl: 'https://fireworks.ai/api-keys',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+    },
+    logo: 'fireworks',
+  },
+  {
+    type: 'perplexity',
+    name: 'Perplexity',
+    defaultApiHost: 'https://api.perplexity.ai',
+    defaultModels: [],
+    apiKeyPlaceholder: 'pplx-...',
+    helpUrl: 'https://www.perplexity.ai/settings/api',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      webSearch: true,
+    },
+    logo: 'perplexity',
+  },
+  {
+    type: 'github-models',
+    name: 'GitHub Models',
+    defaultApiHost: 'https://models.inference.ai.azure.com',
+    defaultModels: [],
+    apiKeyPlaceholder: 'ghp_...',
+    helpUrl: 'https://github.com/settings/tokens',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+    },
+    logo: 'github',
+  },
+  {
+    type: 'xai',
+    name: 'xAI (Grok)',
+    defaultApiHost: 'https://api.x.ai/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'xai-...',
+    helpUrl: 'https://console.x.ai/',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+    },
+    logo: 'xai',
+  },
+  {
+    type: 'sambanova',
+    name: 'SambaNova',
+    defaultApiHost: 'https://api.sambanova.ai/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'sk-...',
+    helpUrl: 'https://cloud.sambanova.ai/',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+    },
+    logo: 'sambanova',
+  },
+  {
+    type: 'jina',
+    name: 'Jina AI',
+    defaultApiHost: 'https://api.jina.ai/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'jina_...',
+    helpUrl: 'https://jina.ai/api/',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      embeddings: true,
+    },
+    logo: 'jina',
+  },
+  // ===== New China Providers =====
+  {
+    type: 'baichuan',
+    name: '百川智能',
+    defaultApiHost: 'https://api.baichuan-ai.com/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'sk-...',
+    helpUrl: 'https://platform.baichuan-ai.com/',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+    },
+    logo: 'baichuan',
+  },
+  {
+    type: 'minimax',
+    name: 'MiniMax',
+    defaultApiHost: 'https://api.minimax.chat/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'eyJ...',
+    helpUrl: 'https://www.minimaxi.com/',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      audio: true,
+    },
+    logo: 'minimax',
+  },
+  {
+    type: 'stepfun',
+    name: '阶跃星辰',
+    defaultApiHost: 'https://api.stepfun.com/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'sk-...',
+    helpUrl: 'https://platform.stepfun.com/',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+    },
+    logo: 'stepfun',
+  },
+  {
+    type: 'doubao',
+    name: '豆包 (字节)',
+    defaultApiHost: 'https://ark.cn-beijing.volces.com/api/v3',
+    defaultModels: [],
+    apiKeyPlaceholder: 'sk-...',
+    helpUrl: 'https://console.volcengine.com/ark',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+    },
+    logo: 'doubao',
+  },
+  {
+    type: 'hunyuan',
+    name: '腾讯混元',
+    defaultApiHost: 'https://api.hunyuan.cloud.tencent.com/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'sk-...',
+    helpUrl: 'https://cloud.tencent.com/product/hunyuan',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+    },
+    logo: 'hunyuan',
+  },
+  {
+    type: 'spark',
+    name: '讯飞星火',
+    defaultApiHost: 'https://spark-api-open.xf-yun.com/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'Bearer ...',
+    helpUrl: 'https://xinghuo.xfyun.cn/',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+    },
+    logo: 'spark',
+  },
+  {
+    type: 'giteeai',
+    name: 'Gitee AI',
+    defaultApiHost: 'https://ai.gitee.com/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'sk-...',
+    helpUrl: 'https://ai.gitee.com/',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+    },
+    logo: 'gitee',
   },
 ]
 
 export function getBuiltInProviderConfig(type: string): BuiltInProviderConfig | undefined {
   return BUILT_IN_PROVIDERS.find((p) => p.type === type)
+}
+
+/**
+ * Get providers by group
+ */
+export function getProvidersByGroup(group: 'international' | 'china' | 'local' | 'custom'): BuiltInProviderConfig[] {
+  const groupMap: Record<string, string[]> = {
+    international: ['openai', 'anthropic', 'google', 'groq', 'mistral', 'openrouter', 'together', 'fireworks', 'perplexity', 'github-models', 'xai', 'sambanova', 'jina'],
+    china: ['deepseek', 'siliconflow', 'moonshot', 'yi', 'zhipu', 'baichuan', 'minimax', 'stepfun', 'doubao', 'hunyuan', 'spark', 'giteeai'],
+    local: ['ollama'],
+    custom: ['newapi'],
+  }
+  return BUILT_IN_PROVIDERS.filter((p) => groupMap[group]?.includes(p.type))
 }
