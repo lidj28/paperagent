@@ -285,7 +285,7 @@ export const PROVIDER_GROUPS: ProviderGroupConfig[] = [
     id: 'international',
     name: '国际服务',
     description: '需要科学上网',
-    providers: ['openai', 'anthropic', 'google', 'groq', 'mistral', 'cohere', 'openrouter', 'together', 'fireworks', 'perplexity', 'github-models', 'xai', 'sambanova', 'jina'],
+    providers: ['openai', 'anthropic', 'google', 'azure-openai', 'groq', 'mistral', 'cohere', 'openrouter', 'together', 'fireworks', 'perplexity', 'github-models', 'xai', 'sambanova', 'jina'],
   },
   {
     id: 'china',

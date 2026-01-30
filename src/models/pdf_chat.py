@@ -122,6 +122,10 @@ class ChatRequest(BaseModel):
     selection: Optional[SelectionContext] = Field(None, description="选区上下文")
     provider_id: Optional[str] = Field(None, description="LLM提供商ID")
     model_id: Optional[str] = Field(None, description="模型ID")
+    # Inline provider config (optional, for direct adapter creation)
+    provider_type: Optional[str] = Field(None, description="Provider类型: openai/anthropic/gemini等")
+    api_host: Optional[str] = Field(None, description="API Host URL")
+    api_key: Optional[str] = Field(None, description="API Key")
 
 
 class ChatResponse(BaseModel):

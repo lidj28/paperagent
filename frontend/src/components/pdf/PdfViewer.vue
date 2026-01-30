@@ -17,7 +17,7 @@ const emit = defineEmits<{
   quickAction: [type: string, prompt?: string]
 }>()
 
-const iframeRef = ref<HTMLIFrameElement | null>(null)
+const embedRef = ref<HTMLEmbedElement | null>(null)
 const isLoading = ref(true)
 const loadError = ref(false)
 const showToolbar = ref(false)
@@ -64,11 +64,12 @@ function handleQuickAction(type: string, prompt?: string) {
       </a>
     </div>
 
-    <!-- PDF iframe with browser's native viewer -->
-    <iframe
-      ref="iframeRef"
+    <!-- PDF embed with browser's native viewer -->
+    <embed
+      ref="embedRef"
       :src="pdfUrl"
-      class="pdf-iframe"
+      type="application/pdf"
+      class="pdf-embed"
       @load="handleLoad"
       @error="handleError"
     />
@@ -110,7 +111,7 @@ function handleQuickAction(type: string, prompt?: string) {
   flex-direction: column;
 }
 
-.pdf-iframe {
+.pdf-embed {
   flex: 1;
   width: 100%;
   border: none;

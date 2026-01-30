@@ -247,6 +247,11 @@ class LLMService:
             "circuit_breaker": self._circuit_breaker.get_stats(),
         }
 
+    def reset_circuit_breaker(self) -> None:
+        """重置熔断器状态"""
+        self._circuit_breaker.reset()
+        logger.info("LLM服务熔断器已重置")
+
     def _get_model_name(self, tier: ModelTier) -> str:
         """Get model name from tier"""
         model_map = {
@@ -1115,8 +1120,11 @@ class LLMService:
         paper_id: str | None = None,
         provider_id: str | None = None,
         model_id: str | None = None,
+        provider_type: str | None = None,
+        api_host: str | None = None,
+        api_key: str | None = None,
     ) -> AsyncGenerator[str, None]:
-        """流式生成文本
+        """流式生成文本 - 支持多种 LLM 提供商
 
         Args:
             prompt: 用户提示
@@ -1125,13 +1133,21 @@ class LLMService:
             max_tokens: 最大token数
             job_id: 任务ID（用于审计）
             paper_id: 论文ID（用于审计）
-            provider_id: LLM提供商ID（如果提供则覆盖默认）
+            provider_id: LLM提供商ID（用于从ProviderRegistry查找）
             model_id: 模型ID（如果提供则覆盖tier选择）
+            provider_type: Provider类型（openai/anthropic/gemini等，直接指定）
+            api_host: API Host URL（直接指定）
+            api_key: API Key（直接指定）
 
         Yields:
             文本块
         """
-        import anthropic
+        # 调试日志
+        logger.info(
+            f"[LLM Stream] 收到请求: provider_type={provider_type}, "
+            f"api_host={api_host}, api_key={'*' * 4 if api_key else None}, "
+            f"model_id={model_id}, provider_id={provider_id}"
+        )
 
         # 预算检查
         estimated_tokens = estimate_tokens(prompt)
@@ -1139,11 +1155,33 @@ class LLMService:
             warnings = self._budget_manager.get_warnings()
             logger.warning(f"Context budget warning: {warnings}")
 
+        # 确定实际使用的 provider 配置
+        actual_provider_type = provider_type
+        actual_api_host = api_host
+        actual_api_key = api_key
+        actual_model = model_id
+
+        # 如果提供了 provider_id，尝试从 ProviderRegistry 查找
+        if provider_id and not provider_type:
+            try:
+                from src.services.provider_registry import get_provider_registry
+                registry = get_provider_registry()
+                provider_config = registry.get_provider(provider_id)
+                if provider_config:
+                    actual_provider_type = provider_config.type.value
+                    actual_api_host = provider_config.api_host
+                    actual_api_key = provider_config.api_key
+                    if not actual_model and provider_config.default_model:
+                        actual_model = provider_config.default_model
+            except Exception as e:
+                logger.warning(f"Failed to lookup provider {provider_id}: {e}")
+
         # 开始审计
         provider_tier = ProviderModelTier(tier.value)
+        provider_name = actual_provider_type or ("cli" if self.use_cli else "anthropic")
         audit_context = self._audit_service.start_call(
-            provider="anthropic",
-            model=self._get_model_name(tier),
+            provider=provider_name,
+            model=actual_model or self._get_model_name(tier),
             tier=provider_tier,
             capability=ProviderCapability.TEXT,
             job_id=job_id,
@@ -1154,23 +1192,50 @@ class LLMService:
         self._stats["total_calls"] += 1
 
         try:
-            # 使用异步客户端
-            client = anthropic.AsyncAnthropic()
-            # 优先使用显式指定的 model_id，否则使用 tier 映射
-            model = model_id if model_id else self._get_model_name(tier)
-
             full_response = ""
 
-            # 使用异步流式 API
-            async with client.messages.stream(
-                model=model,
-                max_tokens=max_tokens or 8192,
-                system=system_prompt or self.settings.llm.default_system_prompt,
-                messages=[{"role": "user", "content": prompt}],
-            ) as stream:
-                async for text in stream.text_stream:
-                    full_response += text
-                    yield text
+            # 如果有自定义 provider 配置，使用 llm_adapters
+            # Ollama 不需要 API key，所以特殊处理
+            use_adapter = actual_provider_type and (
+                actual_api_key or actual_provider_type.lower() == "ollama"
+            )
+            logger.info(f"[LLM Stream] use_adapter={use_adapter}, actual_provider_type={actual_provider_type}")
+
+            if use_adapter:
+                async for chunk in self._stream_with_adapter(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    max_tokens=max_tokens,
+                    model_id=actual_model,
+                    provider_type=actual_provider_type,
+                    api_host=actual_api_host,
+                    api_key=actual_api_key,
+                ):
+                    full_response += chunk
+                    yield chunk
+            else:
+                # 检查是否有默认 Anthropic API Key
+                anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
+                if not anthropic_key:
+                    raise RuntimeError(
+                        "未配置 LLM 提供商。请在设置中添加并选择一个 LLM 提供商，"
+                        "或设置 ANTHROPIC_API_KEY 环境变量。"
+                    )
+
+                # 回退到默认 Anthropic SDK
+                import anthropic
+                client = anthropic.AsyncAnthropic()
+                model = actual_model or self._get_model_name(tier)
+
+                async with client.messages.stream(
+                    model=model,
+                    max_tokens=max_tokens or 8192,
+                    system=system_prompt or self.settings.llm.default_system_prompt,
+                    messages=[{"role": "user", "content": prompt}],
+                ) as stream:
+                    async for text in stream.text_stream:
+                        full_response += text
+                        yield text
 
             # 记录 token 使用
             output_tokens = estimate_tokens(full_response)
@@ -1187,6 +1252,93 @@ class LLMService:
             self._audit_service.end_call(audit_context, success=False, error=str(e))
             logger.error(f"Stream generation error: {e}")
             raise
+
+    async def _stream_with_adapter(
+        self,
+        prompt: str,
+        system_prompt: str | None,
+        max_tokens: int | None,
+        model_id: str | None,
+        provider_type: str,
+        api_host: str | None,
+        api_key: str,
+    ) -> AsyncGenerator[str, None]:
+        """使用 llm_adapters 进行流式生成
+
+        支持 OpenAI、Anthropic、Gemini 等多种提供商。
+        URL 会根据 provider 类型自动格式化。
+        """
+        from src.services.llm_adapters import (
+            CompletionRequest,
+            Message,
+            MessageRole,
+            create_adapter_for_provider,
+            AdapterError,
+            AuthenticationError,
+            RateLimitError,
+            ConnectionError as AdapterConnectionError,
+            format_provider_url,
+        )
+
+        # 调试: 显示 URL 格式化结果
+        formatted_url = format_provider_url(provider_type, api_host) if api_host else None
+        logger.info(
+            f"[LLM Adapter] 创建适配器: provider_type={provider_type}, "
+            f"api_host={api_host} -> formatted={formatted_url}, model={model_id}"
+        )
+
+        adapter = None
+        try:
+            # 使用新的工厂函数，自动处理 URL 格式化和适配器选择
+            adapter = create_adapter_for_provider(
+                provider_type=provider_type,
+                api_key=api_key,
+                api_host=api_host,
+                default_model=model_id,
+            )
+        except ValueError as e:
+            # 不支持的 provider 类型
+            logger.error(f"创建 adapter 失败: {e}")
+            raise RuntimeError(f"不支持的 LLM 提供商类型: {provider_type}") from e
+
+        try:
+            # 构建消息
+            messages = []
+            if system_prompt:
+                messages.append(Message(role=MessageRole.SYSTEM, content=system_prompt))
+            messages.append(Message(role=MessageRole.USER, content=prompt))
+
+            # 创建请求
+            request = CompletionRequest(
+                messages=messages,
+                model=model_id,
+                max_tokens=max_tokens or 8192,
+                stream=True,
+            )
+
+            # 流式生成
+            async for chunk in adapter.stream(request):
+                if chunk.text:
+                    yield chunk.text
+
+        except AuthenticationError as e:
+            logger.error(f"LLM 认证失败 (provider={provider_type}): {e}")
+            raise RuntimeError(f"LLM API 认证失败，请检查 API Key 是否正确") from e
+        except RateLimitError as e:
+            logger.error(f"LLM 速率限制 (provider={provider_type}): {e}")
+            raise RuntimeError(f"LLM API 请求过于频繁，请稍后重试") from e
+        except AdapterConnectionError as e:
+            logger.error(f"LLM 连接失败 (provider={provider_type}, host={api_host}): {e}")
+            raise RuntimeError(f"无法连接到 LLM API，请检查网络和 API 地址") from e
+        except AdapterError as e:
+            logger.error(f"LLM 调用失败 (provider={provider_type}): {e}")
+            raise RuntimeError(f"LLM API 调用失败: {e}") from e
+        except Exception as e:
+            logger.error(f"LLM 流式生成异常 (provider={provider_type}): {e}")
+            raise
+        finally:
+            if adapter:
+                await adapter.close()
 
 
 # Prompt templates

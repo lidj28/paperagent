@@ -5,6 +5,7 @@
 - OpenAI Responses API (o1/o3 推理模型)
 - Anthropic Messages API (Claude 系列)
 - Google Gemini API
+- OpenAI 兼容服务 (DeepSeek, Moonshot, SiliconFlow 等)
 - OpenAI Images API (DALL-E)
 - Jina Rerank API
 
@@ -15,12 +16,28 @@
         GeminiAdapter,
         CompletionRequest,
         create_message,
+        create_adapter,
+        create_adapter_for_provider,
         ImageGenerator,
         RerankService,
     )
 
-    # 创建适配器
+    # 方式1: 直接创建适配器
     adapter = OpenAIChatAdapter(api_key="sk-xxx")
+
+    # 方式2: 使用工厂函数（自动选择适配器类型）
+    adapter = create_adapter(
+        adapter_type=AdapterType.OPENAI_CHAT,
+        api_key="sk-xxx",
+    )
+
+    # 方式3: 根据 Provider 类型创建（推荐，自动处理 URL 格式化）
+    adapter = create_adapter_for_provider(
+        provider_type="deepseek",
+        api_key="sk-xxx",
+        api_host="https://api.deepseek.com",
+        default_model="deepseek-chat",
+    )
 
     # 测试连接
     result = await adapter.test_connection()
@@ -83,9 +100,85 @@ from .openai_responses import OpenAIResponsesAdapter
 from .anthropic import AnthropicAdapter
 from .gemini import GeminiAdapter
 
+# URL utilities
+from .url_utils import (
+    format_provider_url,
+    get_default_url,
+    is_openai_compatible,
+    is_anthropic_provider,
+    is_google_provider,
+    PROVIDER_URL_CONFIG,
+)
+
 # Special capabilities
 from .llm_images import ImageGenerator, ImageGenerateRequest, ImageGenerateResponse
 from .llm_rerank import RerankService, RerankRequest, RerankResponse
+
+# Retry utilities
+from .retry_utils import is_retryable_error, retry_adapter_call
+
+import logging
+
+_logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# Provider Type -> AdapterType 映射
+# =============================================================================
+
+PROVIDER_TYPE_TO_ADAPTER: dict[str, AdapterType] = {
+    # OpenAI 原生
+    "openai": AdapterType.OPENAI_CHAT,
+    "openai-response": AdapterType.OPENAI_RESPONSES,
+    # Anthropic 原生
+    "anthropic": AdapterType.ANTHROPIC,
+    # Google Gemini 原生
+    "gemini": AdapterType.GEMINI,
+    "google": AdapterType.GEMINI,
+    # OpenAI 兼容服务
+    "deepseek": AdapterType.OPENAI_CHAT,
+    "moonshot": AdapterType.OPENAI_CHAT,
+    "yi": AdapterType.OPENAI_CHAT,
+    "zhipu": AdapterType.OPENAI_CHAT,
+    "siliconflow": AdapterType.OPENAI_CHAT,
+    "groq": AdapterType.OPENAI_CHAT,
+    "together": AdapterType.OPENAI_CHAT,
+    "fireworks": AdapterType.OPENAI_CHAT,
+    "mistral": AdapterType.OPENAI_CHAT,
+    "ollama": AdapterType.OPENAI_CHAT,
+    "newapi": AdapterType.OPENAI_CHAT,
+    "openrouter": AdapterType.OPENAI_CHAT,
+}
+
+# AdapterType -> AdapterClass 映射
+ADAPTER_TYPE_TO_CLASS: dict[AdapterType, type[LLMAdapter]] = {
+    AdapterType.OPENAI_CHAT: OpenAIChatAdapter,
+    AdapterType.OPENAI_RESPONSES: OpenAIResponsesAdapter,
+    AdapterType.ANTHROPIC: AnthropicAdapter,
+    AdapterType.GEMINI: GeminiAdapter,
+}
+
+
+def get_adapter_type(provider_type: str) -> AdapterType:
+    """根据 Provider 类型获取 AdapterType
+
+    Args:
+        provider_type: Provider 类型字符串
+
+    Returns:
+        对应的 AdapterType
+
+    Raises:
+        ValueError: 未知的 Provider 类型
+    """
+    adapter_type = PROVIDER_TYPE_TO_ADAPTER.get(provider_type.lower())
+    if adapter_type is None:
+        supported = ", ".join(sorted(PROVIDER_TYPE_TO_ADAPTER.keys()))
+        raise ValueError(
+            f"不支持的 Provider 类型: {provider_type}。"
+            f"支持的类型: {supported}"
+        )
+    return adapter_type
 
 
 def create_adapter(
@@ -95,7 +188,9 @@ def create_adapter(
     default_model: str | None = None,
     **kwargs
 ) -> LLMAdapter:
-    """工厂函数：根据类型创建适配器
+    """工厂函数：根据 AdapterType 创建适配器
+
+    URL 不做额外处理，由各适配器内部 normalize。
 
     Args:
         adapter_type: 适配器类型
@@ -107,20 +202,84 @@ def create_adapter(
     Returns:
         LLMAdapter: 适配器实例
     """
-    adapters = {
-        AdapterType.OPENAI_CHAT: OpenAIChatAdapter,
-        AdapterType.OPENAI_RESPONSES: OpenAIResponsesAdapter,
-        AdapterType.ANTHROPIC: AnthropicAdapter,
-        AdapterType.GEMINI: GeminiAdapter,
-    }
-
-    adapter_class = adapters.get(adapter_type)
+    adapter_class = ADAPTER_TYPE_TO_CLASS.get(adapter_type)
     if not adapter_class:
         raise ValueError(f"Unknown adapter type: {adapter_type}")
 
     return adapter_class(
         api_key=api_key,
         base_url=base_url,
+        default_model=default_model,
+        **kwargs
+    )
+
+
+def create_adapter_for_provider(
+    provider_type: str,
+    api_key: str,
+    api_host: str | None = None,
+    default_model: str | None = None,
+    **kwargs
+) -> LLMAdapter:
+    """根据 Provider 类型创建适配器（推荐使用）
+
+    自动处理：
+    1. Provider 类型到 AdapterType 的映射
+    2. URL 格式化（根据 Provider 类型自动添加/移除 /v1 等后缀）
+    3. 使用默认 URL（当用户未提供时）
+
+    这是创建适配器的推荐方式，参考了 Cherry Studio 的 Provider 工厂模式。
+
+    Args:
+        provider_type: Provider 类型（如 "openai", "anthropic", "deepseek" 等）
+        api_key: API 密钥
+        api_host: API Host URL（可选，不提供则使用默认值）
+        default_model: 默认模型
+        **kwargs: 额外参数
+
+    Returns:
+        LLMAdapter: 适配器实例
+
+    Examples:
+        # DeepSeek（自动使用 OpenAI Chat 适配器，自动格式化 URL 为 /v1 后缀）
+        adapter = create_adapter_for_provider(
+            provider_type="deepseek",
+            api_key="sk-xxx",
+            api_host="https://api.deepseek.com",
+            default_model="deepseek-chat",
+        )
+
+        # Anthropic（自动使用 Anthropic 适配器，自动移除 /v1 后缀）
+        adapter = create_adapter_for_provider(
+            provider_type="anthropic",
+            api_key="sk-ant-xxx",
+        )
+
+        # 自定义 OpenAI 兼容服务
+        adapter = create_adapter_for_provider(
+            provider_type="custom",
+            api_key="xxx",
+            api_host="https://my-llm-proxy.com",
+            default_model="gpt-4o",
+        )
+    """
+    # 1. 确定 AdapterType
+    adapter_type = get_adapter_type(provider_type)
+
+    # 2. 格式化 URL
+    formatted_url = format_provider_url(provider_type, api_host) if api_host else get_default_url(provider_type)
+
+    _logger.debug(
+        f"Creating adapter: provider_type={provider_type}, "
+        f"adapter_type={adapter_type.value}, "
+        f"url={api_host} -> {formatted_url}"
+    )
+
+    # 3. 创建适配器
+    return create_adapter(
+        adapter_type=adapter_type,
+        api_key=api_key,
+        base_url=formatted_url,
         default_model=default_model,
         **kwargs
     )
@@ -163,6 +322,18 @@ __all__ = [
     "RerankResponse",
     # 工厂函数
     "create_adapter",
+    "create_adapter_for_provider",
+    "get_adapter_type",
+    # URL 工具
+    "format_provider_url",
+    "get_default_url",
+    "is_openai_compatible",
+    "is_anthropic_provider",
+    "is_google_provider",
+    "PROVIDER_TYPE_TO_ADAPTER",
+    # 重试工具
+    "is_retryable_error",
+    "retry_adapter_call",
     # 辅助函数
     "create_message",
     "create_tool_definition",

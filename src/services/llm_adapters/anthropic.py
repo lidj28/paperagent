@@ -421,7 +421,18 @@ class AnthropicAdapter(LLMAdapter):
             )
 
     async def stream(self, request: CompletionRequest) -> AsyncIterator[StreamChunk]:
-        """流式生成"""
+        """流式生成
+
+        Anthropic 使用 SSE 格式，每个事件包含 event: 和 data: 两行。
+        事件类型：
+        - message_start: 消息开始
+        - content_block_start: 内容块开始（text 或 tool_use）
+        - content_block_delta: 内容块增量（text_delta 或 input_json_delta）
+        - content_block_stop: 内容块结束
+        - message_delta: 消息增量（包含 stop_reason 和 usage）
+        - message_stop: 消息结束
+        - ping: 心跳
+        """
         client = self._get_http_client()
         model = self._get_model(request)
         system_prompt, messages = self._convert_messages(request.messages)
@@ -460,9 +471,19 @@ class AnthropicAdapter(LLMAdapter):
 
                 collected_tool_calls: dict[str, dict] = {}
                 current_tool_id: Optional[str] = None
+                current_event: Optional[str] = None
+                input_tokens: int = 0
 
                 async for line in response.aiter_lines():
-                    if not line or not line.startswith("data: "):
+                    if not line:
+                        continue
+
+                    # 处理 Anthropic SSE 格式：event: 行 + data: 行
+                    if line.startswith("event: "):
+                        current_event = line[7:].strip()
+                        continue
+
+                    if not line.startswith("data: "):
                         continue
 
                     data_str = line[6:]
@@ -474,9 +495,17 @@ class AnthropicAdapter(LLMAdapter):
                     except json.JSONDecodeError:
                         continue
 
-                    event_type = data.get("type", "")
+                    # 使用 event 行的类型，或 data 中的 type
+                    event_type = current_event or data.get("type", "")
+                    current_event = None  # 重置 event 状态
 
-                    if event_type == "content_block_start":
+                    if event_type == "message_start":
+                        # 提取 input tokens
+                        msg = data.get("message", {})
+                        usage = msg.get("usage", {})
+                        input_tokens = usage.get("input_tokens", 0)
+
+                    elif event_type == "content_block_start":
                         block = data.get("content_block", {})
                         if block.get("type") == "tool_use":
                             current_tool_id = block.get("id", "")
@@ -485,6 +514,11 @@ class AnthropicAdapter(LLMAdapter):
                                 "name": block.get("name", ""),
                                 "input": ""
                             }
+                        elif block.get("type") == "text":
+                            # 文本块开始，可能包含初始文本
+                            initial_text = block.get("text", "")
+                            if initial_text:
+                                yield StreamChunk(text=initial_text, is_final=False)
 
                     elif event_type == "content_block_delta":
                         delta = data.get("delta", {})
@@ -522,11 +556,16 @@ class AnthropicAdapter(LLMAdapter):
                             text="",
                             is_final=True,
                             usage=UsageInfo(
+                                input_tokens=input_tokens,
                                 output_tokens=usage_data.get("output_tokens", 0),
                             ),
                             tool_calls=tool_calls,
                             finish_reason=delta.get("stop_reason", "end_turn"),
                         )
+
+                    elif event_type == "ping":
+                        # 心跳事件，忽略
+                        pass
 
         except httpx.ConnectError as e:
             raise ConnectionError(

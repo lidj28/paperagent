@@ -102,12 +102,14 @@ class OpenAIChatAdapter(LLMAdapter):
     def _get_http_client(self) -> httpx.AsyncClient:
         """获取 HTTP 客户端"""
         if self._http_client is None:
+            headers = {"Content-Type": "application/json"}
+            # 只有当 api_key 存在时才添加 Authorization 头（Ollama 不需要）
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+
             self._http_client = httpx.AsyncClient(
                 base_url=self.base_url,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                },
+                headers=headers,
                 timeout=self._timeout,
             )
         return self._http_client
@@ -239,7 +241,11 @@ class OpenAIChatAdapter(LLMAdapter):
             )
 
     async def fetch_models(self) -> list[ModelInfo]:
-        """获取模型列表"""
+        """获取模型列表
+
+        对于 OpenAI 原生 API，只保留 chat 模型。
+        对于兼容服务（自定义 base_url），返回所有模型。
+        """
         client = self._get_http_client()
         try:
             response = await client.get("/models")
@@ -248,16 +254,24 @@ class OpenAIChatAdapter(LLMAdapter):
 
             data = response.json()
             models = []
+            is_official_openai = self.base_url.startswith("https://api.openai.com")
+
             for m in data.get("data", []):
                 model_id = m.get("id", "")
-                # 过滤只保留 chat 模型
-                if any(x in model_id for x in ["gpt", "o1", "chatgpt"]):
-                    models.append(ModelInfo(
-                        id=model_id,
-                        name=model_id,
-                        supports_tools="gpt-4" in model_id or "gpt-3.5-turbo" in model_id,
-                        supports_vision="vision" in model_id or "gpt-4o" in model_id or "o1" in model_id,
-                    ))
+
+                # 对于 OpenAI 官方 API，过滤出 chat 模型
+                if is_official_openai:
+                    if not any(x in model_id for x in [
+                        "gpt", "o1", "o3", "o4", "chatgpt"
+                    ]):
+                        continue
+
+                models.append(ModelInfo(
+                    id=model_id,
+                    name=model_id,
+                    supports_tools=True,  # 大多数现代模型都支持
+                    supports_vision="vision" in model_id or "gpt-4o" in model_id or "o1" in model_id,
+                ))
             return sorted(models, key=lambda x: x.id)
         except httpx.ConnectError as e:
             raise ConnectionError(

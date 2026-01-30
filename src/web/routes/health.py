@@ -135,3 +135,38 @@ async def api_health_resilience():
         }
     except Exception as e:
         return {"error": str(e), "status": "unknown"}
+
+
+@router.post("/api/health/resilience/reset")
+async def reset_circuit_breakers(name: str | None = None):
+    """重置熔断器
+
+    Args:
+        name: 指定熔断器名称，不传则重置所有
+    """
+    try:
+        from src.services.resilience import get_circuit_registry
+        from src.services.llm import get_llm_service
+
+        registry = get_circuit_registry()
+        llm = get_llm_service()
+
+        if name:
+            # 如果指定 llm_service，同时重置 LLM 服务的内部熔断器
+            if name == "llm_service":
+                llm.reset_circuit_breaker()
+                return {"status": "ok", "message": f"LLM service circuit breaker reset"}
+
+            breaker = registry.get(name)
+            if breaker:
+                breaker.reset()
+                return {"status": "ok", "message": f"Circuit breaker '{name}' reset"}
+            else:
+                return {"status": "error", "message": f"Circuit breaker '{name}' not found"}
+        else:
+            # 重置所有：registry 中的 + LLM 服务的
+            registry.reset_all()
+            llm.reset_circuit_breaker()
+            return {"status": "ok", "message": "All circuit breakers reset (including LLM service)"}
+    except Exception as e:
+        return {"error": str(e), "status": "unknown"}

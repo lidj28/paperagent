@@ -20,8 +20,47 @@
 - 🔄 PDF 选区问答功能（交互体验优化）
 - 🔄 Agent 自定义 MCP/Skills 配置
 - 🔄 知识库与 Agent 的深度集成
+- 🔄 LLM Provider 接入与自定义配置（API-only）
 - 🔄 Windows 客户端打包和发布
 - 🔄 系统稳定性和错误处理
+
+---
+
+## Phase 0: LLM Provider 接入测试（优先级：高）
+
+**目标**：支持自定义 Provider 配置与模型自动拉取，打通后端调用链用于接入测试
+
+### 0.1 Provider 配置与模型列表（后端）
+- [x] Provider 数据模型与本地存储
+- [x] Provider CRUD API（API Key 脱敏）
+- [x] 模型列表拉取（OpenAI / OpenAI Responses / Anthropic / Gemini / OpenAI Images / Jina）
+- [x] Provider 可用性测试接口
+
+### 0.2 调用适配层（API-only）
+- [ ] 统一 Provider 调用接口（文本/流式/工具调用）
+- [ ] OpenAI Chat/Completions 适配
+- [ ] OpenAI Responses 适配
+- [ ] Anthropic Messages 适配
+- [ ] Gemini generateContent 适配
+- [ ] OpenAI Images 适配
+- [ ] Jina Rerank 适配
+
+### 0.3 调用链集成
+- [ ] LLM 路由选择（provider + model + capability）
+- [ ] 对接现有 LLM 服务层（`src/services/llm.py`, `src/services/llm_provider.py`）
+- [ ] 错误处理、超时与重试策略
+- [ ] 统一返回格式与前端契约对齐
+
+### 0.4 自动拉取与刷新
+- [x] 手动刷新接口（models/refresh）
+- [ ] 创建/更新 Provider 时自动刷新
+- [ ] 定时刷新（APScheduler）
+- [ ] 失败降级与缓存策略
+
+### 0.5 测试与验证
+- [x] Provider API 单测（CRUD + 模型拉取）
+- [ ] 适配器单测（Mock）
+- [ ] 端到端冒烟测试（可选：真实 key）
 
 ---
 
@@ -186,23 +225,24 @@
 根据需求紧迫性和依赖关系，建议按以下顺序开发：
 
 ### 第一阶段（1-2周）
-1. **Phase 5.1** - Tauri 功能完善（确保基础可用）
-2. **Phase 1.1-1.2** - PDF 选区问答核心功能
+1. **Phase 0** - LLM Provider 接入测试（后端先行）
+2. **Phase 5.1** - Tauri 功能完善（确保基础可用）
+3. **Phase 1.1-1.2** - PDF 选区问答核心功能
 
 ### 第二阶段（2-3周）
-3. **Phase 2.1-2.2** - MCP 和 Skills 系统
-4. **Phase 1.3** - 前端交互优化
+4. **Phase 2.1-2.2** - MCP 和 Skills 系统
+5. **Phase 1.3** - 前端交互优化
 
 ### 第三阶段（1-2周）
-5. **Phase 4.1-4.2** - 调度系统和自动报告
-6. **Phase 2.4** - 知识库集成
+6. **Phase 4.1-4.2** - 调度系统和自动报告
+7. **Phase 2.4** - 知识库集成
 
 ### 第四阶段（1-2周）
-7. **Phase 3** - 论文精读增强
-8. **Phase 5.2-5.4** - 客户端完善和打包
+8. **Phase 3** - 论文精读增强
+9. **Phase 5.2-5.4** - 客户端完善和打包
 
 ### 持续进行
-9. **Phase 6** - 稳定性和质量保证
+10. **Phase 6** - 稳定性和质量保证
 
 ---
 
@@ -216,7 +256,7 @@
 | UI 组件 | Naive UI | 美观、功能完整 |
 | 后端 | FastAPI | 高性能、类型安全 |
 | 数据库 | SQLite | 轻量、无需部署 |
-| LLM | Claude (Anthropic) | 强大的分析能力 |
+| LLM | 多 Provider（OpenAI/Anthropic/Gemini 等） | 支持自定义提供商与模型拉取 |
 
 ### 待决策事项
 1. **PDF 渲染方案**：PDF.js vs 其他方案
@@ -257,4 +297,4 @@
 
 ---
 
-*最后更新：2026-01-26*
+*最后更新：2026-01-29*

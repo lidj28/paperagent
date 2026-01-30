@@ -25,6 +25,10 @@ export const BUILT_IN_PROVIDERS: BuiltInProviderConfig[] = [
       reasoningEffort: true,
     },
     logo: 'openai',
+    apiOptions: {
+      isSupportDeveloperRole: true,
+      isSupportServiceTier: true,
+    },
   },
   {
     type: 'anthropic',
@@ -185,6 +189,43 @@ export const BUILT_IN_PROVIDERS: BuiltInProviderConfig[] = [
       vision: true,
     },
     logo: 'mistral',
+  },
+  {
+    type: 'cohere',
+    name: 'Cohere',
+    defaultApiHost: 'https://api.cohere.ai/v1',
+    defaultModels: [],
+    apiKeyPlaceholder: 'sk-...',
+    helpUrl: 'https://dashboard.cohere.com/api-keys',
+    apiKeyRequired: true,
+    endpointType: 'openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      embeddings: true,
+      webSearch: true,
+    },
+    logo: 'cohere',
+  },
+  {
+    type: 'azure-openai',
+    name: 'Azure OpenAI',
+    defaultApiHost: 'https://{resource}.openai.azure.com/openai/deployments/{deployment}',
+    defaultModels: [],
+    apiKeyPlaceholder: 'Azure API Key',
+    helpUrl: 'https://portal.azure.com/',
+    apiKeyRequired: true,
+    endpointType: 'azure-openai',
+    capabilities: {
+      ...DEFAULT_PROVIDER_CAPABILITIES,
+      functionCall: true,
+      vision: true,
+      embeddings: true,
+    },
+    logo: 'azure',
+    apiOptions: {
+      isNotSupportStreamOptions: true,
+    },
   },
   {
     type: 'newapi',
@@ -449,7 +490,7 @@ export function getBuiltInProviderConfig(type: string): BuiltInProviderConfig | 
  */
 export function getProvidersByGroup(group: 'international' | 'china' | 'local' | 'custom'): BuiltInProviderConfig[] {
   const groupMap: Record<string, string[]> = {
-    international: ['openai', 'anthropic', 'google', 'groq', 'mistral', 'openrouter', 'together', 'fireworks', 'perplexity', 'github-models', 'xai', 'sambanova', 'jina'],
+    international: ['openai', 'anthropic', 'google', 'azure-openai', 'groq', 'mistral', 'cohere', 'openrouter', 'together', 'fireworks', 'perplexity', 'github-models', 'xai', 'sambanova', 'jina'],
     china: ['deepseek', 'siliconflow', 'moonshot', 'yi', 'zhipu', 'baichuan', 'minimax', 'stepfun', 'doubao', 'hunyuan', 'spark', 'giteeai'],
     local: ['ollama'],
     custom: ['newapi'],

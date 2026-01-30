@@ -42,8 +42,9 @@ export function useSSEChat(sessionId: ref<string>, options: UseSSEChatOptions = 
     // Create abort controller for cancellation
     abortController.value = new AbortController()
 
-    // Get current model selection
+    // Get current model selection and provider config
     const activeModel = providersStore.activeModel
+    const provider = providersStore.currentProvider
 
     try {
       const response = await fetch(`/api/pdf-chat/sessions/${sessionId.value}/chat`, {
@@ -54,6 +55,10 @@ export function useSSEChat(sessionId: ref<string>, options: UseSSEChatOptions = 
           selection,
           provider_id: activeModel?.providerId || null,
           model_id: activeModel?.modelId || null,
+          // Send full provider config so backend can create adapter directly
+          provider_type: provider?.type || null,
+          api_host: provider?.apiHost || null,
+          api_key: provider?.apiKey || null,
         }),
         signal: abortController.value.signal,
       })

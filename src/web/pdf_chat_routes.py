@@ -252,6 +252,9 @@ async def chat(session_id: str, request: ChatRequest):
                 selection=request.selection,
                 provider_id=request.provider_id,
                 model_id=request.model_id,
+                provider_type=request.provider_type,
+                api_host=request.api_host,
+                api_key=request.api_key,
             ):
                 # 格式化为SSE
                 data = json.dumps(chunk, ensure_ascii=False)
@@ -339,9 +342,8 @@ async def get_pdf_file(session_id: str):
     return FileResponse(
         session.pdf_path,
         media_type="application/pdf",
-        filename=session.filename,
         headers={
+            "Content-Disposition": f'inline; filename="{session.filename}"',
             "Cache-Control": "private, max-age=3600",
-            "Access-Control-Expose-Headers": "Content-Disposition"
         }
     )

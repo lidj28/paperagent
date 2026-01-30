@@ -194,6 +194,9 @@ class PDFChatService:
         max_history: int = 10,
         provider_id: Optional[str] = None,
         model_id: Optional[str] = None,
+        provider_type: Optional[str] = None,
+        api_host: Optional[str] = None,
+        api_key: Optional[str] = None,
     ) -> AsyncGenerator[dict, None]:
         """执行问答（流式输出）(v2.0)
 
@@ -204,6 +207,9 @@ class PDFChatService:
             max_history: 包含的历史消息轮数
             provider_id: LLM提供商ID
             model_id: 模型ID
+            provider_type: Provider类型 (openai/anthropic/gemini等)
+            api_host: API Host URL
+            api_key: API Key
 
         Yields:
             流式响应块：
@@ -249,7 +255,9 @@ class PDFChatService:
 
         # 生成回复
         assistant_content = ""
-        async for chunk in self._generate_response(prompt, provider_id, model_id):
+        async for chunk in self._generate_response(
+            prompt, provider_id, model_id, provider_type, api_host, api_key
+        ):
             assistant_content += chunk
             yield {"type": "chunk", "content": chunk}
 
@@ -661,6 +669,9 @@ class PDFChatService:
         prompt: str,
         provider_id: Optional[str] = None,
         model_id: Optional[str] = None,
+        provider_type: Optional[str] = None,
+        api_host: Optional[str] = None,
+        api_key: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """生成LLM响应（真正的流式输出）
 
@@ -670,6 +681,9 @@ class PDFChatService:
             prompt: 提示词
             provider_id: LLM提供商ID (如果为None则使用默认)
             model_id: 模型ID (如果为None则使用默认)
+            provider_type: Provider类型 (openai/anthropic/gemini等)
+            api_host: API Host URL
+            api_key: API Key
         """
         try:
             # 使用 LLM 服务的流式生成
@@ -678,9 +692,19 @@ class PDFChatService:
                 tier=ModelTier.SONNET,  # fallback tier
                 provider_id=provider_id,
                 model_id=model_id,
+                provider_type=provider_type,
+                api_host=api_host,
+                api_key=api_key,
             ):
                 yield chunk
         except Exception as e:
+            # 如果有直接 provider 配置，不回退（避免触发 circuit breaker）
+            if provider_type and api_key:
+                import logging
+                logging.error(f"LLM 流式生成失败 (provider={provider_type}): {e}")
+                yield f"\n\n[错误: LLM 调用失败 - {e}]"
+                return
+
             # 如果流式生成失败，回退到同步生成 + 模拟流式
             import logging
             logging.warning(f"流式生成失败，回退到模拟流式: {e}")

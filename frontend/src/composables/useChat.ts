@@ -6,6 +6,7 @@
  * - Knowledge Base (RAG search)
  * - Web Search (intent analysis)
  * - Messages (streaming, blocks)
+ * - AiService (direct provider calls)
  */
 import { ref, computed, watch, shallowRef, type Ref } from 'vue'
 import { useMessagesStore } from '@/stores/messages'
@@ -14,8 +15,9 @@ import { useToolsStore } from '@/stores/tools'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import { useProvidersStore } from '@/stores/providers'
 import { getWebSearchService } from '@/services/websearch'
-import type { Message, ChatSession, MessageStatus, TokenUsage } from '@/types/message'
-import type { Skill, SkillContext } from '@/types/skill'
+import { getAiService, type StreamChunk } from '@/services/ai'
+import type { Message, ChatSession, TokenUsage } from '@/types/message'
+import type { Skill } from '@/types/skill'
 import type { ToolCall } from '@/types/tool'
 import type { RAGResult } from '@/types/knowledge'
 import type { SearchResult } from '@/types/websearch'
@@ -30,8 +32,10 @@ export interface UseChatOptions {
   enableKnowledge?: boolean
   /** Enable tool execution */
   enableTools?: boolean
-  /** Custom API endpoint */
+  /** Custom API endpoint (for backend mode) */
   apiEndpoint?: string
+  /** Use direct AI service instead of backend API */
+  useDirectAi?: boolean
 }
 
 export interface ChatState {
@@ -55,6 +59,8 @@ export interface SendOptions {
   knowledgeBaseIds?: string[]
   /** Additional context */
   context?: string
+  /** Abort signal */
+  signal?: AbortSignal
 }
 
 type ChatEventType =
@@ -80,6 +86,7 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
     enableKnowledge = true,
     enableTools = true,
     apiEndpoint = '/api/pdf-chat/sessions',
+    useDirectAi = false,
   } = options
 
   // Stores
@@ -270,6 +277,7 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
       skipWebSearch = false,
       knowledgeBaseIds = [],
       context: additionalContext,
+      signal,
     } = sendOptions
 
     // Reset state
@@ -285,6 +293,7 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
 
     // Create abort controller
     abortController.value = new AbortController()
+    const mergedSignal = signal || abortController.value.signal
 
     // Get skill
     const skill = skillId ? skillsStore.getSkill(skillId) : activeSkill.value
@@ -332,76 +341,12 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
     emit('stream:start', { messageId: streamingMessage.id })
 
     try {
-      // Get provider config
-      const activeModel = providersStore.activeModel
-      const provider = providersStore.currentProvider
-
-      const response = await fetch(`${apiEndpoint}/${sessionId.value}/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: content,
-          context: fullContext,
-          provider_id: activeModel?.providerId || null,
-          model_id: activeModel?.modelId || null,
-          provider_type: provider?.type || null,
-          api_host: provider?.apiHost || null,
-          api_key: provider?.apiKey || null,
-          skill_id: skill?.id || null,
-          temperature: skill?.temperature,
-          max_tokens: skill?.maxTokens,
-        }),
-        signal: abortController.value.signal,
-      })
-
-      if (!response.ok) {
-        throw new Error(`Request failed: ${response.status}`)
-      }
-
-      const reader = response.body?.getReader()
-      if (!reader) {
-        throw new Error('Response body is not readable')
-      }
-
-      const decoder = new TextDecoder()
-      let buffer = ''
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        if (state.value.isPaused) {
-          // Wait while paused
-          await new Promise((resolve) => {
-            const checkPause = setInterval(() => {
-              if (!state.value.isPaused) {
-                clearInterval(checkPause)
-                resolve(undefined)
-              }
-            }, 100)
-          })
-        }
-
-        buffer += decoder.decode(value, { stream: true })
-
-        // Parse SSE events
-        const lines = buffer.split('\n')
-        buffer = lines.pop() || ''
-
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const data = line.slice(6).trim()
-            if (!data) continue
-
-            try {
-              const event = JSON.parse(data)
-              await handleStreamEvent(event, streamingMessage.id)
-            } catch (e) {
-              if (e instanceof SyntaxError) continue
-              throw e
-            }
-          }
-        }
+      if (useDirectAi) {
+        // Direct AI service mode
+        await sendDirectAi(content, fullContext, streamingMessage.id, skill, mergedSignal)
+      } else {
+        // Backend API mode
+        await sendViaBackend(content, fullContext, streamingMessage.id, skill, mergedSignal)
       }
 
       // Finish streaming
@@ -425,6 +370,178 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
       state.value.isThinking = false
       abortController.value = null
       currentMessageId.value = null
+    }
+  }
+
+  // Send via direct AI service
+  async function sendDirectAi(
+    content: string,
+    context: string,
+    messageId: string,
+    skill: Skill | null | undefined,
+    signal: AbortSignal
+  ): Promise<void> {
+    const provider = providersStore.currentProvider
+    const model = providersStore.currentModel
+
+    if (!provider || !model) {
+      throw new Error('No provider or model selected')
+    }
+
+    const aiService = getAiService()
+    const conversationMessages = messages.value.slice(-10).map((m) => ({
+      role: m.role as 'user' | 'assistant' | 'system',
+      content: m.content,
+    }))
+
+    // Add current message
+    conversationMessages.push({ role: 'user', content })
+
+    // Build system message from context
+    const systemMessages: Array<{ role: 'system'; content: string }> = []
+    if (context) {
+      systemMessages.push({ role: 'system', content: context })
+    }
+
+    await aiService.stream(
+      provider,
+      model,
+      {
+        messages: [...systemMessages, ...conversationMessages],
+        temperature: skill?.temperature,
+        maxTokens: skill?.maxTokens,
+        signal,
+      },
+      (chunk: StreamChunk) => handleDirectAiChunk(chunk, messageId)
+    )
+  }
+
+  // Handle chunks from direct AI
+  function handleDirectAiChunk(chunk: StreamChunk, messageId: string): void {
+    switch (chunk.type) {
+      case 'text':
+        messagesStore.appendStreamingText(messageId, chunk.content || '')
+        emit('stream:chunk', { content: chunk.content })
+        break
+
+      case 'thinking':
+        if (!state.value.isThinking) {
+          state.value.isThinking = true
+          messagesStore.startThinkingBlock(messageId)
+          emit('thinking:start', {})
+        }
+        messagesStore.appendThinkingText(messageId, chunk.content || '')
+        break
+
+      case 'tool_call':
+        if (enableTools && chunk.toolCall) {
+          const toolCall: ToolCall = {
+            id: chunk.toolCall.id,
+            name: chunk.toolCall.name,
+            type: 'builtin',
+            arguments: JSON.parse(chunk.toolCall.arguments || '{}'),
+            status: 'pending',
+            createdAt: Date.now(),
+          }
+          pendingToolCalls.value.push(toolCall)
+          emit('tool:call', toolCall)
+        }
+        break
+
+      case 'usage':
+        if (chunk.usage) {
+          tokenUsage.value = chunk.usage
+        }
+        break
+
+      case 'done':
+        if (state.value.isThinking) {
+          state.value.isThinking = false
+          messagesStore.finishThinkingBlock(messageId)
+          emit('thinking:end', {})
+        }
+        break
+
+      case 'error':
+        throw new Error(chunk.error || 'Stream error')
+    }
+  }
+
+  // Send via backend API
+  async function sendViaBackend(
+    content: string,
+    context: string,
+    messageId: string,
+    skill: Skill | null | undefined,
+    signal: AbortSignal
+  ): Promise<void> {
+    const activeModel = providersStore.activeModel
+    const provider = providersStore.currentProvider
+
+    const response = await fetch(`${apiEndpoint}/${sessionId.value}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: content,
+        context,
+        provider_id: activeModel?.providerId || null,
+        model_id: activeModel?.modelId || null,
+        provider_type: provider?.type || null,
+        api_host: provider?.apiHost || null,
+        api_key: provider?.apiKey || null,
+        skill_id: skill?.id || null,
+        temperature: skill?.temperature,
+        max_tokens: skill?.maxTokens,
+      }),
+      signal,
+    })
+
+    if (!response.ok) {
+      throw new Error(`Request failed: ${response.status}`)
+    }
+
+    const reader = response.body?.getReader()
+    if (!reader) {
+      throw new Error('Response body is not readable')
+    }
+
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+
+      if (state.value.isPaused) {
+        await new Promise((resolve) => {
+          const checkPause = setInterval(() => {
+            if (!state.value.isPaused) {
+              clearInterval(checkPause)
+              resolve(undefined)
+            }
+          }, 100)
+        })
+      }
+
+      buffer += decoder.decode(value, { stream: true })
+
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+
+      for (const line of lines) {
+        if (line.startsWith('data: ')) {
+          const data = line.slice(6).trim()
+          if (!data) continue
+
+          try {
+            const event = JSON.parse(data)
+            await handleStreamEvent(event, messageId)
+          } catch (e) {
+            if (e instanceof SyntaxError) continue
+            throw e
+          }
+        }
+      }
     }
   }
 
