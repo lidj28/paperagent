@@ -5,7 +5,7 @@
  */
 import type { ErrorBlock } from '@/types/message'
 
-const props = defineProps<{
+defineProps<{
   block: ErrorBlock
   isStreaming?: boolean
 }>()

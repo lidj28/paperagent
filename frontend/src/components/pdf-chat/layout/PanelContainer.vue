@@ -5,7 +5,7 @@
  * 支持按钮切换左右位置
  */
 
-const props = withDefaults(defineProps<{
+withDefaults(defineProps<{
   title: string
   icon?: string
   /** 是否显示位置切换按钮 */

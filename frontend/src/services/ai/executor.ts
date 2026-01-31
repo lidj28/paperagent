@@ -4,8 +4,8 @@
  */
 
 import type { Provider, Model } from '@/types/provider'
-import type { Message, MessageBlock, TextBlock, ThinkingBlock, ToolCallBlock, MessageBlockType } from '@/types/message'
 import type { Tool, ToolCall } from '@/types/tool'
+import type { MessageBlock } from '@/types/message'
 
 // ==================== Request/Response Types ====================
 
@@ -191,7 +191,7 @@ export class AiExecutor {
   /**
    * Core execution (to be overridden by provider adapters)
    */
-  protected async executeCore(request: AiRequest): Promise<AiResponse> {
+  protected async executeCore(_request: AiRequest): Promise<AiResponse> {
     // Default implementation - should be overridden
     throw new Error('executeCore not implemented')
   }
@@ -200,8 +200,8 @@ export class AiExecutor {
    * Core streaming (to be overridden by provider adapters)
    */
   protected async streamCore(
-    request: AiRequest,
-    onChunk: (chunk: StreamChunk) => void
+    _request: AiRequest,
+    _onChunk: (chunk: StreamChunk) => void
   ): Promise<AiResponse> {
     // Default implementation - should be overridden
     throw new Error('streamCore not implemented')

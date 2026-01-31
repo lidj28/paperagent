@@ -4,7 +4,7 @@
  */
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { Skill, SkillCategory, SkillContext, SkillTopic } from '@/types/skill'
+import type { Skill, SkillContext, SkillTopic } from '@/types/skill'
 import {
   SYSTEM_SKILLS,
   SKILL_CATEGORIES,

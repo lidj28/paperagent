@@ -121,10 +121,11 @@ function handleAddModel() {
   const model: LLMModel = {
     id: newModel.value.id,
     name: newModel.value.name || newModel.value.id,
+    providerId: form.value.id || '',
     group: newModel.value.group || undefined,
     endpointType: newModel.value.endpointType,
     contextLength: newModel.value.contextLength,
-    capabilities: { text: true, stream: true, vision: false },
+    capabilities: { text: true, stream: true, vision: false, functionCall: false, embedding: false, reasoning: false },
     isCustom: true,
   }
 

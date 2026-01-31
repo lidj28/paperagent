@@ -4,7 +4,8 @@
  */
 
 import type { Provider, Model } from '@/types/provider'
-import type { Tool } from '@/types/tool'
+import type { Tool, ToolCall } from '@/types/tool'
+import { MessageBlockType } from '@/types/message'
 import {
   AiExecutor,
   type AiRequest,
@@ -147,7 +148,7 @@ export class OpenAIAdapter extends AiExecutor {
       function: {
         name: tool.name,
         description: tool.description,
-        parameters: tool.inputSchema as Record<string, unknown>,
+        parameters: tool.inputSchema as unknown as Record<string, unknown>,
       },
     }))
   }
@@ -163,11 +164,6 @@ export class OpenAIAdapter extends AiExecutor {
     // Handle Ollama special case
     if (this.provider.type === 'ollama') {
       return `${host}/v1/chat/completions`
-    }
-    // Azure OpenAI special case
-    if (this.provider.type === 'azure-openai') {
-      const apiVersion = this.provider.apiVersion || '2024-02-15-preview'
-      return `${host}/openai/deployments/${this.model.id}/chat/completions?api-version=${apiVersion}`
     }
     // Standard OpenAI-compatible endpoint
     // If host already ends with /v1, don't add it again
@@ -189,12 +185,7 @@ export class OpenAIAdapter extends AiExecutor {
       'Content-Type': 'application/json',
     }
 
-    if (this.provider.type === 'azure-openai') {
-      // Azure uses api-key header instead of Bearer token
-      if (this.provider.apiKey) {
-        headers['api-key'] = this.provider.apiKey
-      }
-    } else if (this.provider.apiKey) {
+    if (this.provider.apiKey) {
       headers['Authorization'] = `Bearer ${this.provider.apiKey}`
     }
 
@@ -257,7 +248,7 @@ export class OpenAIAdapter extends AiExecutor {
         ? [
             {
               id: crypto.randomUUID(),
-              type: 'text' as const,
+              type: MessageBlockType.TEXT,
               content: choice.message.content,
               status: 'complete' as const,
               createdAt: Date.now(),
@@ -266,13 +257,11 @@ export class OpenAIAdapter extends AiExecutor {
         : [],
       toolCalls: choice.message.tool_calls?.map((tc) => ({
         id: tc.id,
-        toolId: tc.function.name,
-        toolName: tc.function.name,
-        toolType: 'builtin' as const,
+        name: tc.function.name,
+        type: 'builtin' as const,
         arguments: JSON.parse(tc.function.arguments),
         status: 'pending' as const,
         createdAt: Date.now(),
-        updatedAt: Date.now(),
       })),
       usage: data.usage
         ? {
@@ -421,22 +410,19 @@ export class OpenAIAdapter extends AiExecutor {
           type: 'tool_call',
           toolCall: {
             id: tc.id,
-            toolId: tc.name,
-            toolName: tc.name,
+            name: tc.name,
             arguments: JSON.parse(tc.arguments || '{}'),
             status: 'pending',
           },
         })
         return {
           id: tc.id,
-          toolId: tc.name,
-          toolName: tc.name,
-          toolType: 'builtin' as const,
+          name: tc.name,
+          type: 'builtin' as const,
           arguments: JSON.parse(tc.arguments || '{}'),
           status: 'pending' as const,
           createdAt: Date.now(),
-          updatedAt: Date.now(),
-        }
+        } satisfies ToolCall
       })
 
     // Send done chunk
@@ -450,7 +436,7 @@ export class OpenAIAdapter extends AiExecutor {
         ? [
             {
               id: crypto.randomUUID(),
-              type: 'text' as const,
+              type: MessageBlockType.TEXT,
               content: fullContent,
               status: 'complete' as const,
               createdAt: Date.now(),

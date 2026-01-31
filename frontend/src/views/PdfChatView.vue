@@ -202,7 +202,6 @@ async function handleDrop(e: DragEvent) {
 
 // ── Quick Actions from PDF Viewer ──────────────────────────────────────────
 const pendingPrompt = ref<string | null>(null)
-const chatPanelRef = ref<InstanceType<typeof ChatPanel> | null>(null)
 
 function handleQuickAction(_type: string, prompt?: string) {
   if (!prompt || !currentSession.value) return

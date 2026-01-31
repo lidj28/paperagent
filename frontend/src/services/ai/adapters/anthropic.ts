@@ -3,7 +3,8 @@
  */
 
 import type { Provider, Model } from '@/types/provider'
-import type { Tool } from '@/types/tool'
+import type { Tool, ToolCall } from '@/types/tool'
+import { MessageBlockType } from '@/types/message'
 import {
   AiExecutor,
   type AiRequest,
@@ -168,19 +169,36 @@ export class AnthropicAdapter extends AiExecutor {
     return tools.map(tool => ({
       name: tool.name,
       description: tool.description,
-      input_schema: tool.inputSchema as Record<string, unknown>,
+      input_schema: tool.inputSchema as unknown as Record<string, unknown>,
     }))
   }
 
   /**
    * Build API URL — uses anthropicApiHost if available (dual endpoint)
+   * Normalizes URL to ensure proper path construction
    */
   private getApiUrl(): string {
     let host = this.provider.anthropicApiHost || this.provider.apiHost
+
+    // Normalize URL: remove trailing slashes and /v1 suffix
+    // This ensures we don't get /v1/v1/messages if user configured apiHost with /v1
+    host = host.trim()
     if (host.endsWith('/')) {
       host = host.slice(0, -1)
     }
-    return `${host}/v1/messages`
+    // Remove /v1 suffix if present (we'll add our own path)
+    if (host.endsWith('/v1')) {
+      host = host.slice(0, -3)
+    }
+
+    const url = `${host}/v1/messages`
+
+    // Debug logging in development
+    if (import.meta.env.DEV) {
+      console.log('[Anthropic] API URL:', url, '(from host:', this.provider.apiHost, ')')
+    }
+
+    return url
   }
 
   /**
@@ -191,8 +209,39 @@ export class AnthropicAdapter extends AiExecutor {
       'Content-Type': 'application/json',
       'x-api-key': this.provider.apiKey,
       'anthropic-version': '2023-06-01',
+      // Required for direct browser access
+      'anthropic-dangerous-direct-browser-access': 'true',
       ...(this.provider.customHeaders || {}),
     }
+  }
+
+  /**
+   * Parse error response from Anthropic API
+   */
+  private async parseError(response: Response): Promise<Error> {
+    const requestId = response.headers.get('request-id') || 'unknown'
+    let errorMessage = `Anthropic API error: ${response.status}`
+
+    try {
+      const errorBody = await response.json()
+      if (errorBody.error?.message) {
+        errorMessage = `${errorBody.error.message} (status: ${response.status}, request-id: ${requestId})`
+      }
+    } catch {
+      // If JSON parsing fails, use status text
+      errorMessage = `Anthropic API error: ${response.status} ${response.statusText} (request-id: ${requestId})`
+    }
+
+    if (import.meta.env.DEV) {
+      console.error('[Anthropic] API Error:', {
+        status: response.status,
+        requestId,
+        url: this.getApiUrl(),
+        model: this.model.id,
+      })
+    }
+
+    return new Error(errorMessage)
   }
 
   /**
@@ -222,8 +271,7 @@ export class AnthropicAdapter extends AiExecutor {
     })
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}))
-      throw new Error(error.error?.message || `API error: ${response.status}`)
+      throw await this.parseError(response)
     }
 
     const data: AnthropicResponse = await response.json()
@@ -235,17 +283,15 @@ export class AnthropicAdapter extends AiExecutor {
       .join('')
 
     // Extract tool calls
-    const toolCalls = data.content
+    const toolCalls: ToolCall[] = data.content
       .filter(b => b.type === 'tool_use')
       .map(b => ({
         id: b.id!,
-        toolId: b.name!,
-        toolName: b.name!,
-        toolType: 'builtin' as const,
-        arguments: b.input || {},
+        name: b.name!,
+        type: 'builtin' as const,
+        arguments: (b.input || {}) as Record<string, unknown>,
         status: 'pending' as const,
         createdAt: Date.now(),
-        updatedAt: Date.now(),
       }))
 
     return {
@@ -255,7 +301,7 @@ export class AnthropicAdapter extends AiExecutor {
       blocks: textContent
         ? [{
             id: crypto.randomUUID(),
-            type: 'text' as const,
+            type: MessageBlockType.TEXT,
             content: textContent,
             status: 'complete' as const,
             createdAt: Date.now(),
@@ -301,8 +347,7 @@ export class AnthropicAdapter extends AiExecutor {
     })
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({}))
-      throw new Error(error.error?.message || `API error: ${response.status}`)
+      throw await this.parseError(response)
     }
 
     const reader = response.body?.getReader()
@@ -411,8 +456,7 @@ export class AnthropicAdapter extends AiExecutor {
           type: 'tool_call',
           toolCall: {
             id: tc.id,
-            toolId: tc.name,
-            toolName: tc.name,
+            name: tc.name,
             arguments: args,
             status: 'pending',
           },
@@ -420,14 +464,12 @@ export class AnthropicAdapter extends AiExecutor {
 
         return {
           id: tc.id,
-          toolId: tc.name,
-          toolName: tc.name,
-          toolType: 'builtin' as const,
-          arguments: args,
+          name: tc.name,
+          type: 'builtin' as const,
+          arguments: args as Record<string, unknown>,
           status: 'pending' as const,
           createdAt: Date.now(),
-          updatedAt: Date.now(),
-        }
+        } satisfies ToolCall
       })
 
     if (toolCalls.length > 0) {
@@ -444,7 +486,7 @@ export class AnthropicAdapter extends AiExecutor {
       blocks: fullContent
         ? [{
             id: crypto.randomUUID(),
-            type: 'text' as const,
+            type: MessageBlockType.TEXT,
             content: fullContent,
             status: 'complete' as const,
             createdAt: Date.now(),

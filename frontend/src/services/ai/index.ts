@@ -8,10 +8,8 @@ export * from './adapters'
 export * from './middleware'
 
 import type { Provider, Model } from '@/types/provider'
-import type { Tool } from '@/types/tool'
 import type { AiRequest, AiResponse, StreamChunk } from './executor'
 import {
-  createAiExecutor,
   loggingMiddleware,
   abortMiddleware,
   retryMiddleware,
@@ -19,18 +17,10 @@ import {
   smoothStreamMiddleware,
 } from './executor'
 import { createAdapter } from './adapters'
-import {
-  rateLimitMiddleware,
-  systemPromptMiddleware,
-  ragMiddleware,
-  webSearchMiddleware,
-  toolExecutionMiddleware,
-  citationStreamMiddleware,
-  thinkingStreamMiddleware,
-  errorHandlingStreamMiddleware,
-  type KnowledgeRetriever,
-  type WebSearcher,
-  type ToolExecutor,
+import type {
+  KnowledgeRetriever,
+  WebSearcher,
+  ToolExecutor,
 } from './middleware'
 
 // Re-export middleware types

@@ -1,25 +1,20 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, nextTick, watch } from 'vue'
-import { useSSEChat } from '@/composables/useSSEChat'
+/**
+ * Chat Panel - PDF Document Chat Interface
+ * Using useChat composable with block-based message rendering
+ */
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { useChat } from '@/composables/useChat'
 import { useAttachments } from '@/composables/useAttachments'
 import { useProvidersStore } from '@/stores/providers'
-import { clearMessages as clearMessagesApi } from '@/api/pdfChat'
+import { clearMessages as clearMessagesApi, getSessionText } from '@/api/pdfChat'
 import ModelSelector from '@/components/chat/ModelSelector.vue'
 import AttachmentBar from '@/components/pdf-chat/chat/AttachmentBar.vue'
-import { marked } from 'marked'
-import hljs from 'highlight.js'
-
-// Configure marked with highlight.js
-marked.setOptions({
-  highlight: (code, lang) => {
-    if (lang && hljs.getLanguage(lang)) {
-      return hljs.highlight(code, { language: lang }).value
-    }
-    return hljs.highlightAuto(code).value
-  },
-  breaks: true,
-  gfm: true,
-})
+import BlockRenderer from '@/components/chat/blocks/BlockRenderer.vue'
+import MarkdownRenderer from '@/components/chat/MarkdownRenderer.vue'
+import MessageActions from '@/components/chat/message/MessageActions.vue'
+import MessageEditor from '@/components/chat/message/MessageEditor.vue'
+import type { Message } from '@/types/message'
 
 const props = defineProps<{
   sessionId: string
@@ -31,19 +26,46 @@ const emit = defineEmits<{
   promptConsumed: []
 }>()
 
+// Session ID as computed ref for useChat
 const sessionIdRef = computed(() => props.sessionId)
-const { isStreaming, currentResponse, error, messages, sendMessage, cancelStream, loadMessages } = useSSEChat(sessionIdRef)
+
+// Initialize useChat composable
+const {
+  state,
+  messages,
+  canSend,
+  tokenUsage,
+  send,
+  stop,
+  retry,
+  editMessage,
+  deleteMessage,
+  clearMessages: clearChatMessages,
+  cleanup: cleanupChat,
+} = useChat(sessionIdRef, {
+  autoLoadMessages: true,
+  enableWebSearch: true,
+  enableKnowledge: true,
+  enableTools: true,
+  apiEndpoint: '/api/pdf-chat/sessions',
+  useDirectAi: true,
+})
+
 const providersStore = useProvidersStore()
 
 const inputText = ref('')
 const messagesContainer = ref<HTMLDivElement | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
+const documentText = ref<string>('')
+const documentTextLoading = ref(false)
+
+// Message editing state
+const editingMessageId = ref<string | null>(null)
 
 // Attachments
 const {
   attachments,
   hasAttachments,
-  addFile,
   addFiles,
   removeAttachment,
   clearAttachments: clearAtts,
@@ -58,22 +80,42 @@ const quickPrompts = [
   { icon: 'psychology', text: 'Explain the methodology' },
 ]
 
-// Load message history on mount
+// Initialize on mount
 onMounted(async () => {
   providersStore.initialize()
-  await loadMessages()
+  await loadDocumentText()
   scrollToBottom()
+})
+
+// Cleanup on unmount
+onUnmounted(() => {
+  cleanupChat()
 })
 
 // Watch for session changes
 watch(() => props.sessionId, async () => {
-  await loadMessages()
+  await loadDocumentText()
   scrollToBottom()
 })
 
+// Load document text for context
+async function loadDocumentText() {
+  if (!props.sessionId) return
+  try {
+    documentTextLoading.value = true
+    const result = await getSessionText(props.sessionId)
+    documentText.value = result.text
+  } catch (e) {
+    console.error('Failed to load document text:', e)
+    documentText.value = ''
+  } finally {
+    documentTextLoading.value = false
+  }
+}
+
 // Watch for injected prompts from quick actions
 watch(() => props.pendingPrompt, (prompt) => {
-  if (prompt && !isStreaming.value) {
+  if (prompt && canSend.value) {
     inputText.value = prompt
     emit('promptConsumed')
     nextTick(() => handleSend())
@@ -85,19 +127,10 @@ watch(messages, () => {
   nextTick(() => scrollToBottom())
 }, { deep: true })
 
-watch(currentResponse, () => {
-  nextTick(() => scrollToBottom())
-})
-
 function scrollToBottom() {
   if (messagesContainer.value) {
     messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight
   }
-}
-
-// Render markdown to HTML
-function renderMarkdown(content: string): string {
-  return marked.parse(content) as string
 }
 
 // Format timestamp
@@ -107,13 +140,24 @@ function formatTime(timestamp?: string): string {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 
+// Check if message has blocks to render
+function hasBlocks(msg: Message): boolean {
+  return msg.blocks && msg.blocks.length > 0
+}
+
 async function handleSend() {
   const text = inputText.value.trim()
-  if (!text || isStreaming.value) return
+  if (!text || !canSend.value) return
 
   inputText.value = ''
   clearAtts()
-  await sendMessage(text)
+
+  // Build document context for direct AI mode
+  const pdfContext = documentText.value
+    ? `<document>\n${documentText.value}\n</document>\n\nAnswer the user's question based on the document above.`
+    : ''
+
+  await send(text, { context: pdfContext })
 }
 
 function handleKeyDown(event: KeyboardEvent) {
@@ -156,63 +200,58 @@ async function copyMessage(content: string) {
   }
 }
 
-// Copy code block
-async function copyCode(event: Event) {
-  const button = event.target as HTMLElement
-  const pre = button.closest('pre')
-  const code = pre?.querySelector('code')
-  if (code) {
-    await navigator.clipboard.writeText(code.textContent || '')
-    button.textContent = 'Copied!'
-    setTimeout(() => {
-      button.textContent = 'Copy'
-    }, 2000)
-  }
-}
-
-// Clear all messages
-async function clearMessages() {
+// Clear all messages (via API and local)
+async function handleClearMessages() {
   try {
     await clearMessagesApi(props.sessionId)
-    messages.value = []
+    clearChatMessages()
   } catch (e) {
     console.error('Failed to clear messages:', e)
   }
 }
 
 // Regenerate last response
-async function regenerateResponse() {
-  if (messages.value.length < 2) return
-  // Find last user message
-  const lastUserMsg = [...messages.value].reverse().find(m => m.role === 'user')
-  if (lastUserMsg) {
-    // Remove last assistant message
-    const lastAssistantIdx = messages.value.findLastIndex(m => m.role === 'assistant')
-    if (lastAssistantIdx > -1) {
-      messages.value.splice(lastAssistantIdx, 1)
-    }
-    await sendMessage(lastUserMsg.content)
-  }
+function handleRegenerate() {
+  retry()
 }
 
-// Add copy buttons to code blocks after render
-function addCopyButtons() {
-  nextTick(() => {
-    const container = messagesContainer.value
-    if (!container) return
-    container.querySelectorAll('pre:not(.has-copy-btn)').forEach(pre => {
-      pre.classList.add('has-copy-btn')
-      const btn = document.createElement('button')
-      btn.className = 'code-copy-btn'
-      btn.textContent = 'Copy'
-      btn.onclick = copyCode
-      pre.appendChild(btn)
-    })
-  })
+// Start editing a message
+function startEditing(messageId: string) {
+  editingMessageId.value = messageId
 }
 
-watch(messages, addCopyButtons, { deep: true })
-watch(currentResponse, addCopyButtons)
+// Cancel editing
+function cancelEditing() {
+  editingMessageId.value = null
+}
+
+// Save edited message and resend
+async function saveAndResend(newContent: string) {
+  const messageId = editingMessageId.value
+  if (!messageId) return
+
+  editingMessageId.value = null
+
+  // Build document context for direct AI mode
+  const pdfContext = documentText.value
+    ? `<document>\n${documentText.value}\n</document>\n\nAnswer the user's question based on the document above.`
+    : ''
+
+  // Use useChat's editMessage function to handle the edit
+  editMessage(messageId, newContent, { context: pdfContext })
+}
+
+// Delete a single message
+function handleDeleteMessage(messageId: string) {
+  // Delete the message and all subsequent messages
+  deleteMessage(messageId, true)
+}
+
+// Format token usage for display
+function formatUsage(usage: typeof tokenUsage.value): string {
+  if (!usage) return ''
+  return `${usage.totalTokens.toLocaleString()} tokens`
+}
 </script>
 
 <template>
@@ -220,15 +259,20 @@ watch(currentResponse, addCopyButtons)
     <!-- Header -->
     <div class="chat-header">
       <ModelSelector :compact="true" :show-provider-name="false" />
-      <button class="header-btn" title="清空对话" @click="clearMessages">
-        <span class="material-symbols-outlined">delete_sweep</span>
-      </button>
+      <div class="header-right">
+        <span v-if="tokenUsage" class="token-usage" :title="`Prompt: ${tokenUsage.promptTokens}, Completion: ${tokenUsage.completionTokens}`">
+          {{ formatUsage(tokenUsage) }}
+        </span>
+        <button class="header-btn" title="清空对话" @click="handleClearMessages">
+          <span class="material-symbols-outlined">delete_sweep</span>
+        </button>
+      </div>
     </div>
 
     <!-- Messages -->
     <div ref="messagesContainer" class="messages-container">
       <!-- Welcome message if no history -->
-      <div v-if="messages.length === 0 && !isStreaming" class="welcome-section">
+      <div v-if="messages.length === 0 && !state.isStreaming" class="welcome-section">
         <div class="welcome-icon">
           <span class="material-symbols-outlined">smart_toy</span>
         </div>
@@ -251,10 +295,10 @@ watch(currentResponse, addCopyButtons)
 
       <!-- Message list -->
       <div
-        v-for="msg in messages"
+        v-for="(msg, idx) in messages"
         :key="msg.id"
         class="message"
-        :class="msg.role"
+        :class="[msg.role, { streaming: msg.status === 'streaming', editing: editingMessageId === msg.id }]"
       >
         <div class="message-avatar">
           <span class="material-symbols-outlined">
@@ -264,50 +308,61 @@ watch(currentResponse, addCopyButtons)
         <div class="message-body">
           <div class="message-header">
             <span class="role-name">{{ msg.role === 'user' ? 'You' : 'AI' }}</span>
-            <span class="message-time">{{ formatTime(msg.timestamp) }}</span>
-          </div>
-          <div
-            v-if="msg.role === 'assistant'"
-            class="message-content markdown-body"
-            v-html="renderMarkdown(msg.content)"
-          ></div>
-          <div v-else class="message-content">{{ msg.content }}</div>
-          <div class="message-actions">
-            <button class="msg-action-btn" title="Copy" @click="copyMessage(msg.content)">
-              <span class="material-symbols-outlined">content_copy</span>
-            </button>
-            <button
-              v-if="msg.role === 'assistant' && msg === messages[messages.length - 1]"
-              class="msg-action-btn"
-              title="Regenerate"
-              @click="regenerateResponse"
-            >
-              <span class="material-symbols-outlined">refresh</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Streaming response -->
-      <div v-if="isStreaming && currentResponse" class="message assistant streaming">
-        <div class="message-avatar">
-          <span class="material-symbols-outlined">smart_toy</span>
-        </div>
-        <div class="message-body">
-          <div class="message-header">
-            <span class="role-name">AI</span>
-            <span class="streaming-indicator">
+            <span class="message-time">{{ formatTime(msg.createdAt) }}</span>
+            <span v-if="msg.status === 'streaming'" class="streaming-indicator">
               <span class="dot"></span>
               <span class="dot"></span>
               <span class="dot"></span>
             </span>
           </div>
-          <div class="message-content markdown-body" v-html="renderMarkdown(currentResponse)"></div>
+
+          <!-- Editing mode -->
+          <MessageEditor
+            v-if="editingMessageId === msg.id && msg.role === 'user'"
+            :content="msg.content"
+            :message-id="msg.id"
+            @save="saveAndResend"
+            @cancel="cancelEditing"
+          />
+
+          <!-- Message content: use BlockRenderer for blocks, fallback to MarkdownRenderer -->
+          <div v-else class="message-content" :class="{ 'markdown-body': msg.role === 'assistant' }">
+            <template v-if="msg.role === 'assistant' && hasBlocks(msg)">
+              <BlockRenderer
+                v-for="block in msg.blocks"
+                :key="block.id"
+                :block="block"
+                :is-streaming="msg.status === 'streaming'"
+              />
+            </template>
+            <template v-else-if="msg.role === 'assistant'">
+              <MarkdownRenderer
+                :content="msg.content"
+                :is-streaming="msg.status === 'streaming'"
+              />
+            </template>
+            <template v-else>
+              {{ msg.content }}
+            </template>
+          </div>
+
+          <!-- Message actions (only show when not editing) -->
+          <MessageActions
+            v-if="editingMessageId !== msg.id"
+            :message="msg"
+            :is-last="idx === messages.length - 1"
+            :can-regenerate="msg.status !== 'streaming'"
+            :is-streaming="state.isStreaming"
+            @copy="copyMessage"
+            @edit="startEditing"
+            @delete="handleDeleteMessage"
+            @regenerate="handleRegenerate"
+          />
         </div>
       </div>
 
-      <!-- Loading indicator -->
-      <div v-if="isStreaming && !currentResponse" class="message assistant loading">
+      <!-- Loading indicator (when streaming but no content yet) -->
+      <div v-if="state.isStreaming && messages.length > 0 && !messages[messages.length - 1]?.content" class="message assistant loading">
         <div class="message-avatar">
           <span class="material-symbols-outlined">smart_toy</span>
         </div>
@@ -317,16 +372,16 @@ watch(currentResponse, addCopyButtons)
           </div>
           <div class="message-content thinking">
             <span class="material-symbols-outlined spinning">sync</span>
-            Thinking...
+            {{ state.isThinking ? 'Thinking...' : 'Generating...' }}
           </div>
         </div>
       </div>
     </div>
 
     <!-- Error display -->
-    <div v-if="error" class="error-bar">
+    <div v-if="state.error" class="error-bar">
       <span class="material-symbols-outlined">error</span>
-      {{ error }}
+      {{ state.error }}
     </div>
 
     <!-- Input area -->
@@ -351,7 +406,7 @@ watch(currentResponse, addCopyButtons)
         <button
           class="attach-btn"
           title="Attach file"
-          :disabled="isStreaming"
+          :disabled="state.isStreaming"
           @click="triggerFileAttach"
         >
           <span class="material-symbols-outlined">attach_file</span>
@@ -359,7 +414,7 @@ watch(currentResponse, addCopyButtons)
         <textarea
           v-model="inputText"
           placeholder="Ask about this PDF..."
-          :disabled="isStreaming"
+          :disabled="state.isStreaming"
           rows="1"
           @keydown="handleKeyDown"
           @paste="handleInputPaste"
@@ -367,10 +422,10 @@ watch(currentResponse, addCopyButtons)
         />
         <div class="input-actions">
           <button
-            v-if="isStreaming"
+            v-if="state.isStreaming"
             class="action-btn stop"
             title="Stop generating"
-            @click="cancelStream"
+            @click="stop"
           >
             <span class="material-symbols-outlined">stop</span>
           </button>
@@ -407,6 +462,20 @@ watch(currentResponse, addCopyButtons)
   padding: 8px 12px;
   border-bottom: var(--border-base);
   background: var(--bg-panel);
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.token-usage {
+  font-size: 0.7rem;
+  color: var(--c-text-muted);
+  padding: 2px 6px;
+  background: var(--bg-main);
+  border-radius: 4px;
 }
 
 .header-btn {
@@ -571,40 +640,14 @@ watch(currentResponse, addCopyButtons)
   display: inline-block;
 }
 
-/* Message actions */
-.message-actions {
-  display: flex;
-  gap: 4px;
-  margin-top: 6px;
-  opacity: 0;
-  transition: opacity 0.15s ease;
-}
-
-.message:hover .message-actions {
+/* Message actions - now handled by MessageActions component */
+.message:hover :deep(.message-actions) {
   opacity: 1;
 }
 
-.msg-action-btn {
-  width: 26px;
-  height: 26px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: none;
-  color: var(--c-text-muted);
-  cursor: pointer;
-  border-radius: 4px;
-  transition: all 0.15s ease;
-}
-
-.msg-action-btn:hover {
-  background: var(--c-primary-dim);
-  color: var(--c-primary);
-}
-
-.msg-action-btn .material-symbols-outlined {
-  font-size: 16px;
+/* Editing state */
+.message.editing .message-body {
+  width: 100%;
 }
 
 /* Streaming indicator */
@@ -768,100 +811,9 @@ watch(currentResponse, addCopyButtons)
   to { transform: rotate(360deg); }
 }
 
-/* Markdown styles */
+/* Markdown body wrapper for assistant messages */
 .markdown-body {
   font-size: 0.9rem;
   line-height: 1.6;
-}
-
-.markdown-body :deep(p) {
-  margin: 0 0 12px;
-}
-
-.markdown-body :deep(p:last-child) {
-  margin-bottom: 0;
-}
-
-.markdown-body :deep(ul),
-.markdown-body :deep(ol) {
-  margin: 0 0 12px;
-  padding-left: 20px;
-}
-
-.markdown-body :deep(li) {
-  margin-bottom: 4px;
-}
-
-.markdown-body :deep(code) {
-  background: var(--bg-panel);
-  padding: 2px 6px;
-  border-radius: 4px;
-  font-size: 0.85em;
-  font-family: 'Fira Code', monospace;
-}
-
-.markdown-body :deep(pre) {
-  position: relative;
-  background: #1e1e1e;
-  padding: 14px;
-  border-radius: 8px;
-  overflow-x: auto;
-  margin: 12px 0;
-}
-
-.markdown-body :deep(pre code) {
-  background: transparent;
-  padding: 0;
-  font-size: 0.85rem;
-  line-height: 1.5;
-}
-
-.markdown-body :deep(blockquote) {
-  border-left: 3px solid var(--c-primary);
-  margin: 12px 0;
-  padding-left: 12px;
-  color: var(--c-text-muted);
-}
-
-.markdown-body :deep(table) {
-  width: 100%;
-  border-collapse: collapse;
-  margin: 12px 0;
-}
-
-.markdown-body :deep(th),
-.markdown-body :deep(td) {
-  border: var(--border-base);
-  padding: 8px 12px;
-  text-align: left;
-}
-
-.markdown-body :deep(th) {
-  background: var(--bg-panel);
-}
-
-/* Code copy button */
-:deep(.code-copy-btn) {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  padding: 4px 8px;
-  background: rgba(255, 255, 255, 0.1);
-  border: none;
-  border-radius: 4px;
-  color: #aaa;
-  font-size: 0.7rem;
-  cursor: pointer;
-  opacity: 0;
-  transition: all 0.15s ease;
-}
-
-:deep(pre:hover .code-copy-btn) {
-  opacity: 1;
-}
-
-:deep(.code-copy-btn:hover) {
-  background: rgba(255, 255, 255, 0.2);
-  color: #fff;
 }
 </style>

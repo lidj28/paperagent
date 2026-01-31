@@ -841,6 +841,3 @@ export const useToolsStore = defineStore('tools', () => {
     load,
   }
 })
-
-// Export utilities
-export { extractTags, parseAsFunctionCall, extractToolCalls }

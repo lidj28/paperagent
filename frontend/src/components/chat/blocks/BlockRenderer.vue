@@ -41,6 +41,9 @@ const blockComponent = computed(() => {
       return WebSearchBlockVue
     case MessageBlockType.IMAGE:
       return ImageBlockVue
+    case MessageBlockType.FILE:
+      // FileBlock falls back to TextBlock for now
+      return TextBlockVue
     default:
       return TextBlockVue
   }
@@ -50,7 +53,7 @@ const blockComponent = computed(() => {
 <template>
   <component
     :is="blockComponent"
-    :block="block"
+    :block="(block as any)"
     :is-streaming="isStreaming"
   />
 </template>

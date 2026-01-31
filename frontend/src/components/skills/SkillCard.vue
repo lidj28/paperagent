@@ -41,9 +41,9 @@ function getSkillIcon(): string {
     </p>
 
     <div class="card-footer">
-      <div v-if="skill.allowed_tools?.length" class="tools-count">
+      <div v-if="skill.allowedTools?.length" class="tools-count">
         <span class="material-symbols-outlined">build</span>
-        {{ skill.allowed_tools.length }} tools
+        {{ skill.allowedTools.length }} tools
       </div>
       <div v-if="skill.author" class="author">
         <span class="material-symbols-outlined">person</span>
@@ -51,11 +51,12 @@ function getSkillIcon(): string {
       </div>
     </div>
 
-    <div v-if="skill.tags?.length" class="tags">
+    <!-- tags property not in Skill type yet, commented out for now -->
+    <!-- <div v-if="skill.tags?.length" class="tags">
       <span v-for="tag in skill.tags.slice(0, 3)" :key="tag" class="tag">
         {{ tag }}
       </span>
-    </div>
+    </div> -->
   </div>
 </template>
 

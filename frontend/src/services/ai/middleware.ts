@@ -3,8 +3,8 @@
  * Cherry-Studio inspired middleware for request/response processing
  */
 
-import type { AiRequest, AiResponse, Middleware, StreamMiddleware, StreamChunk, AiMessage } from './executor'
-import type { Tool, ToolCall } from '@/types/tool'
+import type { AiRequest, Middleware, StreamMiddleware, AiMessage } from './executor'
+import type { ToolCall } from '@/types/tool'
 
 // ==================== Rate Limiting Middleware ====================
 
@@ -306,7 +306,7 @@ export function toolExecutionMiddleware(
         content: response.toolCalls.map(tc => ({
           type: 'tool_use' as const,
           toolUseId: tc.id,
-          toolName: tc.toolName,
+          toolName: tc.name,
           toolInput: tc.arguments as Record<string, unknown>,
         })),
       }

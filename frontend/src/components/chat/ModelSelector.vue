@@ -149,9 +149,8 @@ function getProviderIcon(type: string): string {
     deepseek: 'explore',
     ollama: 'computer',
     siliconflow: 'memory',
-    yi: 'lightbulb',
-    zhipu: 'model_training',
-    newapi: 'hub',
+    openrouter: 'hub',
+    newapi: 'settings_ethernet',
     custom: 'settings',
   }
   return icons[type] || 'smart_toy'

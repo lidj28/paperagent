@@ -23,7 +23,6 @@ import {
   createTextBlock,
   createThinkingBlock,
   createAssistantMessage,
-  getMessageText,
   exportSession,
 } from '@/types/message'
 

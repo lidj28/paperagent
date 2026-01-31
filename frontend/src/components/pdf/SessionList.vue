@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { deleteSession, type SessionInfo } from '@/api/pdfChat'
 
-const props = defineProps<{
+defineProps<{
   sessions: SessionInfo[]
   currentSessionId?: string
 }>()

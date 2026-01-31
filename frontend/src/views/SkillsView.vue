@@ -17,7 +17,7 @@ const totalSkills = computed(() => skills.value.length)
 const totalAgents = computed(() => AGENT_SKILL_MAPPINGS.length)
 const uniqueAllowedTools = computed(() => {
   const tools = new Set<string>()
-  skills.value.forEach(s => s.allowed_tools?.forEach(t => tools.add(t)))
+  skills.value.forEach(s => s.allowedTools?.forEach(t => tools.add(t)))
   return tools.size
 })
 
@@ -153,20 +153,11 @@ onMounted(loadSkills)
               </div>
             </div>
 
-            <div v-if="selectedSkill.allowed_tools?.length" class="detail-section">
+            <div v-if="selectedSkill.allowedTools?.length" class="detail-section">
               <h4>ALLOWED TOOLS</h4>
               <div class="tool-chips">
-                <span v-for="tool in selectedSkill.allowed_tools" :key="tool" class="tool-chip">
+                <span v-for="tool in selectedSkill.allowedTools" :key="tool" class="tool-chip">
                   {{ tool }}
-                </span>
-              </div>
-            </div>
-
-            <div v-if="selectedSkill.tags?.length" class="detail-section">
-              <h4>TAGS</h4>
-              <div class="tag-chips">
-                <span v-for="tag in selectedSkill.tags" :key="tag" class="tag-chip">
-                  {{ tag }}
                 </span>
               </div>
             </div>

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import HudCard from '@/components/common/HudCard.vue'
 import PdfViewer from '@/components/pdf/PdfViewer.vue'
 import ChatPanel from '@/components/pdf/ChatPanel.vue'
 import SessionList from '@/components/pdf/SessionList.vue'

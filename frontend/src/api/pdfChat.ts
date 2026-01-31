@@ -103,6 +103,21 @@ export async function getSession(sessionId: string): Promise<{
 }
 
 /**
+ * Get session PDF text content
+ */
+export async function getSessionText(sessionId: string, maxLength = 50000): Promise<{
+  success: boolean
+  text: string
+  truncated: boolean
+  total_length: number
+}> {
+  const response = await api.get(`/pdf-chat/sessions/${sessionId}/text`, {
+    params: { max_length: maxLength },
+  })
+  return response.data
+}
+
+/**
  * Delete a session
  */
 export async function deleteSession(sessionId: string): Promise<{

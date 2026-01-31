@@ -84,6 +84,71 @@ PROVIDER_URL_CONFIG = {
         "requires_v1": True,
         "path_suffix": "/v1",
     },
+    "cohere": {
+        "default_url": "https://api.cohere.ai/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
+    "perplexity": {
+        "default_url": "https://api.perplexity.ai",
+        "requires_v1": False,
+        "path_suffix": None,
+    },
+    "xai": {
+        "default_url": "https://api.x.ai/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
+    "sambanova": {
+        "default_url": "https://api.sambanova.ai/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
+    "jina": {
+        "default_url": "https://api.jina.ai/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
+    "github-models": {
+        "default_url": "https://models.inference.ai.azure.com",
+        "requires_v1": False,
+        "path_suffix": None,
+    },
+    "baichuan": {
+        "default_url": "https://api.baichuan-ai.com/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
+    "minimax": {
+        "default_url": "https://api.minimax.chat/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
+    "stepfun": {
+        "default_url": "https://api.stepfun.com/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
+    "doubao": {
+        "default_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "requires_v1": False,  # 豆包使用 /v3
+        "path_suffix": None,
+    },
+    "hunyuan": {
+        "default_url": "https://api.hunyuan.cloud.tencent.com/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
+    "spark": {
+        "default_url": "https://spark-api-open.xf-yun.com/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
+    "giteeai": {
+        "default_url": "https://ai.gitee.com/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
 
     # Anthropic - 不需要 /v1
     "anthropic": {
@@ -110,10 +175,22 @@ PROVIDER_URL_CONFIG = {
         "requires_v1": False,
         "path_suffix": None,  # Azure URL 格式完全不同
     },
+    "azure-openai": {
+        "default_url": None,  # 用户必须提供
+        "requires_v1": False,
+        "path_suffix": None,  # Azure URL 格式完全不同
+    },
 
     # OpenRouter
     "openrouter": {
         "default_url": "https://openrouter.ai/api/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
+
+    # Custom/fallback - OpenAI compatible
+    "custom": {
+        "default_url": None,
         "requires_v1": True,
         "path_suffix": "/v1",
     },
@@ -250,7 +327,10 @@ def is_openai_compatible(provider_type: str) -> bool:
     openai_compatible = {
         "openai", "openai-response", "deepseek", "moonshot", "yi",
         "siliconflow", "groq", "together", "fireworks", "mistral",
-        "ollama", "newapi", "openrouter",
+        "ollama", "newapi", "openrouter", "cohere", "perplexity",
+        "xai", "sambanova", "jina", "github-models", "baichuan",
+        "minimax", "stepfun", "doubao", "hunyuan", "spark", "giteeai",
+        "azure", "azure-openai", "custom",
     }
     return provider_type.lower() in openai_compatible
 

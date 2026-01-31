@@ -6,7 +6,7 @@
  */
 import type { Attachment } from '@/composables/useAttachments'
 
-const props = defineProps<{
+defineProps<{
   attachments: Attachment[]
 }>()
 

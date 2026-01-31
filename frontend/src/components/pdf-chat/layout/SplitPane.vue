@@ -53,9 +53,15 @@ const isHorizontal = computed(() => props.direction === 'horizontal')
 
 const containerStyle = computed(() => {
   if (isHorizontal.value) {
-    return { flexDirection: props.reversed ? 'row-reverse' : 'row' }
+    if (props.reversed) {
+      return { flexDirection: 'row-reverse' as const }
+    }
+    return { flexDirection: 'row' as const }
   }
-  return { flexDirection: props.reversed ? 'column-reverse' : 'column' }
+  if (props.reversed) {
+    return { flexDirection: 'column-reverse' as const }
+  }
+  return { flexDirection: 'column' as const }
 })
 
 const firstPaneStyle = computed(() => {

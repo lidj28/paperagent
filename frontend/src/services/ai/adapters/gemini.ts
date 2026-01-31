@@ -3,7 +3,8 @@
  */
 
 import type { Provider, Model } from '@/types/provider'
-import type { Tool } from '@/types/tool'
+import type { Tool, ToolCall } from '@/types/tool'
+import { MessageBlockType } from '@/types/message'
 import {
   AiExecutor,
   type AiRequest,
@@ -165,7 +166,7 @@ export class GeminiAdapter extends AiExecutor {
       functionDeclarations: tools.map(tool => ({
         name: tool.name,
         description: tool.description,
-        parameters: tool.inputSchema as Record<string, unknown>,
+        parameters: tool.inputSchema as unknown as Record<string, unknown>,
       })),
     }]
   }
@@ -238,15 +239,13 @@ export class GeminiAdapter extends AiExecutor {
         'functionCall' in p
       )
 
-    const toolCalls = functionCalls.map(fc => ({
+    const toolCalls: ToolCall[] = functionCalls.map(fc => ({
       id: crypto.randomUUID(),
-      toolId: fc.functionCall.name,
-      toolName: fc.functionCall.name,
-      toolType: 'builtin' as const,
+      name: fc.functionCall.name,
+      type: 'builtin' as const,
       arguments: fc.functionCall.args,
       status: 'pending' as const,
       createdAt: Date.now(),
-      updatedAt: Date.now(),
     }))
 
     return {
@@ -256,7 +255,7 @@ export class GeminiAdapter extends AiExecutor {
       blocks: textContent
         ? [{
             id: crypto.randomUUID(),
-            type: 'text' as const,
+            type: MessageBlockType.TEXT,
             content: textContent,
             status: 'complete' as const,
             createdAt: Date.now(),
@@ -375,24 +374,21 @@ export class GeminiAdapter extends AiExecutor {
     }
 
     // Convert function calls to tool calls
-    const toolCalls = allFunctionCalls.map(fc => {
+    const toolCalls: ToolCall[] = allFunctionCalls.map(fc => {
       const toolCall = {
         id: crypto.randomUUID(),
-        toolId: fc.name,
-        toolName: fc.name,
-        toolType: 'builtin' as const,
+        name: fc.name,
+        type: 'builtin' as const,
         arguments: fc.args,
         status: 'pending' as const,
         createdAt: Date.now(),
-        updatedAt: Date.now(),
       }
 
       onChunk({
         type: 'tool_call',
         toolCall: {
           id: toolCall.id,
-          toolId: toolCall.toolId,
-          toolName: toolCall.toolName,
+          name: toolCall.name,
           arguments: toolCall.arguments,
           status: 'pending',
         },
@@ -411,7 +407,7 @@ export class GeminiAdapter extends AiExecutor {
       blocks: fullContent
         ? [{
             id: crypto.randomUUID(),
-            type: 'text' as const,
+            type: MessageBlockType.TEXT,
             content: fullContent,
             status: 'complete' as const,
             createdAt: Date.now(),

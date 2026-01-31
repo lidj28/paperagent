@@ -4,8 +4,7 @@
  * Inspired by Cherry-Studio's chat architecture
  */
 
-import { ref, shallowRef, computed, watch, type Ref } from 'vue'
-import type { Provider, Model } from '@/types/provider'
+import { ref, shallowRef, computed } from 'vue'
 import type {
   Message,
   MessageBlock,
@@ -154,7 +153,7 @@ export function useAiChat(options: UseAiChatOptions = {}) {
     if (msg && msg.blocks.length > 0) {
       const blocks = [...msg.blocks]
       const lastBlock = blocks[blocks.length - 1]
-      blocks[blocks.length - 1] = { ...lastBlock, ...updates }
+      blocks[blocks.length - 1] = { ...lastBlock, ...updates } as MessageBlock
       updateMessage(messageId, { blocks })
     }
   }
@@ -257,12 +256,13 @@ export function useAiChat(options: UseAiChatOptions = {}) {
 
             case 'tool_call':
               if (chunk.toolCall) {
+                const tc = chunk.toolCall
                 const toolCallBlock: ToolCallBlock = {
                   id: crypto.randomUUID(),
                   type: MessageBlockType.TOOL_CALL,
-                  toolName: chunk.toolCall.toolName || '',
-                  toolId: chunk.toolCall.toolId || chunk.toolCall.id || '',
-                  arguments: (chunk.toolCall.arguments || {}) as Record<string, unknown>,
+                  toolName: tc.name || '',
+                  toolId: tc.id || '',
+                  arguments: (tc.arguments || {}) as Record<string, unknown>,
                   status: 'streaming',
                   createdAt: Date.now(),
                 }
@@ -306,7 +306,7 @@ export function useAiChat(options: UseAiChatOptions = {}) {
     } catch (e) {
       if (e instanceof Error && e.name === 'AbortError') {
         error.value = 'Request cancelled'
-        updateMessage(assistantMessage.id, { status: 'cancelled' })
+        updateMessage(assistantMessage.id, { status: 'error' })
       } else {
         const err = e instanceof Error ? e : new Error(String(e))
         error.value = err.message

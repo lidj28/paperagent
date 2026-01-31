@@ -641,7 +641,7 @@ class MCPServerConnection {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(this.server.headers || {}),
+            ...((this.server as MCPServer & { headers?: Record<string, string> }).headers || {}),
           },
           body: JSON.stringify({
             jsonrpc: '2.0',
@@ -678,7 +678,7 @@ class MCPServerConnection {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(this.server.headers || {}),
+          ...((this.server as MCPServer & { headers?: Record<string, string> }).headers || {}),
         },
         body: JSON.stringify({
           jsonrpc: '2.0',

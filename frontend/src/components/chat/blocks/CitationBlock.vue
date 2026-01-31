@@ -5,7 +5,7 @@
  */
 import type { CitationBlock, Citation } from '@/types/message'
 
-const props = defineProps<{
+defineProps<{
   block: CitationBlock
   isStreaming?: boolean
 }>()

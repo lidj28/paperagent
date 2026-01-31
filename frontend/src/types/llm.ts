@@ -71,7 +71,9 @@ export interface ChatRequest {
 
 // ===== Connection Test =====
 
-export interface TestConnectionResult {
+// Note: TestConnectionResult is already exported from './provider'
+// This local interface is for backwards compatibility with different field types
+export interface LegacyTestConnectionResult {
   success: boolean
   error?: string
   models?: LLMModel[]

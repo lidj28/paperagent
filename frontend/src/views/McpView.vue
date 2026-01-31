@@ -29,7 +29,7 @@ const selectedTool = ref<MCPTool | null>(null)
 const activeTab = ref<'servers' | 'tools'>('servers')
 
 // Computed
-const runningCount = computed(() => servers.value.filter(s => s.running).value?.length ?? 0)
+const runningCount = computed(() => servers.value.filter(s => s.running).length)
 const totalTools = computed(() => servers.value.reduce((sum, s) => sum + (s.tools?.length ?? 0), 0))
 
 // Load servers

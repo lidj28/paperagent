@@ -527,12 +527,13 @@ class PDFChatService:
                 import fitz
                 doc = fitz.open(pdf_path)
                 text = ""
+                page_count = len(doc)  # Get page count BEFORE closing
                 for page in doc:
                     text += page.get_text()
                 doc.close()
                 return {
                     "text": text,
-                    "page_count": len(doc),
+                    "page_count": page_count,
                 }
             except Exception as e2:
                 return {"text": "", "page_count": 0, "error": str(e2)}

@@ -16,7 +16,7 @@ import { useKnowledgeStore } from '@/stores/knowledge'
 import { useProvidersStore } from '@/stores/providers'
 import { getWebSearchService } from '@/services/websearch'
 import { getAiService, type StreamChunk } from '@/services/ai'
-import type { Message, ChatSession, TokenUsage } from '@/types/message'
+import type { ChatSession, TokenUsage } from '@/types/message'
 import type { Skill } from '@/types/skill'
 import type { ToolCall } from '@/types/tool'
 import type { RAGResult } from '@/types/knowledge'
@@ -330,7 +330,7 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
     }
 
     // Build context
-    const contextContent = buildContext(searchResults, ragResults, skill, variables)
+    const contextContent = buildContext(searchResults, ragResults, skill ?? undefined, variables)
     const fullContext = additionalContext
       ? `${contextContent}\n\n${additionalContext}`
       : contextContent
@@ -435,11 +435,15 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
 
       case 'tool_call':
         if (enableTools && chunk.toolCall) {
+          const rawArgs = chunk.toolCall.arguments
+          const parsedArgs = typeof rawArgs === 'string'
+            ? JSON.parse(rawArgs || '{}')
+            : rawArgs || {}
           const toolCall: ToolCall = {
-            id: chunk.toolCall.id,
-            name: chunk.toolCall.name,
+            id: chunk.toolCall.id || crypto.randomUUID(),
+            name: chunk.toolCall.name || 'unknown',
             type: 'builtin',
-            arguments: JSON.parse(chunk.toolCall.arguments || '{}'),
+            arguments: parsedArgs,
             status: 'pending',
             createdAt: Date.now(),
           }
@@ -632,9 +636,54 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
     }
   }
 
+  /**
+   * Edit a message and resend from that point
+   * This removes the edited message and all subsequent messages,
+   * then sends the new content
+   */
+  function editMessage(messageId: string, newContent: string, sendOpts: SendOptions = {}): void {
+    if (!sessionId.value) return
+
+    // Find the message index
+    const index = messages.value.findIndex((m) => m.id === messageId)
+    if (index === -1) return
+
+    const msg = messages.value[index]
+    if (msg.role !== 'user') return // Only edit user messages
+
+    // Delete this message and all subsequent messages
+    const messagesToDelete = messages.value.slice(index)
+    for (const m of messagesToDelete) {
+      messagesStore.deleteMessage(m.id)
+    }
+
+    // Send new content
+    send(newContent, sendOpts)
+  }
+
   function clearMessages(): void {
     if (sessionId.value) {
       messagesStore.clearSessionMessages(sessionId.value)
+    }
+  }
+
+  /**
+   * Delete a single message by ID
+   * If deleting a user message, also deletes all subsequent messages
+   */
+  function deleteMessage(messageId: string, deleteSubsequent = true): void {
+    const index = messages.value.findIndex((m) => m.id === messageId)
+    if (index === -1) return
+
+    if (deleteSubsequent) {
+      // Delete this message and all subsequent messages
+      const messagesToDelete = messages.value.slice(index)
+      for (const m of messagesToDelete) {
+        messagesStore.deleteMessage(m.id)
+      }
+    } else {
+      // Delete only this message
+      messagesStore.deleteMessage(messageId)
     }
   }
 
@@ -688,6 +737,8 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
     resume,
     stop,
     retry,
+    editMessage,
+    deleteMessage,
     clearMessages,
 
     // Skill

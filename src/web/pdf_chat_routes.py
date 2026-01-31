@@ -190,6 +190,34 @@ async def get_session(session_id: str):
     }
 
 
+@router.get("/sessions/{session_id}/text")
+async def get_session_text(session_id: str, max_length: int = 50000):
+    """获取会话的PDF全文内容
+
+    Args:
+        session_id: 会话ID
+        max_length: 最大返回长度（默认50000字符，避免超大响应）
+
+    Returns:
+        {"success": True, "text": "...", "truncated": bool}
+    """
+    service = get_pdf_chat_service()
+    session = service.get_session(session_id)
+
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    full_text = session.full_text or ""
+    truncated = len(full_text) > max_length
+
+    return {
+        "success": True,
+        "text": full_text[:max_length] if truncated else full_text,
+        "truncated": truncated,
+        "total_length": len(full_text),
+    }
+
+
 @router.delete("/sessions/{session_id}", response_model=DeleteResponse)
 async def delete_session(session_id: str):
     """删除会话"""

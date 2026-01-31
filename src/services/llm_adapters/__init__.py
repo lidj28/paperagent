@@ -135,6 +135,9 @@ PROVIDER_TYPE_TO_ADAPTER: dict[str, AdapterType] = {
     # Google Gemini 原生
     "gemini": AdapterType.GEMINI,
     "google": AdapterType.GEMINI,
+    # Azure OpenAI (uses OpenAI Chat adapter)
+    "azure": AdapterType.OPENAI_CHAT,
+    "azure-openai": AdapterType.OPENAI_CHAT,
     # OpenAI 兼容服务
     "deepseek": AdapterType.OPENAI_CHAT,
     "moonshot": AdapterType.OPENAI_CHAT,
@@ -148,6 +151,21 @@ PROVIDER_TYPE_TO_ADAPTER: dict[str, AdapterType] = {
     "ollama": AdapterType.OPENAI_CHAT,
     "newapi": AdapterType.OPENAI_CHAT,
     "openrouter": AdapterType.OPENAI_CHAT,
+    "cohere": AdapterType.OPENAI_CHAT,
+    "perplexity": AdapterType.OPENAI_CHAT,
+    "xai": AdapterType.OPENAI_CHAT,
+    "sambanova": AdapterType.OPENAI_CHAT,
+    "jina": AdapterType.OPENAI_CHAT,
+    "github-models": AdapterType.OPENAI_CHAT,
+    "baichuan": AdapterType.OPENAI_CHAT,
+    "minimax": AdapterType.OPENAI_CHAT,
+    "stepfun": AdapterType.OPENAI_CHAT,
+    "doubao": AdapterType.OPENAI_CHAT,
+    "hunyuan": AdapterType.OPENAI_CHAT,
+    "spark": AdapterType.OPENAI_CHAT,
+    "giteeai": AdapterType.OPENAI_CHAT,
+    # Custom/fallback
+    "custom": AdapterType.OPENAI_CHAT,
 }
 
 # AdapterType -> AdapterClass 映射

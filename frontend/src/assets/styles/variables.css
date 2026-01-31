@@ -24,9 +24,12 @@
     --c-tag-bg: rgba(0, 150, 160, 0.8);
     --c-secondary: #00FF9D;
     --c-alert: #FF3E3E;
+    --c-success: #52c41a;
+    --c-warning: #faad14;
 
     --c-text-main: #FFFFFF;
     --c-text-muted: #94A3B8;
+    --c-border: rgba(255, 255, 255, 0.15);
 
     --border-base: 1px solid rgba(255, 255, 255, 0.1);
     --border-accent: 1px solid rgba(0, 242, 255, 0.4);
@@ -48,9 +51,12 @@
     --c-tag-bg: #006064;
     --c-secondary: #00897B;
     --c-alert: #D32F2F;
+    --c-success: #389e0d;
+    --c-warning: #d48806;
 
     --c-text-main: #111827;
     --c-text-muted: #4B5563;
+    --c-border: rgba(0, 0, 0, 0.15);
 
     --border-base: 1px solid rgba(0, 0, 0, 0.12);
     --border-accent: 1px solid rgba(0, 96, 100, 0.3);
