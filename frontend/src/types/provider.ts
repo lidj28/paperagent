@@ -5,37 +5,19 @@
 
 // ==================== Provider Types ====================
 
+/**
+ * Built-in provider types - simplified to 8 core providers
+ * Other providers can be added via 'custom' type or NewAPI
+ */
 export type BuiltInProviderType =
-  | 'openai'
-  | 'anthropic'
-  | 'google'
-  | 'azure-openai'
-  | 'deepseek'
-  | 'ollama'
-  | 'siliconflow'
-  | 'yi'
-  | 'zhipu'
-  | 'moonshot'
-  | 'groq'
-  | 'mistral'
-  | 'cohere'
-  | 'newapi'
-  // New providers
-  | 'openrouter'
-  | 'together'
-  | 'fireworks'
-  | 'perplexity'
-  | 'github-models'
-  | 'baichuan'
-  | 'minimax'
-  | 'stepfun'
-  | 'doubao'
-  | 'hunyuan'
-  | 'spark'
-  | 'xai'
-  | 'sambanova'
-  | 'jina'
-  | 'giteeai'
+  | 'openai'       // OpenAI
+  | 'anthropic'    // Anthropic Claude
+  | 'google'       // Google Gemini
+  | 'deepseek'     // DeepSeek
+  | 'ollama'       // Ollama (Local)
+  | 'siliconflow'  // 硅基流动
+  | 'openrouter'   // OpenRouter (支持多模型)
+  | 'newapi'       // NewAPI/OneAPI (自定义中转)
 
 export type ProviderType = BuiltInProviderType | 'custom'
 
@@ -81,15 +63,18 @@ export interface ModelCapabilities {
 
 // ==================== API Configuration ====================
 
+/**
+ * Core endpoint types - determines which adapter to use
+ * Following Cherry-Studio's simplified approach:
+ * - Most providers use OpenAI-compatible API format
+ * - Only 4 core adapter types needed
+ */
 export type EndpointType =
-  | 'openai'           // Standard OpenAI-compatible
-  | 'openai-responses' // OpenAI Responses API (o1)
-  | 'anthropic'        // Anthropic Claude
-  | 'gemini'           // Google Gemini
-  | 'azure-openai'     // Azure OpenAI
-  | 'ollama'           // Ollama local
-  | 'embeddings'       // Embeddings endpoint
-  | 'rerank'           // Reranking endpoint
+  | 'openai'            // OpenAI-compatible Chat Completions API (used by ~90% of providers)
+  | 'openai-response'   // OpenAI Responses API (o1/o3/gpt-5+ models via /v1/responses)
+  | 'anthropic'         // Anthropic Claude API
+  | 'gemini'            // Google Gemini API
+  | 'ollama'            // Ollama local (OpenAI-compatible with special handling)
 
 /**
  * API configuration for custom providers
@@ -285,13 +270,13 @@ export const PROVIDER_GROUPS: ProviderGroupConfig[] = [
     id: 'international',
     name: '国际服务',
     description: '需要科学上网',
-    providers: ['openai', 'anthropic', 'google', 'azure-openai', 'groq', 'mistral', 'cohere', 'openrouter', 'together', 'fireworks', 'perplexity', 'github-models', 'xai', 'sambanova', 'jina'],
+    providers: ['openai', 'anthropic', 'google', 'openrouter'],
   },
   {
     id: 'china',
     name: '国内服务',
     description: '国内可直连',
-    providers: ['deepseek', 'siliconflow', 'yi', 'zhipu', 'moonshot', 'baichuan', 'minimax', 'stepfun', 'doubao', 'hunyuan', 'spark', 'giteeai'],
+    providers: ['deepseek', 'siliconflow'],
   },
   {
     id: 'local',

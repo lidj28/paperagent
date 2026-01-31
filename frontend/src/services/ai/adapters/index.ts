@@ -6,21 +6,28 @@
 import type { Provider, Model, EndpointType } from '@/types/provider'
 import { AiExecutor } from '../executor'
 import { OpenAIAdapter, createOpenAIAdapter } from './openai'
+import { OpenAIResponsesAdapter, createOpenAIResponsesAdapter } from './openai-responses'
 import { AnthropicAdapter, createAnthropicAdapter } from './anthropic'
 import { GeminiAdapter, createGeminiAdapter } from './gemini'
 
 export { OpenAIAdapter, createOpenAIAdapter }
+export { OpenAIResponsesAdapter, createOpenAIResponsesAdapter }
 export { AnthropicAdapter, createAnthropicAdapter }
 export { GeminiAdapter, createGeminiAdapter }
 
 /**
  * Create an adapter for the given provider and model
+ * Uses simplified endpoint types: openai, openai-response, anthropic, gemini, ollama
  */
 export function createAdapter(provider: Provider, model: Model): AiExecutor {
   // Determine endpoint type from model or provider
   const endpointType = model.endpointType || getDefaultEndpointType(provider.type)
 
   switch (endpointType) {
+    case 'openai-response':
+      // OpenAI Responses API for o1/o3/gpt-5+ models
+      return createOpenAIResponsesAdapter(provider, model)
+
     case 'anthropic':
       return createAnthropicAdapter(provider, model)
 
@@ -28,17 +35,16 @@ export function createAdapter(provider: Provider, model: Model): AiExecutor {
       return createGeminiAdapter(provider, model)
 
     case 'openai':
-    case 'openai-responses':
-    case 'azure-openai':
     case 'ollama':
     default:
-      // Most providers use OpenAI-compatible API
+      // OpenAI, Ollama, and all compatible providers use OpenAI adapter
       return createOpenAIAdapter(provider, model)
   }
 }
 
 /**
  * Get default endpoint type for a provider
+ * Maps provider type to one of the 4 core endpoint types
  */
 function getDefaultEndpointType(providerType: string): EndpointType {
   switch (providerType) {
@@ -48,9 +54,8 @@ function getDefaultEndpointType(providerType: string): EndpointType {
       return 'gemini'
     case 'ollama':
       return 'ollama'
-    case 'azure-openai':
-      return 'azure-openai'
     default:
+      // All other providers use OpenAI-compatible API
       return 'openai'
   }
 }
