@@ -15,6 +15,10 @@ import ErrorBlockVue from './ErrorBlock.vue'
 import CitationBlockVue from './CitationBlock.vue'
 import WebSearchBlockVue from './WebSearchBlock.vue'
 import ImageBlockVue from './ImageBlock.vue'
+import FileBlockVue from './FileBlock.vue'
+import ArtifactBlockVue from './ArtifactBlock.vue'
+import FileDownloadBlockVue from './FileDownloadBlock.vue'
+import CodeOutputBlockVue from './CodeOutputBlock.vue'
 
 const props = defineProps<{
   block: MessageBlock
@@ -42,8 +46,13 @@ const blockComponent = computed(() => {
     case MessageBlockType.IMAGE:
       return ImageBlockVue
     case MessageBlockType.FILE:
-      // FileBlock falls back to TextBlock for now
-      return TextBlockVue
+      return FileBlockVue
+    case MessageBlockType.ARTIFACT:
+      return ArtifactBlockVue
+    case MessageBlockType.FILE_DOWNLOAD:
+      return FileDownloadBlockVue
+    case MessageBlockType.CODE_OUTPUT:
+      return CodeOutputBlockVue
     default:
       return TextBlockVue
   }

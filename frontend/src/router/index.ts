@@ -48,6 +48,11 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/SkillsView.vue'),
   },
   {
+    path: '/knowledge',
+    name: 'knowledge',
+    component: () => import('@/views/KnowledgeView.vue'),
+  },
+  {
     path: '/scheduler',
     name: 'scheduler',
     component: () => import('@/views/SchedulerView.vue'),
@@ -56,6 +61,11 @@ const routes: RouteRecordRaw[] = [
     path: '/settings',
     name: 'settings',
     component: () => import('@/views/SettingsView.vue'),
+  },
+  {
+    path: '/test-rendering',
+    name: 'testRendering',
+    component: () => import('@/views/TestRendering.vue'),
   },
 ]
 

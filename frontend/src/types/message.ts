@@ -26,6 +26,12 @@ export enum MessageBlockType {
   ERROR = 'error',
   /** Web search result */
   WEB_SEARCH = 'web_search',
+  /** Interactive HTML/React artifact */
+  ARTIFACT = 'artifact',
+  /** Downloadable generated file */
+  FILE_DOWNLOAD = 'file_download',
+  /** Code execution output */
+  CODE_OUTPUT = 'code_output',
 }
 
 // ==================== Block Definitions ====================
@@ -109,6 +115,36 @@ export interface WebSearchBlock extends BaseBlock {
   results: WebSearchResult[]
 }
 
+export interface ArtifactBlock extends BaseBlock {
+  type: MessageBlockType.ARTIFACT
+  artifactId: string
+  title: string
+  artifactType: 'html' | 'react' | 'svg' | 'mermaid'
+  content: string
+  version?: number
+}
+
+export interface FileDownloadBlock extends BaseBlock {
+  type: MessageBlockType.FILE_DOWNLOAD
+  fileId: string
+  filename: string
+  mimeType: string
+  fileSize: number
+  downloadUrl: string
+}
+
+export interface CodeOutputBlock extends BaseBlock {
+  type: MessageBlockType.CODE_OUTPUT
+  executionId: string
+  language: string
+  code: string
+  stdout?: string
+  stderr?: string
+  exitCode?: number
+  runtimeMs?: number
+  outputFiles?: string[]
+}
+
 // ==================== Union Type ====================
 
 export type MessageBlock =
@@ -122,6 +158,9 @@ export type MessageBlock =
   | CitationBlock
   | ErrorBlock
   | WebSearchBlock
+  | ArtifactBlock
+  | FileDownloadBlock
+  | CodeOutputBlock
 
 // ==================== Citation Types ====================
 
@@ -481,6 +520,69 @@ export function createImageBlock(url: string, alt?: string): ImageBlock {
     url,
     alt,
     status: 'complete',
+    createdAt: Date.now(),
+  }
+}
+
+/**
+ * Create an artifact block
+ */
+export function createArtifactBlock(
+  artifactId: string,
+  title: string,
+  content: string,
+  artifactType: ArtifactBlock['artifactType'] = 'html',
+): ArtifactBlock {
+  return {
+    id: crypto.randomUUID(),
+    type: MessageBlockType.ARTIFACT,
+    artifactId,
+    title,
+    artifactType,
+    content,
+    status: 'complete',
+    createdAt: Date.now(),
+  }
+}
+
+/**
+ * Create a file download block
+ */
+export function createFileDownloadBlock(
+  fileId: string,
+  filename: string,
+  mimeType: string,
+  fileSize: number,
+  downloadUrl: string,
+): FileDownloadBlock {
+  return {
+    id: crypto.randomUUID(),
+    type: MessageBlockType.FILE_DOWNLOAD,
+    fileId,
+    filename,
+    mimeType,
+    fileSize,
+    downloadUrl,
+    status: 'complete',
+    createdAt: Date.now(),
+  }
+}
+
+/**
+ * Create a code output block
+ */
+export function createCodeOutputBlock(
+  executionId: string,
+  language: string,
+  code: string,
+): CodeOutputBlock {
+  return {
+    id: crypto.randomUUID(),
+    type: MessageBlockType.CODE_OUTPUT,
+    executionId,
+    language,
+    code,
+    status: 'streaming',
     createdAt: Date.now(),
   }
 }
