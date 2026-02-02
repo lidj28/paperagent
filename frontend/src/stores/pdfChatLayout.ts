@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
 
-export type SidePanel = 'sessions' | 'chat' | 'tools' | 'knowledge' | 'search' | 'prompts' | null
+export type SidePanel = 'documents' | 'chat' | 'tools' | 'knowledge' | 'search' | 'prompts' | null
 export type PanelPosition = 'left' | 'right'
 
 export interface LayoutState {
@@ -18,7 +18,7 @@ function loadState(): LayoutState {
     const saved = localStorage.getItem(STORAGE_KEY)
     if (saved) return JSON.parse(saved)
   } catch { /* ignore */ }
-  return { sidePanel: 'sessions', splitSize: 55, sidePanelWidth: 35, panelPosition: 'right' }
+  return { sidePanel: 'documents', splitSize: 55, sidePanelWidth: 35, panelPosition: 'right' }
 }
 
 export const useLayoutStore = defineStore('pdfChatLayout', () => {

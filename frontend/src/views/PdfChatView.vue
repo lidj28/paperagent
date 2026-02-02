@@ -12,7 +12,7 @@ import SplitPane from '@/components/pdf-chat/layout/SplitPane.vue'
 import PanelContainer from '@/components/pdf-chat/layout/PanelContainer.vue'
 import PdfViewer from '@/components/pdf/PdfViewer.vue'
 import ChatPanel from '@/components/pdf/ChatPanel.vue'
-import SessionListEnhanced from '@/components/pdf-chat/session/SessionListEnhanced.vue'
+import DocumentList from '@/components/pdf-chat/document/DocumentList.vue'
 import PromptTemplatePanel from '@/components/pdf-chat/chat/PromptTemplatePanel.vue'
 
 import { useLayoutStore, type SidePanel } from '@/stores/pdfChatLayout'
@@ -35,12 +35,12 @@ const fileInput = ref<HTMLInputElement | null>(null)
 
 // ── Activity Bar Items ──────────────────────────────────────────────────────
 const activityItems = computed<ActivityItem[]>(() => [
-  { id: 'sessions', icon: 'folder_open', label: 'Sessions' },
-  { id: 'chat', icon: 'chat', label: 'Chat', disabled: !currentSession.value },
-  { id: 'tools', icon: 'build', label: 'Tools & Skills', separator: true },
-  { id: 'knowledge', icon: 'library_books', label: 'Knowledge Base' },
-  { id: 'search', icon: 'travel_explore', label: 'Web Search' },
-  { id: 'prompts', icon: 'auto_fix_high', label: 'Prompt Templates', separator: true },
+  { id: 'documents', icon: 'folder_open', label: '文档库' },
+  { id: 'chat', icon: 'chat', label: '对话', disabled: !currentSession.value },
+  { id: 'tools', icon: 'build', label: '工具', separator: true },
+  { id: 'knowledge', icon: 'library_books', label: '知识库' },
+  { id: 'search', icon: 'travel_explore', label: '网络搜索' },
+  { id: 'prompts', icon: 'auto_fix_high', label: '提示模板', separator: true },
 ])
 
 const bottomItems: ActivityItem[] = [
@@ -52,19 +52,19 @@ const isPanelOpen = computed(() => layout.sidePanel !== null)
 
 const panelTitle = computed(() => {
   const titles: Record<string, string> = {
-    sessions: 'Sessions',
-    chat: currentSession.value?.title || 'Chat',
-    tools: 'Tools & Skills',
-    knowledge: 'Knowledge Base',
-    search: 'Web Search',
-    prompts: 'Prompt Templates',
+    documents: '文档库',
+    chat: currentSession.value?.title || '对话',
+    tools: '工具',
+    knowledge: '知识库',
+    search: '网络搜索',
+    prompts: '提示模板',
   }
   return titles[layout.sidePanel || ''] || ''
 })
 
 const panelIcon = computed(() => {
   const icons: Record<string, string> = {
-    sessions: 'folder_open',
+    documents: 'folder_open',
     chat: 'chat',
     tools: 'build',
     knowledge: 'library_books',
@@ -117,26 +117,26 @@ function selectSession(session: SessionInfo) {
   router.push(`/pdf-reader/${session.id}`)
 }
 
-function handleSessionDeleted(sessionId: string) {
-  sessions.value = sessions.value.filter(s => s.id !== sessionId)
-  if (currentSessionId.value === sessionId) {
+function handleDocumentDeleted(documentId: string) {
+  sessions.value = sessions.value.filter(s => s.id !== documentId)
+  if (currentSessionId.value === documentId) {
     router.push('/pdf-reader')
   }
 }
 
-async function handleSessionRename(sessionId: string, newTitle: string) {
+async function handleDocumentRename(documentId: string, newTitle: string) {
   try {
-    await renameSession(sessionId, newTitle)
+    await renameSession(documentId, newTitle)
     // 更新本地数据
-    const session = sessions.value.find(s => s.id === sessionId)
+    const session = sessions.value.find(s => s.id === documentId)
     if (session) {
       session.title = newTitle
     }
-    if (currentSession.value?.id === sessionId) {
+    if (currentSession.value?.id === documentId) {
       currentSession.value.title = newTitle
     }
   } catch (e) {
-    error.value = 'Failed to rename session'
+    error.value = '重命名失败'
   }
 }
 
@@ -277,23 +277,23 @@ function handlePromptTemplateUse(prompt: string) {
             <!-- Drag overlay -->
             <div v-if="isDragOver" class="drag-overlay">
               <span class="material-symbols-outlined" style="font-size: 56px; color: var(--c-primary);">upload_file</span>
-              <p>Drop PDF here</p>
+              <p>拖放 PDF 到此处</p>
             </div>
 
             <!-- Loading -->
             <div v-if="loading" class="center-placeholder">
               <span class="material-symbols-outlined spinning" style="font-size: 40px; color: var(--c-primary);">sync</span>
-              <p class="text-muted">Loading...</p>
+              <p class="text-muted">加载中...</p>
             </div>
 
             <!-- No session -->
             <div v-else-if="!currentSession" class="center-placeholder">
               <span class="material-symbols-outlined" style="font-size: 56px; opacity: 0.3;">picture_as_pdf</span>
-              <h2>PDF Reader</h2>
-              <p class="text-muted">Drag & drop a PDF or click upload</p>
+              <h2>PDF 阅读器</h2>
+              <p class="text-muted">拖放 PDF 文件或点击上传</p>
               <button class="btn-primary" @click="triggerUpload">
                 <span class="material-symbols-outlined">upload_file</span>
-                Upload PDF
+                上传 PDF
               </button>
             </div>
 
@@ -315,23 +315,23 @@ function handlePromptTemplateUse(prompt: string) {
             <template #actions>
               <!-- Panel-specific actions -->
               <button
-                v-if="layout.sidePanel === 'sessions'"
+                v-if="layout.sidePanel === 'documents'"
                 class="hdr-btn"
-                title="Upload PDF"
+                title="上传 PDF"
                 @click="triggerUpload"
               >
                 <span class="material-symbols-outlined">add</span>
               </button>
             </template>
 
-            <!-- Sessions Panel -->
-            <SessionListEnhanced
-              v-if="layout.sidePanel === 'sessions'"
-              :sessions="sessions"
-              :current-session-id="currentSessionId"
+            <!-- Documents Panel (文件管理) -->
+            <DocumentList
+              v-if="layout.sidePanel === 'documents'"
+              :documents="sessions"
+              :current-document-id="currentSessionId"
               @select="selectSession"
-              @deleted="handleSessionDeleted"
-              @rename="handleSessionRename"
+              @deleted="handleDocumentDeleted"
+              @rename="handleDocumentRename"
             />
 
             <!-- Chat Panel -->
@@ -345,22 +345,22 @@ function handlePromptTemplateUse(prompt: string) {
             <!-- Tools Panel (placeholder) -->
             <div v-else-if="layout.sidePanel === 'tools'" class="placeholder-panel">
               <span class="material-symbols-outlined" style="font-size: 40px; opacity: 0.3;">build</span>
-              <p class="text-muted">MCP Servers & Skills</p>
-              <p class="text-muted" style="font-size: 0.8rem;">Coming soon</p>
+              <p class="text-muted">MCP 服务器 & 技能</p>
+              <p class="text-muted" style="font-size: 0.8rem;">即将推出</p>
             </div>
 
             <!-- Knowledge Panel (placeholder) -->
             <div v-else-if="layout.sidePanel === 'knowledge'" class="placeholder-panel">
               <span class="material-symbols-outlined" style="font-size: 40px; opacity: 0.3;">library_books</span>
-              <p class="text-muted">Knowledge Base</p>
-              <p class="text-muted" style="font-size: 0.8rem;">Coming soon</p>
+              <p class="text-muted">知识库</p>
+              <p class="text-muted" style="font-size: 0.8rem;">即将推出</p>
             </div>
 
             <!-- Search Panel (placeholder) -->
             <div v-else-if="layout.sidePanel === 'search'" class="placeholder-panel">
               <span class="material-symbols-outlined" style="font-size: 40px; opacity: 0.3;">travel_explore</span>
-              <p class="text-muted">Web Search</p>
-              <p class="text-muted" style="font-size: 0.8rem;">Coming soon</p>
+              <p class="text-muted">网络搜索</p>
+              <p class="text-muted" style="font-size: 0.8rem;">即将推出</p>
             </div>
 
             <!-- Prompts Panel -->
