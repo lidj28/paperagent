@@ -12,6 +12,7 @@ const navItems = [
   { name: 'Agents', icon: 'smart_toy', route: '/agents' },
   { name: 'MCP', icon: 'extension', route: '/mcp' },
   { name: 'Skills', icon: 'psychology', route: '/skills' },
+  { name: 'Knowledge', icon: 'menu_book', route: '/knowledge' },
   { name: 'Scheduler', icon: 'schedule', route: '/scheduler' },
   { name: 'Settings', icon: 'settings', route: '/settings' },
 ]

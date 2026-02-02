@@ -9,7 +9,6 @@ import { testProviderConnection, fetchProviderModels } from '@/services/llm'
 
 const STORAGE_KEY = 'paperagent_llm_providers'
 const ACTIVE_MODEL_KEY = 'paperagent_active_model'
-const MIGRATION_KEY = 'paperagent_providers_migration_v1'
 
 export const useProvidersStore = defineStore('providers', () => {
   // ==================== State ====================
@@ -58,18 +57,6 @@ export const useProvidersStore = defineStore('providers', () => {
       const stored = localStorage.getItem(STORAGE_KEY)
       if (stored) {
         providers.value = JSON.parse(stored)
-
-        // One-time migration: clear default models from built-in providers
-        const migrated = localStorage.getItem(MIGRATION_KEY)
-        if (!migrated) {
-          for (const provider of providers.value) {
-            if (provider.isBuiltIn) {
-              provider.models = []
-            }
-          }
-          localStorage.setItem(MIGRATION_KEY, 'done')
-          persist()
-        }
       }
 
       // Load active model
@@ -78,7 +65,7 @@ export const useProvidersStore = defineStore('providers', () => {
         activeModel.value = JSON.parse(storedActive)
       }
 
-      // Initialize built-in providers if empty
+      // Initialize built-in providers if empty (first run)
       if (providers.value.length === 0) {
         providers.value = BUILT_IN_PROVIDERS.map((config) => ({
           id: crypto.randomUUID(),
@@ -87,8 +74,8 @@ export const useProvidersStore = defineStore('providers', () => {
           apiHost: config.defaultApiHost,
           anthropicApiHost: config.defaultAnthropicApiHost,
           apiKey: '',
-          models: config.defaultModels,
-          enabled: false, // Disabled until configured
+          models: [], // Always start with empty models - user adds them
+          enabled: false,
           isBuiltIn: true,
           capabilities: config.capabilities,
           logo: config.logo,
@@ -326,15 +313,41 @@ export const useProvidersStore = defineStore('providers', () => {
 
   /**
    * Add a custom model to a provider
+   * @throws Error if model with same id or name already exists
    */
   function addCustomModel(providerId: string, model: LLMModel) {
     const provider = providers.value.find((p) => p.id === providerId)
-    if (provider) {
-      model.isCustom = true
-      provider.models.push(model)
-      provider.updatedAt = new Date().toISOString()
-      persist()
+    if (!provider) {
+      throw new Error('Provider not found')
     }
+
+    // Check for duplicate model id
+    if (provider.models.some((m) => m.id === model.id)) {
+      throw new Error(`Model with id "${model.id}" already exists`)
+    }
+
+    // Check for duplicate model name
+    if (provider.models.some((m) => m.name === model.name)) {
+      throw new Error(`Model with name "${model.name}" already exists`)
+    }
+
+    model.isCustom = true
+    provider.models.push(model)
+    provider.updatedAt = new Date().toISOString()
+    persist()
+  }
+
+  /**
+   * Clear all models from built-in providers (reset to empty)
+   */
+  function clearBuiltInProviderModels() {
+    for (const provider of providers.value) {
+      if (provider.isBuiltIn) {
+        provider.models = []
+        provider.updatedAt = new Date().toISOString()
+      }
+    }
+    persist()
   }
 
   /**
@@ -391,5 +404,6 @@ export const useProvidersStore = defineStore('providers', () => {
     refreshModels,
     addCustomModel,
     removeModel,
+    clearBuiltInProviderModels,
   }
 })
