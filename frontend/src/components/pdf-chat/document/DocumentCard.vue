@@ -93,6 +93,10 @@ function handleDelete(e: MouseEvent) {
           <span class="material-symbols-outlined">description</span>
           {{ document.page_count }} 页
         </span>
+        <span v-if="document.message_count > 0" class="meta-item">
+          <span class="material-symbols-outlined">chat</span>
+          {{ document.message_count }} 条对话
+        </span>
         <span class="meta-item">
           <span class="material-symbols-outlined">schedule</span>
           {{ formatDate(document.created_at) }}

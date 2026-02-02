@@ -15,7 +15,9 @@ import MarkdownRenderer from '@/components/chat/MarkdownRenderer.vue'
 import MessageActions from '@/components/chat/message/MessageActions.vue'
 import MessageEditor from '@/components/chat/message/MessageEditor.vue'
 import MessageSearch from '@/components/chat/message/MessageSearch.vue'
+import GlobalSearch from '@/components/chat/GlobalSearch.vue'
 import InputbarTools from '@/components/chat/InputbarTools.vue'
+import ExportDialog from '@/components/chat/ExportDialog.vue'
 import type { Message } from '@/types/message'
 
 const props = defineProps<{
@@ -66,6 +68,16 @@ const editingMessageId = ref<string | null>(null)
 
 // Search state
 const showSearch = ref(false)
+const showGlobalSearch = ref(false)
+
+// Export dialog state
+const showExportDialog = ref(false)
+
+// Clear confirmation dialog state
+const showClearConfirm = ref(false)
+
+// Stats panel state
+const showStatsPanel = ref(false)
 
 // Tool states for InputbarTools
 const webSearchEnabled = ref(false)
@@ -97,6 +109,32 @@ const filteredCommands = computed(() => {
     cmd.name.toLowerCase().includes(filter) ||
     cmd.label.toLowerCase().includes(filter)
   )
+})
+
+// Conversation statistics
+const conversationStats = computed(() => {
+  const msgs = messages.value
+  const userMsgs = msgs.filter(m => m.role === 'user').length
+  const assistantMsgs = msgs.filter(m => m.role === 'assistant').length
+
+  // Calculate session duration
+  let duration = ''
+  if (msgs.length > 0) {
+    const first = new Date(msgs[0].createdAt || Date.now())
+    const last = new Date(msgs[msgs.length - 1].createdAt || Date.now())
+    const diffMs = last.getTime() - first.getTime()
+    if (diffMs < 60000) duration = '< 1 分钟'
+    else if (diffMs < 3600000) duration = `${Math.floor(diffMs / 60000)} 分钟`
+    else if (diffMs < 86400000) duration = `${Math.floor(diffMs / 3600000)} 小时`
+    else duration = `${Math.floor(diffMs / 86400000)} 天`
+  }
+
+  return {
+    total: msgs.length,
+    user: userMsgs,
+    assistant: assistantMsgs,
+    duration
+  }
 })
 
 // Attachments
@@ -359,6 +397,11 @@ async function handleClearMessages() {
   }
 }
 
+async function confirmClearMessages() {
+  showClearConfirm.value = false
+  await handleClearMessages()
+}
+
 // Regenerate last response
 function handleRegenerate() {
   retry()
@@ -419,17 +462,58 @@ function formatUsage(usage: typeof tokenUsage.value): string {
     <div class="chat-header">
       <ModelSelector :compact="true" :show-provider-name="false" />
       <div class="header-right">
-        <span v-if="tokenUsage" class="token-usage" :title="`Prompt: ${tokenUsage.promptTokens}, Completion: ${tokenUsage.completionTokens}`">
-          {{ formatUsage(tokenUsage) }}
-        </span>
+        <button
+          v-if="messages.length > 0"
+          class="stats-btn"
+          :class="{ active: showStatsPanel }"
+          :title="tokenUsage ? `${formatUsage(tokenUsage)} · 点击查看统计` : '对话统计'"
+          @click="showStatsPanel = !showStatsPanel"
+        >
+          <span class="material-symbols-outlined">analytics</span>
+          <span v-if="messages.length > 0" class="stats-badge">{{ messages.length }}</span>
+        </button>
         <button class="header-btn" title="搜索消息" @click="showSearch = !showSearch">
           <span class="material-symbols-outlined">search</span>
         </button>
-        <button class="header-btn" title="清空对话" @click="handleClearMessages">
+        <button class="header-btn" title="全局搜索 (Ctrl+Shift+F)" @click="showGlobalSearch = true">
+          <span class="material-symbols-outlined">manage_search</span>
+        </button>
+        <button class="header-btn" title="导出对话" @click="showExportDialog = true">
+          <span class="material-symbols-outlined">download</span>
+        </button>
+        <button class="header-btn" title="清空对话" @click="showClearConfirm = true">
           <span class="material-symbols-outlined">delete_sweep</span>
         </button>
       </div>
     </div>
+
+    <!-- Stats Panel -->
+    <Transition name="slide-down">
+      <div v-if="showStatsPanel" class="stats-panel">
+        <div class="stats-grid">
+          <div class="stat-item">
+            <span class="stat-value">{{ conversationStats.total }}</span>
+            <span class="stat-label">总消息</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-value">{{ conversationStats.user }}</span>
+            <span class="stat-label">用户</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-value">{{ conversationStats.assistant }}</span>
+            <span class="stat-label">AI</span>
+          </div>
+          <div v-if="conversationStats.duration" class="stat-item">
+            <span class="stat-value">{{ conversationStats.duration }}</span>
+            <span class="stat-label">时长</span>
+          </div>
+        </div>
+        <div v-if="tokenUsage" class="stats-tokens">
+          <span class="material-symbols-outlined">token</span>
+          <span>输入: {{ tokenUsage.promptTokens.toLocaleString() }} · 输出: {{ tokenUsage.completionTokens.toLocaleString() }} · 总计: {{ tokenUsage.totalTokens.toLocaleString() }}</span>
+        </div>
+      </div>
+    </Transition>
 
     <!-- Message Search -->
     <MessageSearch
@@ -639,6 +723,42 @@ function formatUsage(usage: typeof tokenUsage.value): string {
         </div>
       </div>
     </div>
+
+    <!-- Export Dialog -->
+    <ExportDialog
+      v-model:visible="showExportDialog"
+      :messages="messages"
+      :session-title="'PDF Chat Export'"
+    />
+
+    <!-- Global Search -->
+    <GlobalSearch
+      v-if="showGlobalSearch"
+      @close="showGlobalSearch = false"
+      @select-message="(msgId) => { showGlobalSearch = false; scrollToMessage(msgId) }"
+      @select-session="() => { showGlobalSearch = false }"
+    />
+
+    <!-- Clear Confirmation Dialog -->
+    <Teleport to="body">
+      <Transition name="modal">
+        <div v-if="showClearConfirm" class="dialog-overlay" @click.self="showClearConfirm = false">
+          <div class="clear-dialog">
+            <div class="dialog-icon">
+              <span class="material-symbols-outlined">delete_sweep</span>
+            </div>
+            <h3 class="dialog-title">清空对话</h3>
+            <p class="dialog-message">
+              确定要清空所有对话记录吗？此操作无法撤销。
+            </p>
+            <div class="dialog-actions">
+              <button class="btn-cancel" @click="showClearConfirm = false">取消</button>
+              <button class="btn-confirm" @click="confirmClearMessages">清空</button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>
 
@@ -668,12 +788,96 @@ function formatUsage(usage: typeof tokenUsage.value): string {
   gap: 8px;
 }
 
-.token-usage {
+/* Stats button */
+.stats-btn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  background: var(--bg-main);
+  border: none;
+  border-radius: 4px;
+  color: var(--c-text-muted);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.stats-btn:hover {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
+.stats-btn.active {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
+.stats-btn .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.stats-badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+/* Stats panel */
+.stats-panel {
+  padding: 10px 12px;
+  background: var(--bg-panel);
+  border-bottom: var(--border-base);
+}
+
+.stats-grid {
+  display: flex;
+  gap: 16px;
+}
+
+.stat-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.stat-value {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--c-primary);
+}
+
+.stat-label {
+  font-size: 0.65rem;
+  color: var(--c-text-muted);
+}
+
+.stats-tokens {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--c-border);
   font-size: 0.7rem;
   color: var(--c-text-muted);
-  padding: 2px 6px;
-  background: var(--bg-main);
-  border-radius: 4px;
+}
+
+.stats-tokens .material-symbols-outlined {
+  font-size: 14px;
+}
+
+/* Stats panel transition */
+.slide-down-enter-active,
+.slide-down-leave-active {
+  transition: all 0.2s ease;
+}
+
+.slide-down-enter-from,
+.slide-down-leave-to {
+  opacity: 0;
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
 }
 
 .header-btn {
@@ -1139,5 +1343,115 @@ function formatUsage(usage: typeof tokenUsage.value): string {
 /* Input area positioning for command panel */
 .input-area {
   position: relative;
+}
+
+/* Clear Confirmation Dialog */
+.dialog-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.85);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 10001;
+}
+
+.clear-dialog {
+  background: var(--bg-panel, #111822);
+  border: 1px solid var(--c-border, rgba(255, 255, 255, 0.1));
+  border-radius: 12px;
+  padding: 24px;
+  width: 320px;
+  text-align: center;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+}
+
+.dialog-icon {
+  width: 48px;
+  height: 48px;
+  margin: 0 auto 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 179, 71, 0.12);
+  border-radius: 50%;
+}
+
+.dialog-icon .material-symbols-outlined {
+  font-size: 24px;
+  color: var(--c-warning, #ffb347);
+}
+
+.dialog-title {
+  margin: 0 0 8px;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--c-text-main, #e6e6e6);
+}
+
+.dialog-message {
+  margin: 0 0 20px;
+  font-size: 0.85rem;
+  color: var(--c-text-muted, #6b7280);
+  line-height: 1.5;
+}
+
+.dialog-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+}
+
+.btn-cancel,
+.btn-confirm {
+  padding: 8px 20px;
+  border-radius: 6px;
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  border: none;
+  transition: all 0.15s ease;
+}
+
+.btn-cancel {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--c-text-main, #e6e6e6);
+}
+
+.btn-cancel:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.btn-confirm {
+  background: var(--c-warning, #ffb347);
+  color: var(--bg-main, #0a0e14);
+}
+
+.btn-confirm:hover {
+  background: #e6a240;
+}
+
+/* Modal transition */
+.modal-enter-active,
+.modal-leave-active {
+  transition: opacity 0.2s ease;
+}
+
+.modal-enter-active .clear-dialog,
+.modal-leave-active .clear-dialog {
+  transition: transform 0.2s ease;
+}
+
+.modal-enter-from,
+.modal-leave-to {
+  opacity: 0;
+}
+
+.modal-enter-from .clear-dialog {
+  transform: scale(0.9);
+}
+
+.modal-leave-to .clear-dialog {
+  transform: scale(0.95);
 }
 </style>
