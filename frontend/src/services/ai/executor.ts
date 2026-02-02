@@ -30,6 +30,24 @@ export interface AiRequest {
   knowledgeBaseIds?: string[]
   /** Enable web search */
   webSearchEnabled?: boolean
+  /**
+   * Thinking/reasoning options
+   * - For Anthropic: enables extended_thinking with budget_tokens
+   * - For OpenAI o1/o3: sets reasoning_effort level
+   */
+  thinking?: ThinkingOptions
+}
+
+/** Reasoning intensity levels (Cherry-Studio style) */
+export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high' | 'very_high'
+
+export interface ThinkingOptions {
+  /** Whether thinking is enabled */
+  enabled: boolean
+  /** Reasoning intensity level */
+  effort?: ReasoningEffort
+  /** Budget tokens for extended thinking (Anthropic) */
+  budgetTokens?: number
 }
 
 export interface AiMessage {

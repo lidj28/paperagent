@@ -41,7 +41,7 @@ function toggleExpand() {
         :is-streaming="isStreaming && block.status === 'streaming'"
       />
     </div>
-    <span v-if="showCursor" class="streaming-cursor">▊</span>
+    <span v-if="showCursor" class="streaming-cursor"></span>
 
     <!-- Expand/Collapse button for long content -->
     <div v-if="shouldCollapse" class="expand-control">
@@ -82,17 +82,21 @@ function toggleExpand() {
   pointer-events: none;
 }
 
-/* Streaming cursor */
+/* Streaming cursor - minimal typing indicator */
 .streaming-cursor {
   display: inline-block;
-  color: var(--c-primary);
-  animation: blink 1s step-end infinite;
-  margin-left: 2px;
+  width: 1px;
+  height: 1em;
+  background: var(--c-text-muted);
+  opacity: 0.4;
+  margin-left: 1px;
+  vertical-align: text-bottom;
+  animation: cursorFade 1s ease-in-out infinite;
 }
 
-@keyframes blink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0; }
+@keyframes cursorFade {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 0.1; }
 }
 
 /* Expand control */

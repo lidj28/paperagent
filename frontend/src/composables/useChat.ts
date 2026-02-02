@@ -15,7 +15,7 @@ import { useToolsStore } from '@/stores/tools'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import { useProvidersStore } from '@/stores/providers'
 import { getWebSearchService } from '@/services/websearch'
-import { getAiService, type StreamChunk } from '@/services/ai'
+import { getAiService, type StreamChunk, type ReasoningEffort, type ThinkingOptions } from '@/services/ai'
 import type { ChatSession, TokenUsage } from '@/types/message'
 import type { Skill } from '@/types/skill'
 import type { ToolCall } from '@/types/tool'
@@ -61,7 +61,20 @@ export interface SendOptions {
   context?: string
   /** Abort signal */
   signal?: AbortSignal
+  /** Enable web search for this message */
+  webSearch?: boolean
+  /** Knowledge base IDs to use */
+  knowledge?: string[]
+  /**
+   * Thinking/reasoning options
+   * - true: enable with default effort
+   * - ThinkingOptions: enable with specific settings
+   */
+  thinking?: boolean | ThinkingOptions
 }
+
+// Re-export for convenience
+export type { ReasoningEffort, ThinkingOptions }
 
 type ChatEventType =
   | 'message:sent'
@@ -75,6 +88,10 @@ type ChatEventType =
   | 'thinking:end'
   | 'tool:call'
   | 'tool:result'
+  | 'artifact:create'
+  | 'artifact:update'
+  | 'file:generated'
+  | 'code:output'
   | 'error'
 
 type ChatEventHandler = (data: unknown) => void
@@ -278,6 +295,7 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
       knowledgeBaseIds = [],
       context: additionalContext,
       signal,
+      thinking,
     } = sendOptions
 
     // Reset state
@@ -343,7 +361,7 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
     try {
       if (useDirectAi) {
         // Direct AI service mode
-        await sendDirectAi(content, fullContext, streamingMessage.id, skill, mergedSignal)
+        await sendDirectAi(content, fullContext, streamingMessage.id, skill, mergedSignal, thinking)
       } else {
         // Backend API mode
         await sendViaBackend(content, fullContext, streamingMessage.id, skill, mergedSignal)
@@ -379,7 +397,8 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
     context: string,
     messageId: string,
     skill: Skill | null | undefined,
-    signal: AbortSignal
+    signal: AbortSignal,
+    thinking?: boolean | ThinkingOptions
   ): Promise<void> {
     const provider = providersStore.currentProvider
     const model = providersStore.currentModel
@@ -403,6 +422,13 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
       systemMessages.push({ role: 'system', content: context })
     }
 
+    // Normalize thinking options
+    const thinkingOptions = thinking
+      ? typeof thinking === 'boolean'
+        ? { enabled: true, effort: 'medium' as ReasoningEffort }
+        : thinking
+      : undefined
+
     await aiService.stream(
       provider,
       model,
@@ -410,6 +436,7 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
         messages: [...systemMessages, ...conversationMessages],
         temperature: skill?.temperature,
         maxTokens: skill?.maxTokens,
+        thinking: thinkingOptions,
         signal,
       },
       (chunk: StreamChunk) => handleDirectAiChunk(chunk, messageId)
@@ -420,6 +447,12 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
   function handleDirectAiChunk(chunk: StreamChunk, messageId: string): void {
     switch (chunk.type) {
       case 'text':
+        // If transitioning from thinking to text, finish the thinking block
+        if (state.value.isThinking) {
+          state.value.isThinking = false
+          messagesStore.finishThinkingBlock(messageId)
+          emit('thinking:end', {})
+        }
         messagesStore.appendStreamingText(messageId, chunk.content || '')
         emit('stream:chunk', { content: chunk.content })
         break
@@ -592,6 +625,69 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
         tokenUsage.value = event.usage as TokenUsage
         break
 
+      // ==================== New SSE Event Types ====================
+
+      case 'artifact_create':
+        // New artifact created
+        if (event.artifact) {
+          const artifact = event.artifact as {
+            id: string
+            title: string
+            type: string
+            content: string
+            version?: number
+          }
+          messagesStore.addArtifactBlock(messageId, artifact)
+          emit('artifact:create', artifact)
+        }
+        break
+
+      case 'artifact_update':
+        // Artifact content updated
+        if (event.artifact) {
+          const artifact = event.artifact as {
+            id: string
+            content: string
+            version: number
+          }
+          messagesStore.updateArtifactBlock(messageId, artifact.id, artifact.content, artifact.version)
+          emit('artifact:update', artifact)
+        }
+        break
+
+      case 'file_generated':
+        // File generated by code execution or AI
+        if (event.file) {
+          const file = event.file as {
+            id: string
+            filename: string
+            mimeType: string
+            fileSize: number
+            downloadUrl: string
+          }
+          messagesStore.addFileDownloadBlock(messageId, file)
+          emit('file:generated', file)
+        }
+        break
+
+      case 'code_output':
+        // Code execution result
+        if (event.execution) {
+          const execution = event.execution as {
+            id: string
+            language: string
+            code: string
+            stdout?: string
+            stderr?: string
+            exitCode?: number
+            runtimeMs?: number
+            outputFiles?: string[]
+          }
+          messagesStore.addCodeOutputBlock(messageId, execution)
+          emit('code:output', execution)
+        }
+        break
+
       case 'error':
         throw new Error((event.content as string) || 'Stream error')
     }
@@ -620,6 +716,11 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
   }
 
   function retry(): void {
+    // Prevent race condition: check streaming state to block rapid clicks
+    // JavaScript's single-threaded event loop ensures that once send() sets
+    // isStreaming = true, subsequent click handlers will see it and return early
+    if (state.value.isStreaming) return
+
     const lastUserMsg = messages.value
       .filter((m) => m.role === 'user')
       .pop()
@@ -631,8 +732,11 @@ export function useChat(sessionId: Ref<string | null>, options: UseChatOptions =
       if (lastAssistantMsg) {
         messagesStore.deleteMessage(lastAssistantMsg.id)
       }
-      // Resend
-      send(lastUserMsg.content)
+      // Extract content BEFORE deleting (send will recreate the user message)
+      const content = lastUserMsg.content
+      messagesStore.deleteMessage(lastUserMsg.id)
+      // Resend - send() sets isStreaming = true synchronously, blocking further calls
+      send(content)
     }
   }
 

@@ -1,6 +1,6 @@
 /**
  * OpenAI-compatible Provider Adapter
- * Handles OpenAI, DeepSeek, SiliconFlow, and other OpenAI-compatible APIs
+ * Handles OpenAI, DeepSeek, SiliconFlow, Qwen, Doubao, and other OpenAI-compatible APIs
  */
 
 import type { Provider, Model } from '@/types/provider'
@@ -13,6 +13,7 @@ import {
   type AiMessage,
   type StreamChunk,
 } from '../executor'
+import { getOpenAIReasoningParams, isReasoningModel } from '../reasoning'
 
 // ==================== OpenAI Types ====================
 
@@ -51,7 +52,16 @@ interface OpenAIRequest {
   stream?: boolean
   stream_options?: { include_usage: boolean }
   service_tier?: string
+  // Reasoning/thinking parameters - varies by provider
   reasoning_effort?: string
+  reasoning?: { effort?: string; enabled?: boolean }
+  enable_thinking?: boolean
+  thinking_budget?: number
+  thinking?: { type?: string }
+  reasoningEffort?: string
+  extra_body?: Record<string, unknown>
+  // Allow additional dynamic parameters
+  [key: string]: unknown
 }
 
 interface OpenAIResponse {
@@ -85,6 +95,9 @@ interface OpenAIStreamChunk {
     delta: {
       role?: string
       content?: string | null
+      // Reasoning/thinking content (DeepSeek, OpenRouter, etc.)
+      reasoning_content?: string | null
+      reasoning?: string | null
       tool_calls?: Array<{
         index: number
         id?: string
@@ -112,6 +125,23 @@ export class OpenAIAdapter extends AiExecutor {
     private model: Model
   ) {
     super()
+  }
+
+  /**
+   * Get reasoning/thinking parameters for the current provider + model
+   * Delegates to the shared reasoning helper which handles all provider formats
+   */
+  private getReasoningParams(request: AiRequest): Record<string, unknown> {
+    if (!request.thinking?.enabled || request.thinking.effort === 'off') {
+      return {}
+    }
+
+    return getOpenAIReasoningParams(
+      this.model,
+      this.provider,
+      request.thinking.effort,
+      request.maxTokens
+    )
   }
 
   /**
@@ -225,6 +255,20 @@ export class OpenAIAdapter extends AiExecutor {
       openaiRequest.service_tier = this.provider.serviceTier
     }
 
+    // Apply thinking/reasoning parameters (handles all providers: OpenAI, DeepSeek, Qwen, etc.)
+    const reasoningParams = this.getReasoningParams(request)
+    if (Object.keys(reasoningParams).length > 0) {
+      Object.assign(openaiRequest, reasoningParams)
+      // Most reasoning models don't support temperature
+      if ('temperature' in reasoningParams) {
+        delete openaiRequest.temperature
+      }
+
+      if (import.meta.env.DEV) {
+        console.log('[OpenAI] reasoning params:', reasoningParams)
+      }
+    }
+
     const response = await fetch(this.getApiUrl(), {
       method: 'POST',
       headers: this.getHeaders(),
@@ -304,6 +348,19 @@ export class OpenAIAdapter extends AiExecutor {
       openaiRequest.service_tier = this.provider.serviceTier
     }
 
+    // Apply thinking/reasoning parameters (handles all providers: OpenAI, DeepSeek, Qwen, etc.)
+    const reasoningParams = this.getReasoningParams(request)
+    if (Object.keys(reasoningParams).length > 0) {
+      Object.assign(openaiRequest, reasoningParams)
+      if ('temperature' in reasoningParams) {
+        delete openaiRequest.temperature
+      }
+
+      if (import.meta.env.DEV) {
+        console.log('[OpenAI] streaming reasoning params:', reasoningParams)
+      }
+    }
+
     const response = await fetch(this.getApiUrl(), {
       method: 'POST',
       headers: this.getHeaders(),
@@ -335,6 +392,9 @@ export class OpenAIAdapter extends AiExecutor {
       { id: string; name: string; arguments: string }
     >()
 
+    // Track thinking/reasoning content
+    let thinkingContent = ''
+
     try {
       while (true) {
         const { done, value } = await reader.read()
@@ -357,6 +417,13 @@ export class OpenAIAdapter extends AiExecutor {
 
             const choice = chunk.choices[0]
             if (!choice) continue
+
+            // Handle reasoning/thinking content (DeepSeek, OpenRouter, Qwen, etc.)
+            const reasoningText = choice.delta.reasoning_content || choice.delta.reasoning
+            if (reasoningText) {
+              thinkingContent += reasoningText
+              onChunk({ type: 'thinking', content: reasoningText })
+            }
 
             // Handle content delta
             if (choice.delta.content) {

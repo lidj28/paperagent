@@ -2,10 +2,12 @@
 /**
  * Message Block Renderer
  * Dispatches to specific block components based on type
+ * Wrapped with ErrorBoundary for resilience
  */
 import { computed } from 'vue'
 import type { MessageBlock } from '@/types/message'
 import { MessageBlockType } from '@/types/message'
+import ErrorBoundary from '@/components/common/ErrorBoundary.vue'
 import TextBlockVue from './TextBlock.vue'
 import CodeBlockVue from './CodeBlock.vue'
 import ThinkingBlockVue from './ThinkingBlock.vue'
@@ -24,6 +26,10 @@ const props = defineProps<{
   block: MessageBlock
   isStreaming?: boolean
 }>()
+
+function handleBlockError(error: Error, info: string) {
+  console.error(`[BlockRenderer] Error in ${props.block.type} block:`, error, info)
+}
 
 const blockComponent = computed(() => {
   switch (props.block.type) {
@@ -60,9 +66,14 @@ const blockComponent = computed(() => {
 </script>
 
 <template>
-  <component
-    :is="blockComponent"
-    :block="(block as any)"
-    :is-streaming="isStreaming"
-  />
+  <ErrorBoundary
+    :fallback-message="`${block.type} 块渲染失败`"
+    @error="handleBlockError"
+  >
+    <component
+      :is="blockComponent"
+      :block="(block as any)"
+      :is-streaming="isStreaming"
+    />
+  </ErrorBoundary>
 </template>

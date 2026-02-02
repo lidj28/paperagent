@@ -12,6 +12,7 @@ import {
   type AiMessage,
   type StreamChunk,
 } from '../executor'
+import { getAnthropicReasoningParams, isReasoningModel } from '../reasoning'
 
 // ==================== Anthropic Types ====================
 
@@ -21,8 +22,9 @@ interface AnthropicMessage {
 }
 
 interface AnthropicContentBlock {
-  type: 'text' | 'image' | 'tool_use' | 'tool_result'
+  type: 'text' | 'image' | 'tool_use' | 'tool_result' | 'thinking'
   text?: string
+  thinking?: string
   source?: {
     type: 'base64'
     media_type: string
@@ -50,6 +52,10 @@ interface AnthropicRequest {
   max_tokens: number
   temperature?: number
   stream?: boolean
+  thinking?: {
+    type: 'enabled' | 'disabled'
+    budget_tokens?: number
+  }
 }
 
 interface AnthropicResponse {
@@ -72,6 +78,7 @@ interface AnthropicStreamEvent {
   delta?: {
     type: string
     text?: string
+    thinking?: string
     partial_json?: string
   }
   message?: AnthropicResponse
@@ -174,6 +181,39 @@ export class AnthropicAdapter extends AiExecutor {
   }
 
   /**
+   * Get thinking parameters using the shared reasoning helper
+   */
+  private getThinkingParams(request: AiRequest): {
+    thinking?: { type: 'enabled' | 'disabled'; budget_tokens?: number }
+    temperature?: undefined
+    needsBetaHeader: boolean
+  } {
+    const thinkingRequested = request.thinking?.enabled && request.thinking.effort !== 'off'
+    if (!thinkingRequested) {
+      return { needsBetaHeader: false }
+    }
+
+    const params = getAnthropicReasoningParams(
+      this.model,
+      request.thinking?.effort,
+      request.maxTokens
+    )
+
+    return {
+      thinking: params.thinking,
+      temperature: params.temperature,
+      needsBetaHeader: params.needsBetaHeader || false,
+    }
+  }
+
+  /**
+   * Check if the current model supports extended thinking
+   */
+  private supportsThinking(): boolean {
+    return isReasoningModel(this.model.id)
+  }
+
+  /**
    * Build API URL — uses anthropicApiHost if available (dual endpoint)
    * Normalizes URL to ensure proper path construction
    */
@@ -203,16 +243,28 @@ export class AnthropicAdapter extends AiExecutor {
 
   /**
    * Build request headers
+   * @param enableThinking - Whether extended thinking is enabled for this request
    */
-  private getHeaders(): Record<string, string> {
-    return {
+  private getHeaders(enableThinking = false): Record<string, string> {
+    const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'x-api-key': this.provider.apiKey,
       'anthropic-version': '2023-06-01',
       // Required for direct browser access
       'anthropic-dangerous-direct-browser-access': 'true',
-      ...(this.provider.customHeaders || {}),
     }
+
+    // Extended thinking requires the beta header
+    if (enableThinking) {
+      headers['anthropic-beta'] = 'extended-thinking-2025-04-14'
+    }
+
+    // Merge custom headers last so they can override defaults
+    if (this.provider.customHeaders) {
+      Object.assign(headers, this.provider.customHeaders)
+    }
+
+    return headers
   }
 
   /**
@@ -250,22 +302,40 @@ export class AnthropicAdapter extends AiExecutor {
   protected async executeCore(request: AiRequest): Promise<AiResponse> {
     const { system, messages } = this.convertMessages(request.messages)
 
+    const thinkingParams = this.getThinkingParams(request)
+    const thinkingEnabled = !!thinkingParams.thinking
+    const budgetTokens = thinkingParams.thinking?.budget_tokens || 0
+
     const anthropicRequest: AnthropicRequest = {
       model: this.model.id,
       messages,
       system,
-      max_tokens: request.maxTokens || 4096,
-      temperature: request.temperature,
+      max_tokens: thinkingEnabled
+        ? Math.max(request.maxTokens || 16000, budgetTokens + 4096)
+        : (request.maxTokens || 4096),
+      temperature: thinkingEnabled ? undefined : request.temperature,
       stream: false,
+    }
+
+    if (thinkingEnabled) {
+      anthropicRequest.thinking = thinkingParams.thinking
     }
 
     if (request.tools?.length) {
       anthropicRequest.tools = this.convertTools(request.tools)
     }
 
+    if (import.meta.env.DEV) {
+      console.log('[Anthropic] executeCore request:', {
+        model: anthropicRequest.model,
+        thinking: anthropicRequest.thinking,
+        max_tokens: anthropicRequest.max_tokens,
+      })
+    }
+
     const response = await fetch(this.getApiUrl(), {
       method: 'POST',
-      headers: this.getHeaders(),
+      headers: this.getHeaders(thinkingParams.needsBetaHeader),
       body: JSON.stringify(anthropicRequest),
       signal: request.signal,
     })
@@ -326,22 +396,41 @@ export class AnthropicAdapter extends AiExecutor {
   ): Promise<AiResponse> {
     const { system, messages } = this.convertMessages(request.messages)
 
+    const thinkingParams = this.getThinkingParams(request)
+    const thinkingEnabled = !!thinkingParams.thinking
+    const budgetTokens = thinkingParams.thinking?.budget_tokens || 0
+
     const anthropicRequest: AnthropicRequest = {
       model: this.model.id,
       messages,
       system,
-      max_tokens: request.maxTokens || 4096,
-      temperature: request.temperature,
+      max_tokens: thinkingEnabled
+        ? Math.max(request.maxTokens || 16000, budgetTokens + 4096)
+        : (request.maxTokens || 4096),
+      temperature: thinkingEnabled ? undefined : request.temperature,
       stream: true,
+    }
+
+    if (thinkingEnabled) {
+      anthropicRequest.thinking = thinkingParams.thinking
     }
 
     if (request.tools?.length) {
       anthropicRequest.tools = this.convertTools(request.tools)
     }
 
+    if (import.meta.env.DEV) {
+      console.log('[Anthropic] streamCore request:', {
+        model: anthropicRequest.model,
+        thinking: anthropicRequest.thinking,
+        max_tokens: anthropicRequest.max_tokens,
+        url: this.getApiUrl(),
+      })
+    }
+
     const response = await fetch(this.getApiUrl(), {
       method: 'POST',
-      headers: this.getHeaders(),
+      headers: this.getHeaders(thinkingParams.needsBetaHeader),
       body: JSON.stringify(anthropicRequest),
       signal: request.signal,
     })
@@ -358,10 +447,12 @@ export class AnthropicAdapter extends AiExecutor {
     const decoder = new TextDecoder()
     let buffer = ''
     let fullContent = ''
+    let thinkingContent = ''
     let responseId = ''
     let responseModel = ''
     let finishReason = 'stop'
     let usage: AiResponse['usage'] | undefined
+    let isInThinkingBlock = false
 
     // Tool call accumulation
     const toolCallsMap = new Map<number, { id: string; name: string; input: string }>()
@@ -400,7 +491,10 @@ export class AnthropicAdapter extends AiExecutor {
                 break
 
               case 'content_block_start':
-                if (event.content_block?.type === 'tool_use' && event.index !== undefined) {
+                if (event.content_block?.type === 'thinking') {
+                  isInThinkingBlock = true
+                  onChunk({ type: 'thinking', content: '' }) // Signal thinking start
+                } else if (event.content_block?.type === 'tool_use' && event.index !== undefined) {
                   currentToolIndex = event.index
                   toolCallsMap.set(event.index, {
                     id: event.content_block.id || '',
@@ -411,15 +505,23 @@ export class AnthropicAdapter extends AiExecutor {
                 break
 
               case 'content_block_delta':
-                if (event.delta?.type === 'text_delta' && event.delta.text) {
+                if (event.delta?.type === 'thinking_delta' && event.delta.thinking) {
+                  thinkingContent += event.delta.thinking
+                  onChunk({ type: 'thinking', content: event.delta.thinking })
+                } else if (event.delta?.type === 'text_delta' && event.delta.text) {
                   fullContent += event.delta.text
                   onChunk({ type: 'text', content: event.delta.text })
-                }
-                if (event.delta?.type === 'input_json_delta' && event.delta.partial_json) {
+                } else if (event.delta?.type === 'input_json_delta' && event.delta.partial_json) {
                   const tc = toolCallsMap.get(currentToolIndex)
                   if (tc) {
                     tc.input += event.delta.partial_json
                   }
+                }
+                break
+
+              case 'content_block_stop':
+                if (isInThinkingBlock) {
+                  isInThinkingBlock = false
                 }
                 break
 

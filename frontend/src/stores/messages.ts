@@ -9,6 +9,9 @@ import type {
   MessageBlock,
   TextBlock,
   ThinkingBlock,
+  ArtifactBlock,
+  FileDownloadBlock,
+  CodeOutputBlock,
   ChatSession,
   MessageStatus,
   StreamingBlockState,
@@ -23,6 +26,9 @@ import {
   createTextBlock,
   createThinkingBlock,
   createAssistantMessage,
+  createArtifactBlock,
+  createFileDownloadBlock,
+  createCodeOutputBlock,
   exportSession,
 } from '@/types/message'
 
@@ -431,6 +437,87 @@ export const useMessagesStore = defineStore('messages', () => {
     persist()
   }
 
+  // ==================== New Block Types ====================
+
+  function addArtifactBlock(
+    messageId: string,
+    artifact: { id: string; title: string; type: string; content: string; version?: number }
+  ): void {
+    const message = messages.value.get(messageId)
+    if (!message) return
+
+    const block = createArtifactBlock(
+      artifact.id,
+      artifact.title,
+      artifact.content,
+      artifact.type as ArtifactBlock['artifactType']
+    )
+    if (artifact.version) block.version = artifact.version
+    message.blocks.push(block)
+  }
+
+  function updateArtifactBlock(
+    messageId: string,
+    artifactId: string,
+    content: string,
+    version: number
+  ): void {
+    const message = messages.value.get(messageId)
+    if (!message) return
+
+    const block = message.blocks.find(
+      (b) => b.type === MessageBlockType.ARTIFACT && (b as ArtifactBlock).artifactId === artifactId
+    ) as ArtifactBlock | undefined
+
+    if (block) {
+      block.content = content
+      block.version = version
+    }
+  }
+
+  function addFileDownloadBlock(
+    messageId: string,
+    file: { id: string; filename: string; mimeType: string; fileSize: number; downloadUrl: string }
+  ): void {
+    const message = messages.value.get(messageId)
+    if (!message) return
+
+    const block = createFileDownloadBlock(
+      file.id,
+      file.filename,
+      file.mimeType,
+      file.fileSize,
+      file.downloadUrl
+    )
+    message.blocks.push(block)
+  }
+
+  function addCodeOutputBlock(
+    messageId: string,
+    execution: {
+      id: string
+      language: string
+      code: string
+      stdout?: string
+      stderr?: string
+      exitCode?: number
+      runtimeMs?: number
+      outputFiles?: string[]
+    }
+  ): void {
+    const message = messages.value.get(messageId)
+    if (!message) return
+
+    const block = createCodeOutputBlock(execution.id, execution.language, execution.code)
+    block.stdout = execution.stdout
+    block.stderr = execution.stderr
+    block.exitCode = execution.exitCode
+    block.runtimeMs = execution.runtimeMs
+    block.outputFiles = execution.outputFiles
+    block.status = 'complete'
+    message.blocks.push(block)
+  }
+
   // ==================== Search ====================
 
   function searchMessages(query: MessageSearchQuery): MessageSearchResult[] {
@@ -687,6 +774,12 @@ export const useMessagesStore = defineStore('messages', () => {
     resumeStreaming,
     finishStreaming,
     abortStreaming,
+
+    // New block types
+    addArtifactBlock,
+    updateArtifactBlock,
+    addFileDownloadBlock,
+    addCodeOutputBlock,
 
     // Search
     searchMessages,

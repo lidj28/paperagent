@@ -67,6 +67,7 @@ renderer.code = function (code: string, infostring?: string): string {
           <span class="material-symbols-outlined">schema</span>
           Mermaid
         </span>
+        <span class="diagram-zoom-hint">拖拽移动 | Ctrl+滚轮缩放 | 双击重置</span>
         <div class="diagram-actions">
           <button class="diagram-btn copy-diagram-btn" data-code="${escapeAttr(code)}" title="复制源码">
             <span class="material-symbols-outlined">content_copy</span>
@@ -92,6 +93,7 @@ renderer.code = function (code: string, infostring?: string): string {
           <span class="material-symbols-outlined">account_tree</span>
           PlantUML
         </span>
+        <span class="diagram-zoom-hint">拖拽移动 | Ctrl+滚轮缩放 | 双击重置</span>
         <div class="diagram-actions">
           <button class="diagram-btn copy-diagram-btn" data-code="${escapeAttr(code)}" title="复制源码">
             <span class="material-symbols-outlined">content_copy</span>
@@ -603,22 +605,65 @@ async function initMermaid() {
 // ==================== PlantUML ====================
 
 /**
- * Encode PlantUML code for use with plantuml.com API
- * Uses the PlantUML text encoding format (deflate + custom base64)
+ * PlantUML encoding helper functions
+ * Based on https://plantuml.com/zh/code-javascript-synchronous
  */
-function encodePlantUML(uml: string): string {
+function encode6bit(b: number): string {
+  if (b < 10) return String.fromCharCode(48 + b)
+  b -= 10
+  if (b < 26) return String.fromCharCode(65 + b)
+  b -= 26
+  if (b < 26) return String.fromCharCode(97 + b)
+  b -= 26
+  if (b === 0) return '-'
+  if (b === 1) return '_'
+  return '?'
+}
+
+function append3bytes(b1: number, b2: number, b3: number): string {
+  const c1 = b1 >> 2
+  const c2 = ((b1 & 0x3) << 4) | (b2 >> 4)
+  const c3 = ((b2 & 0xf) << 2) | (b3 >> 6)
+  const c4 = b3 & 0x3f
+  return encode6bit(c1 & 0x3f) + encode6bit(c2 & 0x3f) + encode6bit(c3 & 0x3f) + encode6bit(c4 & 0x3f)
+}
+
+function encode64(data: Uint8Array): string {
+  let r = ''
+  for (let i = 0; i < data.length; i += 3) {
+    if (i + 2 === data.length) {
+      r += append3bytes(data[i], data[i + 1], 0)
+    } else if (i + 1 === data.length) {
+      r += append3bytes(data[i], 0, 0)
+    } else {
+      r += append3bytes(data[i], data[i + 1], data[i + 2])
+    }
+  }
+  return r
+}
+
+/**
+ * Encode PlantUML code for use with plantuml.com API
+ * Uses deflate compression + PlantUML's custom base64 encoding
+ */
+async function encodePlantUML(uml: string): Promise<string> {
   // Convert to UTF-8 bytes
   const encoder = new TextEncoder()
   const data = encoder.encode(uml)
 
-  // Deflate compress using pako (dynamically imported)
-  // For now, use a simpler hex encoding that works with the API
-  // PlantUML server accepts ~h prefix for hex encoded
-  const hexEncoded = Array.from(data)
-    .map(b => b.toString(16).padStart(2, '0'))
-    .join('')
-
-  return '~h' + hexEncoded
+  // Try to use pako for deflate compression
+  try {
+    const pako = await import('pako')
+    const compressed = pako.deflateRaw(data)
+    return encode64(compressed)
+  } catch {
+    // Fallback: use hex encoding if pako not available
+    console.warn('pako not available, using hex encoding for PlantUML')
+    const hexEncoded = Array.from(data)
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('')
+    return '~h' + hexEncoded
+  }
 }
 
 // Cache for rendered PlantUML diagrams (content hash -> SVG)
@@ -645,20 +690,180 @@ function injectPlantUMLTheme(code: string, theme: 'dark' | 'light'): string {
     return code // Use default light theme
   }
 
-  // Dark theme skinparams
+  // Comprehensive dark theme skinparams with high contrast
+  // Using brighter colors for better readability
   const darkTheme = `
 skinparam backgroundColor #1e1e2e
-skinparam defaultFontColor #cdd6f4
-skinparam arrowColor #89b4fa
+skinparam defaultFontColor #ffffff
+skinparam defaultFontSize 14
+skinparam defaultFontName "Segoe UI, Arial, sans-serif"
+skinparam shadowing false
+skinparam roundCorner 8
+skinparam wrapWidth 200
+
+' Global arrow and line settings
+skinparam arrowColor #89dceb
+skinparam arrowFontColor #ffffff
+skinparam arrowFontSize 12
+skinparam stereotypeFontColor #f5c2e7
+
+' Actor (stick figure)
 skinparam actorBorderColor #89b4fa
+skinparam actorBackgroundColor #45475a
+skinparam actorFontColor #ffffff
+skinparam actorFontSize 14
+
+' Participant (sequence diagram boxes)
 skinparam participantBorderColor #89b4fa
-skinparam participantBackgroundColor #313244
-skinparam actorBackgroundColor #313244
+skinparam participantBackgroundColor #45475a
+skinparam participantFontColor #ffffff
+skinparam participantFontSize 14
+skinparam participantPadding 10
+
+' Sequence diagram specific
+skinparam sequenceArrowColor #89dceb
+skinparam sequenceArrowFontColor #ffffff
+skinparam sequenceLifeLineBorderColor #6c7086
+skinparam sequenceLifeLineBackgroundColor #313244
+skinparam sequenceDividerBackgroundColor #45475a
+skinparam sequenceDividerFontColor #ffffff
+skinparam sequenceGroupBackgroundColor #313244
+skinparam sequenceGroupBorderColor #6c7086
+skinparam sequenceGroupFontColor #ffffff
+skinparam sequenceGroupHeaderFontColor #f9e2af
+skinparam sequenceBoxBackgroundColor #313244
+skinparam sequenceBoxBorderColor #6c7086
+skinparam sequenceBoxFontColor #ffffff
+skinparam sequenceMessageAlign center
+skinparam sequenceParticipant underline
+
+' Note styling
 skinparam noteBorderColor #f5c2e7
 skinparam noteBackgroundColor #45475a
+skinparam noteFontColor #ffffff
+skinparam noteFontSize 12
+
+' Class diagram
 skinparam classBorderColor #89b4fa
-skinparam classBackgroundColor #313244
-skinparam sequenceLifeLineBorderColor #585b70
+skinparam classBackgroundColor #45475a
+skinparam classFontColor #ffffff
+skinparam classAttributeFontColor #f5f5f5
+skinparam classAttributeFontSize 12
+skinparam classStereotypeFontColor #f5c2e7
+
+' Package
+skinparam packageBorderColor #6c7086
+skinparam packageBackgroundColor #1e1e2e
+skinparam packageFontColor #ffffff
+skinparam packageTitleFontColor #f9e2af
+
+' Object
+skinparam objectBorderColor #89b4fa
+skinparam objectBackgroundColor #45475a
+skinparam objectFontColor #ffffff
+skinparam objectAttributeFontColor #f5f5f5
+
+' State diagram
+skinparam stateBorderColor #89b4fa
+skinparam stateBackgroundColor #45475a
+skinparam stateFontColor #ffffff
+skinparam stateArrowColor #89dceb
+skinparam stateArrowFontColor #ffffff
+skinparam stateStartColor #a6e3a1
+skinparam stateEndColor #f38ba8
+skinparam stateAttributeFontColor #f5f5f5
+
+' Component diagram
+skinparam componentBorderColor #89b4fa
+skinparam componentBackgroundColor #45475a
+skinparam componentFontColor #ffffff
+skinparam componentStyle rectangle
+
+' Interface
+skinparam interfaceBorderColor #89b4fa
+skinparam interfaceBackgroundColor #45475a
+skinparam interfaceFontColor #ffffff
+
+' Database
+skinparam databaseBorderColor #89b4fa
+skinparam databaseBackgroundColor #45475a
+skinparam databaseFontColor #ffffff
+
+' Storage, Cloud, Queue
+skinparam storageBorderColor #89b4fa
+skinparam storageBackgroundColor #45475a
+skinparam storageFontColor #ffffff
+skinparam cloudBorderColor #89b4fa
+skinparam cloudBackgroundColor #45475a
+skinparam cloudFontColor #ffffff
+skinparam queueBorderColor #89b4fa
+skinparam queueBackgroundColor #45475a
+skinparam queueFontColor #ffffff
+
+' Rectangle, Card, Frame
+skinparam rectangleBorderColor #6c7086
+skinparam rectangleBackgroundColor #45475a
+skinparam rectangleFontColor #ffffff
+skinparam cardBorderColor #6c7086
+skinparam cardBackgroundColor #45475a
+skinparam cardFontColor #ffffff
+skinparam frameBorderColor #6c7086
+skinparam frameBackgroundColor #1e1e2e
+skinparam frameFontColor #ffffff
+
+' Activity diagram
+skinparam activityBorderColor #89b4fa
+skinparam activityBackgroundColor #45475a
+skinparam activityFontColor #ffffff
+skinparam activityDiamondBorderColor #f9e2af
+skinparam activityDiamondBackgroundColor #45475a
+skinparam activityDiamondFontColor #ffffff
+skinparam activityBarColor #89b4fa
+skinparam activityStartColor #a6e3a1
+skinparam activityEndColor #f38ba8
+skinparam activityArrowColor #89dceb
+skinparam activityArrowFontColor #ffffff
+
+' Use case diagram
+skinparam usecaseBorderColor #89b4fa
+skinparam usecaseBackgroundColor #45475a
+skinparam usecaseFontColor #ffffff
+skinparam usecaseArrowColor #89dceb
+
+' Entity (ER diagram)
+skinparam entityBorderColor #89b4fa
+skinparam entityBackgroundColor #45475a
+skinparam entityFontColor #ffffff
+
+' Boundary, Control, Collections
+skinparam boundaryBorderColor #89b4fa
+skinparam boundaryBackgroundColor #45475a
+skinparam boundaryFontColor #ffffff
+skinparam controlBorderColor #89b4fa
+skinparam controlBackgroundColor #45475a
+skinparam controlFontColor #ffffff
+skinparam collectionsBorderColor #89b4fa
+skinparam collectionsBackgroundColor #45475a
+skinparam collectionsFontColor #ffffff
+
+' Legend, Title, Header, Footer
+skinparam legendBackgroundColor #45475a
+skinparam legendBorderColor #6c7086
+skinparam legendFontColor #ffffff
+skinparam titleFontColor #ffffff
+skinparam titleFontSize 16
+skinparam headerFontColor #bac2de
+skinparam footerFontColor #bac2de
+
+' Swimlane
+skinparam swimlaneBorderColor #6c7086
+skinparam swimlaneTitleBackgroundColor #313244
+skinparam swimlaneTitleFontColor #ffffff
+
+' Partition
+skinparam partitionBorderColor #6c7086
+skinparam partitionBackgroundColor #1e1e2e
+skinparam partitionFontColor #ffffff
 `
 
   // Insert after @startuml
@@ -670,7 +875,67 @@ skinparam sequenceLifeLineBorderColor #585b70
 }
 
 /**
+ * Retry a single PlantUML diagram render
+ */
+async function retryPlantUML(el: Element) {
+  el.classList.remove('rendered')
+  el.innerHTML = `<div class="plantuml-loading">
+    <span class="material-symbols-outlined spinning">sync</span>
+    <span>Retrying...</span>
+  </div>`
+
+  const code = el.getAttribute('data-plantuml')
+  if (!code) return
+
+  const isDark = getCurrentTheme() === 'dark'
+  const themedCode = injectPlantUMLTheme(code, isDark ? 'dark' : 'light')
+  const cacheKey = simpleHash(themedCode + (isDark ? '-dark' : '-light'))
+
+  // Clear cache for this diagram
+  plantumlCache.delete(cacheKey)
+
+  try {
+    const encoded = await encodePlantUML(themedCode)
+    const response = await fetch(`https://www.plantuml.com/plantuml/svg/${encoded}`)
+
+    if (!response.ok) {
+      throw new Error(`PlantUML server error: ${response.status}`)
+    }
+
+    const svg = await response.text()
+
+    if (!svg.includes('<svg') && !svg.includes('<?xml')) {
+      throw new Error('Invalid SVG response')
+    }
+
+    plantumlCache.set(cacheKey, svg)
+    el.innerHTML = svg
+    el.classList.add('rendered')
+  } catch (e) {
+    showPlantUMLError(el, String(e))
+  }
+}
+
+/**
+ * Show PlantUML error with retry button
+ */
+function showPlantUMLError(el: Element, errorMsg: string) {
+  const uniqueId = `plantuml-retry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  el.innerHTML = `<div class="plantuml-error">
+    <span class="material-symbols-outlined">error</span>
+    <span>PlantUML render failed: ${escapeHtml(errorMsg)}</span>
+    <button class="plantuml-retry-btn" data-retry-id="${uniqueId}" title="Retry">
+      <span class="material-symbols-outlined">refresh</span>
+      Retry
+    </button>
+  </div>`
+  el.classList.add('rendered')
+  el.setAttribute('data-retry-id', uniqueId)
+}
+
+/**
  * Render PlantUML diagrams using plantuml.com public API
+ * Includes automatic retry with exponential backoff
  */
 async function initPlantUML() {
   if (!containerRef.value) return
@@ -679,6 +944,8 @@ async function initPlantUML() {
   if (plantumlElements.length === 0) return
 
   const isDark = getCurrentTheme() === 'dark'
+  const MAX_RETRIES = 2
+  const RETRY_DELAY = 1000
 
   for (const el of plantumlElements) {
     const code = el.getAttribute('data-plantuml')
@@ -697,36 +964,46 @@ async function initPlantUML() {
       continue
     }
 
-    try {
-      // Encode the PlantUML code with theme applied
-      const encoded = encodePlantUML(themedCode)
+    let lastError: string = ''
+    let success = false
 
-      // Fetch SVG from plantuml.com
-      const response = await fetch(`https://www.plantuml.com/plantuml/svg/${encoded}`)
+    // Automatic retry loop
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      try {
+        if (attempt > 0) {
+          // Wait before retry with exponential backoff
+          await new Promise(r => setTimeout(r, RETRY_DELAY * attempt))
+        }
 
-      if (!response.ok) {
-        throw new Error(`PlantUML server error: ${response.status}`)
+        const encoded = await encodePlantUML(themedCode)
+        const response = await fetch(`https://www.plantuml.com/plantuml/svg/${encoded}`)
+
+        if (!response.ok) {
+          throw new Error(`Server error: ${response.status}`)
+        }
+
+        const svg = await response.text()
+
+        if (!svg.includes('<svg') && !svg.includes('<?xml')) {
+          throw new Error('Invalid SVG response')
+        }
+
+        // Success - cache and display
+        plantumlCache.set(cacheKey, svg)
+        el.innerHTML = svg
+        el.classList.add('rendered')
+        success = true
+        break
+
+      } catch (e) {
+        lastError = String(e)
+        console.warn(`PlantUML render attempt ${attempt + 1}/${MAX_RETRIES + 1} failed:`, e)
       }
+    }
 
-      const svg = await response.text()
-
-      // Validate that we got an SVG
-      if (!svg.includes('<svg') && !svg.includes('<?xml')) {
-        throw new Error('Invalid SVG response from PlantUML server')
-      }
-
-      // Cache and display
-      plantumlCache.set(cacheKey, svg)
-      el.innerHTML = svg
-      el.classList.add('rendered')
-
-    } catch (e) {
-      console.warn('PlantUML render error:', e)
-      el.innerHTML = `<div class="plantuml-error">
-        <span class="material-symbols-outlined">error</span>
-        <span>PlantUML render failed: ${escapeHtml(String(e))}</span>
-      </div>`
-      el.classList.add('rendered')
+    // All retries failed - show error with retry button
+    if (!success) {
+      showPlantUMLError(el, lastError)
     }
   }
 }
@@ -738,8 +1015,26 @@ watch(
   () => renderedContent.value,
   async () => {
     await nextTick()
+    if (props.isStreaming) {
+      // During streaming: skip diagram rendering entirely to avoid flickering.
+      // Diagrams will be rendered once streaming completes.
+      return
+    }
+    // Not streaming: render diagrams immediately
     initMermaid()
     initPlantUML()
+  }
+)
+
+// When streaming ends, render all pending diagrams
+watch(
+  () => props.isStreaming,
+  async (streaming, wasStreaming) => {
+    if (wasStreaming && !streaming) {
+      await nextTick()
+      initMermaid()
+      initPlantUML()
+    }
   }
 )
 
@@ -748,6 +1043,171 @@ onMounted(() => {
     initMermaid()
     initPlantUML()
   })
+
+  // Ctrl+Wheel zoom for diagram content
+  if (containerRef.value) {
+    containerRef.value.addEventListener('wheel', (e) => {
+      // Only handle if Ctrl is pressed and target is inside diagram-content
+      if (!e.ctrlKey) return
+
+      const target = e.target as HTMLElement
+      const diagramContent = target.closest('.diagram-content') as HTMLElement
+      if (!diagramContent) return
+
+      e.preventDefault()
+
+      // Get current scale from transform or default to 1
+      const currentTransform = diagramContent.style.transform
+      const scaleMatch = currentTransform.match(/scale\(([^)]+)\)/)
+      let currentScale = scaleMatch ? parseFloat(scaleMatch[1]) : 1
+
+      // Zoom in/out based on scroll direction
+      const delta = e.deltaY > 0 ? -0.1 : 0.1
+      let newScale = currentScale + delta
+
+      // Clamp scale between 0.3 and 3
+      newScale = Math.max(0.3, Math.min(3, newScale))
+
+      // Apply new scale
+      diagramContent.style.transform = `scale(${newScale})`
+      diagramContent.style.transformOrigin = 'center center'
+
+      // Show zoom indicator
+      let indicator = diagramContent.querySelector('.zoom-indicator') as HTMLElement
+      if (!indicator) {
+        indicator = document.createElement('div')
+        indicator.className = 'zoom-indicator'
+        diagramContent.appendChild(indicator)
+      }
+      indicator.textContent = `${Math.round(newScale * 100)}%`
+      indicator.classList.add('visible')
+
+      // Hide indicator after delay
+      clearTimeout((diagramContent as any)._zoomTimeout)
+      ;(diagramContent as any)._zoomTimeout = setTimeout(() => {
+        indicator.classList.remove('visible')
+      }, 1000)
+    }, { passive: false })
+
+    // Double-click to reset zoom and position
+    containerRef.value.addEventListener('dblclick', (e) => {
+      const target = e.target as HTMLElement
+      const diagramContent = target.closest('.diagram-content') as HTMLElement
+      if (!diagramContent) return
+
+      // Reset scale and position
+      diagramContent.style.transform = ''
+      const svgEl = diagramContent.querySelector('svg') as SVGElement
+      if (svgEl) {
+        svgEl.style.transform = ''
+      }
+
+      // Show reset indicator
+      let indicator = diagramContent.querySelector('.zoom-indicator') as HTMLElement
+      if (!indicator) {
+        indicator = document.createElement('div')
+        indicator.className = 'zoom-indicator'
+        diagramContent.appendChild(indicator)
+      }
+      indicator.textContent = '100%'
+      indicator.classList.add('visible')
+
+      clearTimeout((diagramContent as any)._zoomTimeout)
+      ;(diagramContent as any)._zoomTimeout = setTimeout(() => {
+        indicator.classList.remove('visible')
+      }, 1000)
+    })
+
+    // Drag to pan diagram content
+    let isDragging = false
+    let dragStartX = 0
+    let dragStartY = 0
+    let currentX = 0
+    let currentY = 0
+    let activeDiagram: HTMLElement | null = null
+
+    containerRef.value.addEventListener('mousedown', (e) => {
+      const target = e.target as HTMLElement
+      const diagramContent = target.closest('.diagram-content') as HTMLElement
+      if (!diagramContent) return
+
+      // Only start drag if clicking directly on the diagram area (not buttons)
+      if (target.closest('button') || target.closest('.zoom-indicator')) return
+
+      isDragging = true
+      activeDiagram = diagramContent
+      dragStartX = e.clientX
+      dragStartY = e.clientY
+
+      // Get current translation
+      const svgEl = diagramContent.querySelector('svg') as SVGElement
+      if (svgEl) {
+        const transform = svgEl.style.transform
+        const translateMatch = transform.match(/translate\(([^,]+)px,\s*([^)]+)px\)/)
+        if (translateMatch) {
+          currentX = parseFloat(translateMatch[1])
+          currentY = parseFloat(translateMatch[2])
+        } else {
+          currentX = 0
+          currentY = 0
+        }
+      }
+
+      diagramContent.style.cursor = 'grabbing'
+      e.preventDefault()
+    })
+
+    document.addEventListener('mousemove', (e) => {
+      if (!isDragging || !activeDiagram) return
+
+      const dx = e.clientX - dragStartX
+      const dy = e.clientY - dragStartY
+
+      const svgEl = activeDiagram.querySelector('svg') as SVGElement
+      if (svgEl) {
+        const newX = currentX + dx
+        const newY = currentY + dy
+        svgEl.style.transform = `translate(${newX}px, ${newY}px)`
+      }
+    })
+
+    document.addEventListener('mouseup', () => {
+      if (isDragging && activeDiagram) {
+        activeDiagram.style.cursor = ''
+        // Update stored position
+        const svgEl = activeDiagram.querySelector('svg') as SVGElement
+        if (svgEl) {
+          const transform = svgEl.style.transform
+          const translateMatch = transform.match(/translate\(([^,]+)px,\s*([^)]+)px\)/)
+          if (translateMatch) {
+            currentX = parseFloat(translateMatch[1])
+            currentY = parseFloat(translateMatch[2])
+          }
+        }
+      }
+      isDragging = false
+      activeDiagram = null
+    })
+  }
+
+  // Event delegation for PlantUML retry button clicks
+  if (containerRef.value) {
+    containerRef.value.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement
+      const retryBtn = target.closest('.plantuml-retry-btn')
+      if (retryBtn) {
+        e.preventDefault()
+        e.stopPropagation()
+        const retryId = retryBtn.getAttribute('data-retry-id')
+        if (retryId) {
+          const plantumlEl = containerRef.value?.querySelector(`[data-retry-id="${retryId}"]`)
+          if (plantumlEl) {
+            retryPlantUML(plantumlEl)
+          }
+        }
+      }
+    })
+  }
 
   // Watch for theme changes to re-render diagrams
   themeObserver = new MutationObserver((mutations) => {
@@ -1891,6 +2351,75 @@ function createDiagramModal(svgHtml: string, sourceCode: string, diagramType: st
   modal.appendChild(toast)
   document.body.appendChild(modal)
 
+  // Add zoom and pan functionality to preview pane
+  let modalScale = 1
+  let modalTranslateX = 0
+  let modalTranslateY = 0
+  let modalIsDragging = false
+  let modalDragStartX = 0
+  let modalDragStartY = 0
+
+  const svgContainer = previewPaneContent.querySelector('svg') as SVGElement
+  if (svgContainer) {
+    // Add hint text
+    const hint = document.createElement('div')
+    hint.className = 'modal-zoom-hint'
+    hint.textContent = '拖拽移动 | Ctrl+滚轮缩放 | 双击重置'
+    previewPaneHeader.appendChild(hint)
+
+    // Ctrl+Wheel zoom
+    previewPaneContent.addEventListener('wheel', (e) => {
+      if (!e.ctrlKey) return
+      e.preventDefault()
+
+      const delta = e.deltaY > 0 ? -0.1 : 0.1
+      modalScale = Math.max(0.2, Math.min(5, modalScale + delta))
+      svgContainer.style.transform = `translate(${modalTranslateX}px, ${modalTranslateY}px) scale(${modalScale})`
+
+      // Show zoom indicator
+      showToast(`${Math.round(modalScale * 100)}%`)
+    }, { passive: false })
+
+    // Double-click reset
+    previewPaneContent.addEventListener('dblclick', () => {
+      modalScale = 1
+      modalTranslateX = 0
+      modalTranslateY = 0
+      svgContainer.style.transform = ''
+      showToast('100%')
+    })
+
+    // Drag to pan
+    previewPaneContent.addEventListener('mousedown', (e) => {
+      if ((e.target as HTMLElement).closest('button')) return
+      modalIsDragging = true
+      modalDragStartX = e.clientX - modalTranslateX
+      modalDragStartY = e.clientY - modalTranslateY
+      previewPaneContent.style.cursor = 'grabbing'
+      e.preventDefault()
+    })
+
+    previewPaneContent.addEventListener('mousemove', (e) => {
+      if (!modalIsDragging) return
+      modalTranslateX = e.clientX - modalDragStartX
+      modalTranslateY = e.clientY - modalDragStartY
+      svgContainer.style.transform = `translate(${modalTranslateX}px, ${modalTranslateY}px) scale(${modalScale})`
+    })
+
+    previewPaneContent.addEventListener('mouseup', () => {
+      modalIsDragging = false
+      previewPaneContent.style.cursor = 'grab'
+    })
+
+    previewPaneContent.addEventListener('mouseleave', () => {
+      modalIsDragging = false
+      previewPaneContent.style.cursor = 'grab'
+    })
+
+    previewPaneContent.style.cursor = 'grab'
+    previewPaneContent.style.overflow = 'hidden'
+  }
+
   // View mode switching
   function setViewMode(mode: string) {
     const tabs = tabGroup.querySelectorAll('.modal-tab-btn')
@@ -2548,6 +3077,14 @@ function handleClick(e: MouseEvent) {
   font-size: 18px;
 }
 
+.markdown-renderer :deep(.diagram-zoom-hint) {
+  font-size: 0.7rem;
+  color: var(--c-text-muted);
+  opacity: 0.7;
+  margin-left: auto;
+  margin-right: 12px;
+}
+
 .markdown-renderer :deep(.diagram-actions) {
   display: flex;
   gap: 4px;
@@ -2583,10 +3120,46 @@ function handleClick(e: MouseEvent) {
   justify-content: center;
   align-items: center;
   min-height: 80px;
-  overflow-x: auto;
+  overflow: hidden;
   /* Dark theme default: slightly lighter background for contrast */
   background: rgba(255, 255, 255, 0.03);
   border-radius: 0 0 8px 8px;
+  /* Support Ctrl+Wheel zoom */
+  transition: transform 0.1s ease-out;
+  position: relative;
+  cursor: grab;
+  user-select: none;
+}
+
+.markdown-renderer :deep(.diagram-content:active) {
+  cursor: grabbing;
+}
+
+.markdown-renderer :deep(.diagram-content svg) {
+  max-width: none;
+  height: auto;
+  transition: transform 0.05s ease-out;
+}
+
+/* Zoom indicator */
+.markdown-renderer :deep(.zoom-indicator) {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  background: var(--bg-card, rgba(0, 0, 0, 0.7));
+  color: var(--c-text-main, #fff);
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: 'Fira Code', monospace;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  pointer-events: none;
+  z-index: 10;
+}
+
+.markdown-renderer :deep(.zoom-indicator.visible) {
+  opacity: 1;
 }
 
 .markdown-renderer :deep(.diagram-content svg) {
@@ -2651,10 +3224,36 @@ function handleClick(e: MouseEvent) {
   font-family: monospace;
   font-size: 0.85em;
   padding: 1em;
+  flex-wrap: wrap;
 }
 
 .markdown-renderer :deep(.plantuml-error .material-symbols-outlined) {
   font-size: 20px;
+}
+
+.markdown-renderer :deep(.plantuml-retry-btn) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 12px;
+  margin-left: auto;
+  background: var(--c-primary);
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  font-size: 0.85em;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.markdown-renderer :deep(.plantuml-retry-btn:hover) {
+  background: var(--c-primary-hover, var(--c-primary));
+  transform: translateY(-1px);
+}
+
+.markdown-renderer :deep(.plantuml-retry-btn .material-symbols-outlined) {
+  font-size: 16px;
+  color: inherit;
 }
 
 /* JSON Tree */
@@ -2990,16 +3589,5 @@ function handleClick(e: MouseEvent) {
   background: rgba(0, 0, 0, 0.02);
 }
 
-/* Streaming cursor */
-.markdown-renderer.streaming::after {
-  content: '▊';
-  color: var(--c-primary);
-  animation: blink 1s step-end infinite;
-  margin-left: 2px;
-}
-
-@keyframes blink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0; }
-}
+/* Streaming cursor removed - TextBlock.vue handles the cursor */
 </style>

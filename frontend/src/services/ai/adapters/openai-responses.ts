@@ -17,7 +17,9 @@ import {
   type AiResponse,
   type AiMessage,
   type StreamChunk,
+  type ReasoningEffort,
 } from '../executor'
+import { isReasoningModel } from '../reasoning'
 
 // ==================== OpenAI Responses Types ====================
 
@@ -51,6 +53,9 @@ interface OpenAIResponsesRequest {
   max_output_tokens?: number
   stream?: boolean
   service_tier?: string
+  reasoning?: {
+    effort?: 'low' | 'medium' | 'high'
+  }
 }
 
 interface OpenAIResponsesResponse {
@@ -97,6 +102,26 @@ export class OpenAIResponsesAdapter extends AiExecutor {
   /**
    * Convert internal messages to Responses API format
    */
+  /**
+   * Map reasoning effort to OpenAI Responses API reasoning.effort parameter
+   * Uses the same effort levels as the shared reasoning helper
+   */
+  private mapReasoningEffort(effort?: ReasoningEffort): 'low' | 'medium' | 'high' | undefined {
+    // Only apply reasoning for models that support it
+    if (!isReasoningModel(this.model.id)) {
+      return undefined
+    }
+
+    switch (effort) {
+      case 'off': return undefined
+      case 'low': return 'low'
+      case 'medium': return 'medium'
+      case 'high': return 'high'
+      case 'very_high': return 'high' // OpenAI Responses API max is 'high'
+      default: return 'medium'
+    }
+  }
+
   private convertMessages(messages: AiMessage[]): OpenAIResponsesMessage[] {
     return messages.map((msg) => {
       // Map system role to developer for Responses API compatibility
@@ -203,6 +228,20 @@ export class OpenAIResponsesAdapter extends AiExecutor {
       responsesRequest.service_tier = this.provider.serviceTier
     }
 
+    // Apply reasoning effort for o1/o3/gpt-5+ models
+    if (request.thinking?.enabled && request.thinking.effort !== 'off') {
+      const reasoningEffort = this.mapReasoningEffort(request.thinking.effort)
+      if (reasoningEffort) {
+        responsesRequest.reasoning = { effort: reasoningEffort }
+        // o1/o3 models don't support temperature when using reasoning
+        delete responsesRequest.temperature
+
+        if (import.meta.env.DEV) {
+          console.log('[OpenAI Responses] reasoning params:', { effort: reasoningEffort })
+        }
+      }
+    }
+
     const response = await fetch(this.getApiUrl(), {
       method: 'POST',
       headers: this.getHeaders(),
@@ -276,6 +315,20 @@ export class OpenAIResponsesAdapter extends AiExecutor {
       responsesRequest.service_tier = this.provider.serviceTier
     }
 
+    // Apply reasoning effort for o1/o3/gpt-5+ models
+    if (request.thinking?.enabled && request.thinking.effort !== 'off') {
+      const reasoningEffort = this.mapReasoningEffort(request.thinking.effort)
+      if (reasoningEffort) {
+        responsesRequest.reasoning = { effort: reasoningEffort }
+        // o1/o3 models don't support temperature when using reasoning
+        delete responsesRequest.temperature
+
+        if (import.meta.env.DEV) {
+          console.log('[OpenAI Responses] streaming reasoning params:', { effort: reasoningEffort })
+        }
+      }
+    }
+
     const response = await fetch(this.getApiUrl(), {
       method: 'POST',
       headers: this.getHeaders(),
@@ -340,6 +393,17 @@ export class OpenAIResponsesAdapter extends AiExecutor {
                 if (event.response) {
                   responseId = event.response.id
                 }
+                break
+
+              case 'response.reasoning_summary_text.delta':
+                // Reasoning/thinking content delta (o1/o3/gpt-5+ models)
+                if (event.delta) {
+                  onChunk({ type: 'thinking', content: event.delta })
+                }
+                break
+
+              case 'response.reasoning_summary_part.added':
+                // New reasoning part started - can be used for formatting
                 break
 
               case 'response.output_text.delta':

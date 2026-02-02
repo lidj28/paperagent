@@ -150,7 +150,7 @@ onUnmounted(() => {
 
     <div v-else-if="!collapsed" class="thinking-content">
       <pre>{{ block.content }}</pre>
-      <span v-if="isThinking" class="cursor">▊</span>
+      <span v-if="isThinking" class="thinking-cursor"></span>
     </div>
   </div>
 </template>
@@ -359,15 +359,20 @@ onUnmounted(() => {
   color: var(--c-text-muted);
 }
 
-.cursor {
-  color: #a855f7;
-  animation: blink 1s step-end infinite;
-  font-weight: bold;
+.thinking-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  background: #a855f7;
+  opacity: 0.6;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  animation: thinkingPulse 1.5s ease-in-out infinite;
 }
 
-@keyframes blink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0; }
+@keyframes thinkingPulse {
+  0%, 100% { opacity: 0.6; }
+  50% { opacity: 0.2; }
 }
 
 /* Scrollbar styling */
