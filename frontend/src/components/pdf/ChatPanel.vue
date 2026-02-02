@@ -4,7 +4,7 @@
  * Using useChat composable with block-based message rendering
  */
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
-import { useChat } from '@/composables/useChat'
+import { useChat, type ReasoningEffort, type ThinkingOptions } from '@/composables/useChat'
 import { useAttachments } from '@/composables/useAttachments'
 import { useProvidersStore } from '@/stores/providers'
 import { clearMessages as clearMessagesApi, getSessionText } from '@/api/pdfChat'
@@ -14,6 +14,8 @@ import BlockRenderer from '@/components/chat/blocks/BlockRenderer.vue'
 import MarkdownRenderer from '@/components/chat/MarkdownRenderer.vue'
 import MessageActions from '@/components/chat/message/MessageActions.vue'
 import MessageEditor from '@/components/chat/message/MessageEditor.vue'
+import MessageSearch from '@/components/chat/message/MessageSearch.vue'
+import InputbarTools from '@/components/chat/InputbarTools.vue'
 import type { Message } from '@/types/message'
 
 const props = defineProps<{
@@ -61,6 +63,41 @@ const documentTextLoading = ref(false)
 
 // Message editing state
 const editingMessageId = ref<string | null>(null)
+
+// Search state
+const showSearch = ref(false)
+
+// Tool states for InputbarTools
+const webSearchEnabled = ref(false)
+const knowledgeEnabled = ref(false)
+const thinkingEffort = ref<ReasoningEffort>('off')
+const selectedKnowledgeBases = ref<string[]>([])
+
+// Input height drag state
+const inputHeight = ref(36)
+const isDragging = ref(false)
+const startY = ref(0)
+const startHeight = ref(0)
+
+// Command panel state
+const showCommandPanel = ref(false)
+const commandFilter = ref('')
+
+const commands = [
+  { name: 'summarize', label: '总结文档', icon: 'summarize' },
+  { name: 'translate', label: '翻译', icon: 'translate' },
+  { name: 'explain', label: '解释', icon: 'help' },
+  { name: 'clear', label: '清空对话', icon: 'delete_sweep' },
+]
+
+const filteredCommands = computed(() => {
+  if (!commandFilter.value) return commands
+  const filter = commandFilter.value.toLowerCase()
+  return commands.filter(cmd =>
+    cmd.name.toLowerCase().includes(filter) ||
+    cmd.label.toLowerCase().includes(filter)
+  )
+})
 
 // Attachments
 const {
@@ -133,6 +170,17 @@ function scrollToBottom() {
   }
 }
 
+// Scroll to specific message by ID
+function scrollToMessage(messageId: string) {
+  const messageEl = messagesContainer.value?.querySelector(`[data-message-id="${messageId}"]`)
+  if (messageEl) {
+    messageEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    // Highlight effect
+    messageEl.classList.add('highlight')
+    setTimeout(() => messageEl.classList.remove('highlight'), 2000)
+  }
+}
+
 // Format timestamp
 function formatTime(timestamp?: string): string {
   if (!timestamp) return ''
@@ -144,6 +192,30 @@ function formatTime(timestamp?: string): string {
 function hasBlocks(msg: Message): boolean {
   return msg.blocks && msg.blocks.length > 0
 }
+
+// Group messages by date
+const groupedMessages = computed(() => {
+  const groups: { date: string; messages: Message[] }[] = []
+  let currentDate = ''
+
+  for (const msg of messages.value) {
+    const msgDate = msg.createdAt
+      ? new Date(msg.createdAt).toLocaleDateString('zh-CN', {
+          year: 'numeric',
+          month: 'long',
+          day: 'numeric'
+        })
+      : '今天'
+
+    if (msgDate !== currentDate) {
+      currentDate = msgDate
+      groups.push({ date: msgDate, messages: [msg] })
+    } else if (groups.length > 0) {
+      groups[groups.length - 1].messages.push(msg)
+    }
+  }
+  return groups
+})
 
 async function handleSend() {
   const text = inputText.value.trim()
@@ -157,14 +229,91 @@ async function handleSend() {
     ? `<document>\n${documentText.value}\n</document>\n\nAnswer the user's question based on the document above.`
     : ''
 
-  await send(text, { context: pdfContext })
+  // Build thinking options from effort level
+  const thinking: ThinkingOptions | undefined = thinkingEffort.value !== 'off'
+    ? { enabled: true, effort: thinkingEffort.value }
+    : undefined
+
+  await send(text, {
+    context: pdfContext,
+    webSearch: webSearchEnabled.value,
+    knowledge: knowledgeEnabled.value ? selectedKnowledgeBases.value : [],
+    thinking
+  })
 }
 
 function handleKeyDown(event: KeyboardEvent) {
+  // Handle command panel navigation
+  if (showCommandPanel.value) {
+    if (event.key === 'Escape') {
+      showCommandPanel.value = false
+      inputText.value = ''
+      return
+    }
+    if (event.key === 'Enter' && filteredCommands.value.length > 0) {
+      event.preventDefault()
+      selectCommand(filteredCommands.value[0])
+      return
+    }
+  }
+
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault()
     handleSend()
   }
+}
+
+// Handle input for command detection
+function handleInputChange(e: Event) {
+  const target = e.target as HTMLTextAreaElement
+  const value = target.value
+
+  // Detect / command
+  if (value.startsWith('/')) {
+    showCommandPanel.value = true
+    commandFilter.value = value.slice(1)
+  } else {
+    showCommandPanel.value = false
+    commandFilter.value = ''
+  }
+
+  // Auto-resize textarea
+  target.style.height = 'auto'
+  target.style.height = Math.min(target.scrollHeight, inputHeight.value) + 'px'
+}
+
+// Select command from panel
+function selectCommand(cmd: typeof commands[0]) {
+  showCommandPanel.value = false
+  inputText.value = ''
+
+  if (cmd.name === 'clear') {
+    handleClearMessages()
+  } else {
+    inputText.value = cmd.label
+    nextTick(() => handleSend())
+  }
+}
+
+// Drag handlers for input height
+function startDrag(e: MouseEvent) {
+  isDragging.value = true
+  startY.value = e.clientY
+  startHeight.value = inputHeight.value
+  document.addEventListener('mousemove', onDrag)
+  document.addEventListener('mouseup', stopDrag)
+}
+
+function onDrag(e: MouseEvent) {
+  if (!isDragging.value) return
+  const delta = startY.value - e.clientY
+  inputHeight.value = Math.min(Math.max(startHeight.value + delta, 36), 200)
+}
+
+function stopDrag() {
+  isDragging.value = false
+  document.removeEventListener('mousemove', onDrag)
+  document.removeEventListener('mouseup', stopDrag)
 }
 
 async function handleInputPaste(event: ClipboardEvent) {
@@ -237,8 +386,18 @@ async function saveAndResend(newContent: string) {
     ? `<document>\n${documentText.value}\n</document>\n\nAnswer the user's question based on the document above.`
     : ''
 
+  // Build thinking options from effort level
+  const thinking: ThinkingOptions | undefined = thinkingEffort.value !== 'off'
+    ? { enabled: true, effort: thinkingEffort.value }
+    : undefined
+
   // Use useChat's editMessage function to handle the edit
-  editMessage(messageId, newContent, { context: pdfContext })
+  editMessage(messageId, newContent, {
+    context: pdfContext,
+    webSearch: webSearchEnabled.value,
+    knowledge: knowledgeEnabled.value ? selectedKnowledgeBases.value : [],
+    thinking
+  })
 }
 
 // Delete a single message
@@ -263,11 +422,22 @@ function formatUsage(usage: typeof tokenUsage.value): string {
         <span v-if="tokenUsage" class="token-usage" :title="`Prompt: ${tokenUsage.promptTokens}, Completion: ${tokenUsage.completionTokens}`">
           {{ formatUsage(tokenUsage) }}
         </span>
+        <button class="header-btn" title="搜索消息" @click="showSearch = !showSearch">
+          <span class="material-symbols-outlined">search</span>
+        </button>
         <button class="header-btn" title="清空对话" @click="handleClearMessages">
           <span class="material-symbols-outlined">delete_sweep</span>
         </button>
       </div>
     </div>
+
+    <!-- Message Search -->
+    <MessageSearch
+      v-if="showSearch"
+      :messages="messages"
+      @scroll-to="scrollToMessage"
+      @close="showSearch = false"
+    />
 
     <!-- Messages -->
     <div ref="messagesContainer" class="messages-container">
@@ -293,13 +463,18 @@ function formatUsage(usage: typeof tokenUsage.value): string {
         </div>
       </div>
 
-      <!-- Message list -->
-      <div
-        v-for="(msg, idx) in messages"
-        :key="msg.id"
-        class="message"
-        :class="[msg.role, { streaming: msg.status === 'streaming', editing: editingMessageId === msg.id }]"
-      >
+      <!-- Message list grouped by date -->
+      <template v-for="group in groupedMessages" :key="group.date">
+        <div class="date-separator">
+          <span>{{ group.date }}</span>
+        </div>
+        <div
+          v-for="msg in group.messages"
+          :key="msg.id"
+          :data-message-id="msg.id"
+          class="message"
+          :class="[msg.role, { streaming: msg.status === 'streaming', editing: editingMessageId === msg.id }]"
+        >
         <div class="message-avatar">
           <span class="material-symbols-outlined">
             {{ msg.role === 'user' ? 'person' : 'smart_toy' }}
@@ -350,7 +525,7 @@ function formatUsage(usage: typeof tokenUsage.value): string {
           <MessageActions
             v-if="editingMessageId !== msg.id"
             :message="msg"
-            :is-last="idx === messages.length - 1"
+            :is-last="msg.id === messages[messages.length - 1]?.id"
             :can-regenerate="msg.status !== 'streaming'"
             :is-streaming="state.isStreaming"
             @copy="copyMessage"
@@ -360,22 +535,7 @@ function formatUsage(usage: typeof tokenUsage.value): string {
           />
         </div>
       </div>
-
-      <!-- Loading indicator (when streaming but no content yet) -->
-      <div v-if="state.isStreaming && messages.length > 0 && !messages[messages.length - 1]?.content" class="message assistant loading">
-        <div class="message-avatar">
-          <span class="material-symbols-outlined">smart_toy</span>
-        </div>
-        <div class="message-body">
-          <div class="message-header">
-            <span class="role-name">AI</span>
-          </div>
-          <div class="message-content thinking">
-            <span class="material-symbols-outlined spinning">sync</span>
-            {{ state.isThinking ? 'Thinking...' : 'Generating...' }}
-          </div>
-        </div>
-      </div>
+      </template>
     </div>
 
     <!-- Error display -->
@@ -386,6 +546,43 @@ function formatUsage(usage: typeof tokenUsage.value): string {
 
     <!-- Input area -->
     <div class="input-area">
+      <!-- Drag handle -->
+      <div class="drag-handle" @mousedown="startDrag">
+        <span class="material-symbols-outlined">drag_handle</span>
+      </div>
+
+      <!-- Tool buttons -->
+      <InputbarTools
+        v-model:web-search-enabled="webSearchEnabled"
+        v-model:knowledge-enabled="knowledgeEnabled"
+        v-model:thinking-effort="thinkingEffort"
+        v-model:selected-knowledge-bases="selectedKnowledgeBases"
+        :disabled="state.isStreaming"
+      />
+
+      <!-- Command panel -->
+      <div v-if="showCommandPanel" class="command-panel">
+        <div class="command-header">
+          <span class="material-symbols-outlined">terminal</span>
+          <span>快捷命令</span>
+        </div>
+        <div class="command-list">
+          <button
+            v-for="cmd in filteredCommands"
+            :key="cmd.name"
+            class="command-item"
+            @click="selectCommand(cmd)"
+          >
+            <span class="material-symbols-outlined">{{ cmd.icon }}</span>
+            <span class="command-label">{{ cmd.label }}</span>
+            <span class="command-name">/{{ cmd.name }}</span>
+          </button>
+          <div v-if="filteredCommands.length === 0" class="command-empty">
+            无匹配命令
+          </div>
+        </div>
+      </div>
+
       <!-- Hidden file input for attachments -->
       <input
         ref="fileInputRef"
@@ -413,12 +610,13 @@ function formatUsage(usage: typeof tokenUsage.value): string {
         </button>
         <textarea
           v-model="inputText"
-          placeholder="Ask about this PDF..."
+          placeholder="Ask about this PDF... (输入 / 查看命令)"
           :disabled="state.isStreaming"
           rows="1"
+          :style="{ minHeight: inputHeight + 'px', maxHeight: inputHeight + 'px' }"
           @keydown="handleKeyDown"
           @paste="handleInputPaste"
-          @input="(e) => { const t = e.target as HTMLTextAreaElement; t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 120) + 'px' }"
+          @input="handleInputChange"
         />
         <div class="input-actions">
           <button
@@ -511,6 +709,23 @@ function formatUsage(usage: typeof tokenUsage.value): string {
   gap: 20px;
 }
 
+/* Date separator */
+.date-separator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 8px 0;
+}
+
+.date-separator span {
+  font-size: 0.75rem;
+  color: var(--c-text-muted);
+  background: var(--bg-panel);
+  padding: 4px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--c-border);
+}
+
 /* Welcome section */
 .welcome-section {
   text-align: center;
@@ -579,6 +794,14 @@ function formatUsage(usage: typeof tokenUsage.value): string {
 .message {
   display: flex;
   gap: 12px;
+  transition: background 0.3s ease;
+}
+
+.message.highlight {
+  background: var(--c-primary-dim);
+  border-radius: 8px;
+  padding: 8px;
+  margin: -8px;
 }
 
 .message-avatar {
@@ -815,5 +1038,106 @@ function formatUsage(usage: typeof tokenUsage.value): string {
 .markdown-body {
   font-size: 0.9rem;
   line-height: 1.6;
+}
+
+/* Drag handle */
+.drag-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  cursor: ns-resize;
+  color: var(--c-text-muted);
+  opacity: 0.5;
+  transition: opacity 0.2s ease;
+}
+
+.drag-handle:hover {
+  opacity: 1;
+}
+
+.drag-handle .material-symbols-outlined {
+  font-size: 16px;
+}
+
+/* Command panel */
+.command-panel {
+  position: absolute;
+  bottom: 100%;
+  left: 12px;
+  right: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+  margin-bottom: 8px;
+  overflow: hidden;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  z-index: 100;
+}
+
+.command-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--c-border);
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--c-text-muted);
+}
+
+.command-header .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.command-list {
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.command-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  background: transparent;
+  border: none;
+  color: var(--c-text-main);
+  font-size: 0.85rem;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+
+.command-item:hover {
+  background: var(--c-primary-dim);
+}
+
+.command-item .material-symbols-outlined {
+  font-size: 18px;
+  color: var(--c-primary);
+}
+
+.command-label {
+  flex: 1;
+}
+
+.command-name {
+  font-size: 0.75rem;
+  color: var(--c-text-muted);
+  font-family: 'Fira Code', monospace;
+}
+
+.command-empty {
+  padding: 16px;
+  text-align: center;
+  color: var(--c-text-muted);
+  font-size: 0.85rem;
+}
+
+/* Input area positioning for command panel */
+.input-area {
+  position: relative;
 }
 </style>
