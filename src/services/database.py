@@ -247,6 +247,81 @@ class DatabaseService:
                 )
             """)
 
+            # ==================== 渲染服务相关表 ====================
+
+            # artifacts 表 - 存储 HTML/React 可交互制品
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT 'Untitled',
+                    type TEXT NOT NULL DEFAULT 'html',  -- html, react, svg, mermaid
+                    content TEXT NOT NULL,  -- 制品源码
+                    version INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'active',  -- active, archived, deleted
+                    metadata TEXT,  -- JSON: 额外元数据
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            """)
+
+            # artifact_versions 表 - 制品版本历史
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS artifact_versions (
+                    id TEXT PRIMARY KEY,
+                    artifact_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    change_summary TEXT,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (artifact_id) REFERENCES artifacts(id) ON DELETE CASCADE
+                )
+            """)
+
+            # generated_files 表 - AI 生成的文件（CSV/PDF/图片等）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS generated_files (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    file_path TEXT NOT NULL,  -- 本地存储路径
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    generator TEXT,  -- 生成来源: code_exec, export, ai_generate
+                    metadata TEXT,  -- JSON: 额外元数据
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            # code_executions 表 - 代码执行记录
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS code_executions (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    language TEXT NOT NULL DEFAULT 'python',
+                    code TEXT NOT NULL,
+                    stdout TEXT,
+                    stderr TEXT,
+                    exit_code INTEGER,
+                    runtime_ms INTEGER,  -- 执行耗时(毫秒)
+                    output_files TEXT,  -- JSON array: 产出文件ID列表
+                    status TEXT NOT NULL DEFAULT 'pending',  -- pending, running, success, error, timeout
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            # user_preferences 表 - 用户渲染偏好设置
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS user_preferences (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,  -- JSON value
+                    updated_at TEXT NOT NULL
+                )
+            """)
+
             # Module A 新表索引
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_documents_paper_id ON documents(paper_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_documents_pdf_sha256 ON documents(pdf_sha256)")
@@ -257,6 +332,15 @@ class DatabaseService:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_document_elements_doc_type ON document_elements(document_id, type)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_user_state_is_read ON paper_user_state(is_read)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_user_state_favorited ON paper_user_state(is_favorited)")
+
+            # 渲染服务表索引
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_message ON artifacts(message_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_artifact_versions_artifact ON artifact_versions(artifact_id, version)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_generated_files_session ON generated_files(session_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_generated_files_message ON generated_files(message_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_code_executions_session ON code_executions(session_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_code_executions_status ON code_executions(status)")
 
             conn.commit()
 
