@@ -7,6 +7,9 @@ import './assets/styles/variables.css'
 import './assets/styles/base.css'
 import './assets/styles/components.css'
 
+// KaTeX CSS for math rendering - REQUIRED for subscripts, superscripts, fractions, etc.
+import 'katex/dist/katex.min.css'
+
 const app = createApp(App)
 
 app.use(createPinia())
