@@ -37,6 +37,7 @@ from src.web.routes import knowledge as knowledge_routes
 from src.web.routes import skills as skills_routes
 from src.web.routes import providers as providers_routes
 from src.web.routes import llm as llm_routes
+from src.web.routes import rendering as rendering_routes
 from src.web import mcp_routes
 
 # 创建FastAPI应用
@@ -80,6 +81,7 @@ app.include_router(skills_routes.router)
 app.include_router(providers_routes.router)
 app.include_router(llm_routes.router)
 app.include_router(mcp_routes.router)
+app.include_router(rendering_routes.router)
 
 
 # ==================== MCP 生命周期 ====================
