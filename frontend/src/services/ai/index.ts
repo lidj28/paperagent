@@ -7,6 +7,12 @@ export * from './executor'
 export * from './adapters'
 export * from './middleware'
 
+// Module 0: Core infrastructure
+export * from './errors'
+export * from './chunks'
+export * from './logger'
+export * from './reasoning'
+
 import type { Provider, Model } from '@/types/provider'
 import type { AiRequest, AiResponse, StreamChunk } from './executor'
 import {
