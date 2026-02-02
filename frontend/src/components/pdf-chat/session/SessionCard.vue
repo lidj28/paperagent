@@ -8,9 +8,11 @@ defineProps<{
   session: SessionInfo
   isActive?: boolean
   isPinned?: boolean
+  isArchived?: boolean
   isRenaming?: boolean
   isDeleting?: boolean
   renameValue?: string
+  tags?: string[]
 }>()
 
 const emit = defineEmits<{
@@ -53,13 +55,13 @@ function handleDelete(e: MouseEvent) {
 <template>
   <div
     class="session-card"
-    :class="{ active: isActive, pinned: isPinned, deleting: isDeleting }"
+    :class="{ active: isActive, pinned: isPinned, archived: isArchived, deleting: isDeleting }"
     @click="emit('click')"
     @dblclick.stop="emit('dblclick')"
     @contextmenu="emit('contextmenu', $event)"
   >
     <div class="card-icon">
-      <span class="material-symbols-outlined">description</span>
+      <span class="material-symbols-outlined">{{ isArchived ? 'archive' : 'description' }}</span>
     </div>
     <div class="card-content">
       <input
@@ -75,6 +77,11 @@ function handleDelete(e: MouseEvent) {
       <div v-else class="card-title">{{ session.title }}</div>
       <div class="card-meta">
         <span>{{ formatDate(session.created_at) }}</span>
+      </div>
+      <!-- Tags -->
+      <div v-if="tags && tags.length > 0" class="card-tags">
+        <span v-for="tag in tags.slice(0, 3)" :key="tag" class="tag-chip">{{ tag }}</span>
+        <span v-if="tags.length > 3" class="tag-more">+{{ tags.length - 3 }}</span>
       </div>
     </div>
     <!-- 右侧操作区 -->
@@ -218,5 +225,36 @@ function handleDelete(e: MouseEvent) {
 
 .delete-btn .material-symbols-outlined {
   font-size: 16px;
+}
+
+/* Tags */
+.card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.tag-chip {
+  padding: 1px 6px;
+  background: var(--c-primary-dim, rgba(0, 242, 255, 0.1));
+  border-radius: 8px;
+  font-size: 0.65rem;
+  color: var(--c-primary, #00f2ff);
+}
+
+.tag-more {
+  padding: 1px 4px;
+  font-size: 0.65rem;
+  color: var(--c-text-muted, #6b7280);
+}
+
+/* Archived state */
+.session-card.archived {
+  opacity: 0.6;
+}
+
+.session-card.archived .card-icon .material-symbols-outlined {
+  color: var(--c-warning, #ffb347);
 }
 </style>
