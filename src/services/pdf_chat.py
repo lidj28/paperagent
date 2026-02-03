@@ -1,12 +1,6 @@
-"""PDF Chat 服务 - PDF实时问答核心功能 (v2.0)
+"""PDF Chat 服务 - PDF实时问答核心功能
 
 提供PDF上传、索引构建和RAG增强问答能力。
-
-v2.0增强:
-- 选区问答支持 (text selection, bbox, table cell)
-- Query Router 意图识别
-- citations 支持回跳高亮
-- SSE 输出契约
 """
 
 import asyncio
@@ -197,8 +191,11 @@ class PDFChatService:
         provider_type: Optional[str] = None,
         api_host: Optional[str] = None,
         api_key: Optional[str] = None,
+        thread_id: Optional[str] = None,
+        mcp_mode: Optional[str] = None,
+        mcp_servers: Optional[list[str]] = None,
     ) -> AsyncGenerator[dict, None]:
-        """执行问答（流式输出）(v2.0)
+        """执行问答（流式输出）
 
         Args:
             session_id: 会话ID
@@ -210,12 +207,17 @@ class PDFChatService:
             provider_type: Provider类型 (openai/anthropic/gemini等)
             api_host: API Host URL
             api_key: API Key
+            thread_id: 对话线程ID（可选）
+            mcp_mode: MCP工具模式 (off/auto/manual)
+            mcp_servers: 选中的MCP服务器列表（manual模式）
 
         Yields:
             流式响应块：
             - {"type": "intent", "intent": "..."}
             - {"type": "chunk", "content": "..."}
             - {"type": "citations", "citations": [...]}
+            - {"type": "tool_call", "tool": "...", "args": {...}}
+            - {"type": "tool_result", "tool": "...", "result": "..."}
             - {"type": "done", "message_id": "..."}
         """
         # 获取会话
@@ -236,7 +238,9 @@ class PDFChatService:
             selection=selection,
             intent=intent,
         )
-        self.db.add_pdf_chat_message(user_message.model_dump())
+        user_msg_data = user_message.model_dump()
+        user_msg_data['thread_id'] = thread_id
+        self.db.add_pdf_chat_message(user_msg_data)
 
         # 加载索引
         index = await self._get_or_load_index(session_id, session_data)
@@ -247,19 +251,46 @@ class PDFChatService:
             message, selection, index, chunks, intent
         )
 
-        # 获取历史消息
-        history = self._get_chat_history(session_id, max_history)
+        # 获取历史消息 (如果有 thread_id 则使用线程消息)
+        if thread_id:
+            history = self._get_thread_history(thread_id, max_history)
+        else:
+            history = self._get_chat_history(session_id, max_history)
 
         # 构建提示词
-        prompt = self._build_prompt_v2(message, context, history, selection, intent)
+        prompt = self._build_prompt(message, context, history, selection, intent)
+
+        # 获取 MCP 工具（如果启用）
+        mcp_tools = []
+        if mcp_mode and mcp_mode != 'off':
+            mcp_tools = await self._get_mcp_tools(mcp_mode, mcp_servers)
+            import logging
+            logging.info(
+                f"[PDF Chat] MCP工具获取: mode={mcp_mode}, servers={mcp_servers}, "
+                f"tools_count={len(mcp_tools)}, tool_names={[t.get('name') for t in mcp_tools[:5]]}"
+            )
+
+        # 调试：打印 provider 配置
+        import logging
+        logging.info(
+            f"[PDF Chat] Provider配置: provider_type={provider_type}, "
+            f"api_host={api_host}, api_key={'***' if api_key else None}, model_id={model_id}"
+        )
 
         # 生成回复
         assistant_content = ""
-        async for chunk in self._generate_response(
-            prompt, provider_id, model_id, provider_type, api_host, api_key
+        tool_calls = []
+        async for event in self._generate_response_with_tools(
+            prompt, provider_id, model_id, provider_type, api_host, api_key, mcp_tools
         ):
-            assistant_content += chunk
-            yield {"type": "chunk", "content": chunk}
+            if event["type"] == "chunk":
+                assistant_content += event["content"]
+                yield event
+            elif event["type"] == "tool_call":
+                tool_calls.append(event)
+                yield event
+            elif event["type"] == "tool_result":
+                yield event
 
         # 生成citations
         citations = self._generate_citations(relevant_chunks, assistant_content)
@@ -274,7 +305,9 @@ class PDFChatService:
             citations=citations,
             references=[c["text"][:200] for c in relevant_chunks],
         )
-        self.db.add_pdf_chat_message(assistant_message.model_dump())
+        assistant_msg_data = assistant_message.model_dump()
+        assistant_msg_data['thread_id'] = thread_id
+        self.db.add_pdf_chat_message(assistant_msg_data)
 
         yield {"type": "done", "message_id": assistant_message.id}
 
@@ -355,7 +388,7 @@ class PDFChatService:
 
         return citations
 
-    def _build_prompt_v2(
+    def _build_prompt(
         self,
         question: str,
         context: str,
@@ -363,7 +396,7 @@ class PDFChatService:
         selection: Optional[SelectionContext],
         intent: QueryIntent,
     ) -> str:
-        """构建LLM提示词 (v2.0)"""
+        """构建LLM提示词"""
         # 根据意图调整系统提示
         intent_prompts = {
             QueryIntent.TABLE_DATA: "对于表格数据问题，请精确引用表格中的数值，说明数据来源。",
@@ -373,72 +406,45 @@ class PDFChatService:
             QueryIntent.GENERAL: "",
         }
 
-        system_prompt = f"""你是一个专业的PDF文档问答助手。
-你的任务是根据提供的文档内容回答用户的问题。
-
-规则：
-1. 只根据提供的文档内容回答，不要编造信息
-2. 如果文档中没有相关信息，诚实说明
-3. 回答要准确、简洁、有条理
-4. 引用文档中的具体内容来支持你的回答
-5. 如果涉及数学公式，使用LaTeX格式（$...$或$$...$$）
-{intent_prompts.get(intent, '')}"""
+        base_system_prompt = getattr(self.settings.llm, "default_system_prompt", "") or ""
+        intent_hint = intent_prompts.get(intent, "")
+        system_prompt = "\n".join(
+            p for p in [base_system_prompt.strip(), intent_hint.strip()] if p
+        )
 
         # 选区提示
         selection_hint = ""
         if selection:
             if selection.type == SelectionType.TEXT:
-                selection_hint = "\n用户选中了一段文本，请围绕选中内容回答。"
+                selection_hint = "用户选中了一段文本，请围绕选中内容回答。"
             elif selection.type == SelectionType.TABLE_CELL:
-                selection_hint = f"\n用户点击了表格单元格（行{selection.row}, 列{selection.col}），请解释该数据。"
+                selection_hint = f"用户点击了表格单元格（行{selection.row}, 列{selection.col}），请解释该数据。"
             elif selection.type == SelectionType.BBOX:
-                selection_hint = "\n用户框选了PDF中的一个区域，请分析该区域内容。"
+                selection_hint = "用户框选了PDF中的一个区域，请分析该区域内容。"
 
         # 构建对话历史
         history_text = ""
         if history:
-            history_text = "\n\n### 对话历史\n"
+            lines = ["### 对话历史"]
             for msg in history[-10:]:
                 role = "用户" if msg["role"] == "user" else "助手"
-                history_text += f"{role}: {msg['content']}\n"
+                lines.append(f"{role}: {msg['content']}")
+            history_text = "\n".join(lines)
 
-        prompt = f"""{system_prompt}
-{selection_hint}
+        sections = []
+        if system_prompt:
+            sections.append(system_prompt)
+        if selection_hint:
+            sections.append(selection_hint)
+        sections.append("### 文档相关内容\n" + context)
+        if history_text:
+            sections.append(history_text)
+        sections.append("### 当前问题\n" + question)
+        sections.append("请回答用户的问题。")
 
-### 文档相关内容
-{context}
-{history_text}
-### 当前问题
-{question}
-
-请根据文档内容回答用户的问题："""
+        prompt = "\n\n".join(sections)
 
         return prompt
-
-    async def chat_sync(
-        self,
-        session_id: str,
-        message: str,
-        max_history: int = 10
-    ) -> dict:
-        """同步问答（非流式，用于测试）"""
-        result = {
-            "content": "",
-            "references": [],
-            "message_id": "",
-        }
-
-        async for chunk in self.chat(session_id, message, max_history):
-            if chunk["type"] == "chunk":
-                result["content"] += chunk["content"]
-            elif chunk["type"] == "references":
-                result["references"] = chunk["chunks"]
-            elif chunk["type"] == "done":
-                result["message_id"] = chunk["message_id"]
-            elif chunk["type"] == "error":
-                raise ValueError(chunk["content"])
-
-        return result
 
     def get_sessions(self, limit: int = 20, offset: int = 0) -> list[PDFChatSessionInfo]:
         """获取会话列表"""
@@ -499,6 +505,55 @@ class PDFChatService:
     def rename_session(self, session_id: str, new_title: str) -> bool:
         """重命名会话"""
         return self.db.rename_pdf_chat_session(session_id, new_title)
+
+    # =========================================================================
+    # 对话线程管理
+    # =========================================================================
+
+    def create_thread(self, session_id: str, title: str = "新对话") -> dict | None:
+        """创建新的对话线程"""
+        thread_id = f"thread_{uuid.uuid4().hex[:12]}"
+        thread_data = {
+            "id": thread_id,
+            "session_id": session_id,
+            "title": title,
+            "message_count": 0,
+            "created_at": datetime.now().isoformat(),
+            "updated_at": None
+        }
+        if self.db.add_pdf_chat_thread(thread_data):
+            return thread_data
+        return None
+
+    def get_threads(self, session_id: str) -> list[dict]:
+        """获取会话的所有对话线程"""
+        return self.db.get_pdf_chat_threads(session_id)
+
+    def get_thread(self, thread_id: str) -> dict | None:
+        """获取单个对话线程"""
+        return self.db.get_pdf_chat_thread(thread_id)
+
+    def rename_thread(self, thread_id: str, new_title: str) -> bool:
+        """重命名对话线程"""
+        return self.db.update_pdf_chat_thread(thread_id, {"title": new_title})
+
+    def delete_thread(self, thread_id: str) -> bool:
+        """删除对话线程（级联删除消息）"""
+        return self.db.delete_pdf_chat_thread(thread_id)
+
+    def get_thread_messages(
+        self,
+        thread_id: str,
+        limit: int = 50,
+        offset: int = 0
+    ) -> list[PDFChatMessage]:
+        """获取线程的消息列表"""
+        messages = self.db.get_pdf_chat_thread_messages(thread_id, limit, offset)
+        return [PDFChatMessage(**m) for m in messages]
+
+    def clear_thread_messages(self, thread_id: str) -> bool:
+        """清空线程消息"""
+        return self.db.clear_pdf_chat_thread_messages(thread_id)
 
     # =========================================================================
     # 私有方法
@@ -604,17 +659,6 @@ class PDFChatService:
 
         return retrieved
 
-    def _build_context(self, chunks: list[dict]) -> str:
-        """构建上下文字符串"""
-        if not chunks:
-            return "未找到相关内容。"
-
-        context_parts = []
-        for i, chunk in enumerate(chunks):
-            context_parts.append(f"[片段 {i+1}] (相关度: {chunk.get('score', 0):.2f})\n{chunk['text']}")
-
-        return "\n\n".join(context_parts)
-
     def _get_chat_history(self, session_id: str, max_rounds: int) -> list[dict]:
         """获取聊天历史"""
         messages = self.db.get_pdf_chat_messages(session_id, limit=max_rounds * 2)
@@ -628,42 +672,18 @@ class PDFChatService:
 
         return history
 
-    def _build_prompt(
-        self,
-        question: str,
-        context: str,
-        history: list[dict]
-    ) -> str:
-        """构建LLM提示词"""
-        system_prompt = """你是一个专业的PDF文档问答助手。
-你的任务是根据提供的文档内容回答用户的问题。
+    def _get_thread_history(self, thread_id: str, max_rounds: int) -> list[dict]:
+        """获取线程聊天历史"""
+        messages = self.db.get_pdf_chat_thread_messages(thread_id, limit=max_rounds * 2)
 
-规则：
-1. 只根据提供的文档内容回答，不要编造信息
-2. 如果文档中没有相关信息，诚实说明
-3. 回答要准确、简洁、有条理
-4. 可以引用文档中的具体内容来支持你的回答
-5. 如果涉及数学公式，使用LaTeX格式（$...$或$$...$$）"""
+        history = []
+        for msg in messages:
+            history.append({
+                "role": msg["role"],
+                "content": msg["content"],
+            })
 
-        # 构建对话历史
-        history_text = ""
-        if history:
-            history_text = "\n\n### 对话历史\n"
-            for msg in history[-10:]:  # 最多10条
-                role = "用户" if msg["role"] == "user" else "助手"
-                history_text += f"{role}: {msg['content']}\n"
-
-        prompt = f"""{system_prompt}
-
-### 文档相关内容
-{context}
-{history_text}
-### 当前问题
-{question}
-
-请根据文档内容回答用户的问题："""
-
-        return prompt
+        return history
 
     async def _generate_response(
         self,
@@ -734,6 +754,350 @@ class PDFChatService:
             # 输出剩余内容
             if buffer:
                 yield buffer
+
+    async def _get_mcp_tools(
+        self,
+        mcp_mode: str,
+        mcp_servers: Optional[list[str]] = None,
+    ) -> list[dict]:
+        """获取 MCP 工具定义
+
+        Args:
+            mcp_mode: 'auto' 或 'manual'
+            mcp_servers: manual 模式下选中的服务器列表
+
+        Returns:
+            Claude API 格式的工具定义列表
+        """
+        try:
+            from src.services.mcp.manager import get_mcp_manager
+            manager = get_mcp_manager()
+
+            if mcp_mode == 'auto':
+                # 自动模式：返回所有运行中服务器的工具
+                return manager.get_claude_tools_schema()
+            elif mcp_mode == 'manual' and mcp_servers:
+                # 手动模式：只返回选中服务器的工具
+                all_tools = manager.get_claude_tools_schema()
+                # 过滤：工具名前缀为 mcp_{server_name}_
+                selected_prefixes = [f"mcp_{s}_" for s in mcp_servers]
+                return [
+                    t for t in all_tools
+                    if any(t.get("name", "").startswith(p) for p in selected_prefixes)
+                ]
+            return []
+        except Exception as e:
+            import logging
+            logging.error(f"获取 MCP 工具失败: {e}")
+            return []
+
+    async def _generate_response_with_tools(
+        self,
+        prompt: str,
+        provider_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+        provider_type: Optional[str] = None,
+        api_host: Optional[str] = None,
+        api_key: Optional[str] = None,
+        mcp_tools: list[dict] = None,
+    ) -> AsyncGenerator[dict, None]:
+        """生成 LLM 响应（支持工具调用）
+
+        支持所有具有 tool calling 能力的 LLM 提供商（OpenAI、Anthropic、Gemini 等）。
+
+        Args:
+            prompt: 提示词
+            provider_id: LLM提供商ID
+            model_id: 模型ID
+            provider_type: Provider类型 (openai/anthropic/gemini等)
+            api_host: API Host URL
+            api_key: API Key
+            mcp_tools: MCP 工具定义列表 (Claude API 格式)
+
+        Yields:
+            事件字典：
+            - {"type": "chunk", "content": "..."}
+            - {"type": "tool_call", "tool": "...", "args": {...}}
+            - {"type": "tool_result", "tool": "...", "result": "..."}
+        """
+        import logging
+        logger = logging.getLogger(__name__)
+
+        # 如果没有工具，回退到普通流式生成
+        if not mcp_tools:
+            logger.info("[PDF Chat] 没有MCP工具，使用普通流式生成")
+            async for chunk in self._generate_response(
+                prompt, provider_id, model_id, provider_type, api_host, api_key
+            ):
+                yield {"type": "chunk", "content": chunk}
+            return
+
+        # 检查是否有自定义 provider 配置
+        # Ollama 不需要 API key
+        use_adapter = provider_type and (
+            api_key or provider_type.lower() == "ollama"
+        )
+
+        logger.info(
+            f"[PDF Chat] 工具调用判断: use_adapter={use_adapter}, "
+            f"provider_type={provider_type}, has_api_key={bool(api_key)}, "
+            f"mcp_tools_count={len(mcp_tools)}"
+        )
+
+        if use_adapter:
+            # 使用 LLM 适配器进行带工具的生成
+            async for event in self._generate_with_adapter_tools(
+                prompt=prompt,
+                model_id=model_id,
+                provider_type=provider_type,
+                api_host=api_host,
+                api_key=api_key,
+                mcp_tools=mcp_tools,
+            ):
+                yield event
+        else:
+            # 回退到默认的 Anthropic SDK（通过 self.llm.generate_with_tools）
+            try:
+                result, tool_calls_history = await self.llm.generate_with_tools(
+                    prompt=prompt,
+                    tools=mcp_tools,
+                    tier=ModelTier.SONNET,
+                    max_tool_rounds=5,
+                )
+
+                # Yield tool call info for display
+                for tool_call in tool_calls_history:
+                    yield {
+                        "type": "tool_call",
+                        "tool": tool_call.get("name"),
+                        "args": tool_call.get("input", {}),
+                    }
+
+                # 输出最终结果（模拟流式）
+                sentences = re.split(r'([。！？\.\!\?])', result)
+                buffer = ""
+                for part in sentences:
+                    buffer += part
+                    if part in '。！？.!?':
+                        yield {"type": "chunk", "content": buffer}
+                        buffer = ""
+                        await asyncio.sleep(0.02)
+                if buffer:
+                    yield {"type": "chunk", "content": buffer}
+
+            except Exception as e:
+                logger.error(f"Anthropic SDK 工具调用失败: {e}")
+                # 回退到普通生成
+                async for chunk in self._generate_response(
+                    prompt, provider_id, model_id, provider_type, api_host, api_key
+                ):
+                    yield {"type": "chunk", "content": chunk}
+
+    async def _generate_with_adapter_tools(
+        self,
+        prompt: str,
+        model_id: Optional[str],
+        provider_type: str,
+        api_host: Optional[str],
+        api_key: str,
+        mcp_tools: list[dict],
+        max_tool_rounds: int = 5,
+    ) -> AsyncGenerator[dict, None]:
+        """使用 LLM 适配器进行带工具的生成
+
+        支持 OpenAI、Anthropic、Gemini 等所有具有 tool calling 能力的提供商。
+
+        Args:
+            prompt: 提示词
+            model_id: 模型ID
+            provider_type: Provider 类型
+            api_host: API Host URL
+            api_key: API Key
+            mcp_tools: Claude API 格式的工具定义列表
+            max_tool_rounds: 最大工具调用轮数
+        """
+        import logging
+        logger = logging.getLogger(__name__)
+
+        from src.services.llm_adapters import (
+            create_adapter_for_provider,
+            CompletionRequest,
+            Message,
+            MessageRole,
+            MessageContent,
+            ToolDefinition,
+        )
+
+        logger.info(
+            f"[PDF Chat] 使用适配器进行工具调用: provider_type={provider_type}, "
+            f"model={model_id}, tools_count={len(mcp_tools)}"
+        )
+
+        # 转换工具定义格式：Claude API -> ToolDefinition
+        tools = self._convert_claude_tools_to_adapter(mcp_tools)
+
+        # 获取 MCP manager 用于执行工具
+        from src.services.mcp.manager import get_mcp_manager
+        mcp_manager = get_mcp_manager()
+
+        adapter = None
+        try:
+            # 创建适配器
+            adapter = create_adapter_for_provider(
+                provider_type=provider_type,
+                api_key=api_key or "",
+                api_host=api_host,
+                default_model=model_id,
+            )
+
+            # 构建初始消息
+            messages = [Message(role=MessageRole.USER, content=prompt)]
+
+            # 工具调用循环
+            for round_num in range(max_tool_rounds):
+                logger.info(f"[PDF Chat] 工具调用轮次 {round_num + 1}/{max_tool_rounds}")
+
+                # 调用 LLM
+                request = CompletionRequest(
+                    messages=messages,
+                    model=model_id,
+                    tools=tools,
+                    tool_choice="auto",
+                    max_tokens=4096,
+                )
+
+                response = await adapter.complete(request)
+
+                logger.info(
+                    f"[PDF Chat] LLM响应: text_length={len(response.text or '')}, "
+                    f"tool_calls_count={len(response.tool_calls) if response.tool_calls else 0}, "
+                    f"finish_reason={getattr(response, 'finish_reason', 'N/A')}"
+                )
+                if response.tool_calls:
+                    logger.info(f"[PDF Chat] 工具调用列表: {[tc.name for tc in response.tool_calls]}")
+
+                # 检查是否有工具调用
+                if response.tool_calls:
+                    # 处理所有工具调用
+                    tool_results = []
+                    for tc in response.tool_calls:
+                        logger.info(f"[PDF Chat] 调用工具: {tc.name} args={tc.arguments}")
+
+                        # 发送工具调用事件
+                        yield {
+                            "type": "tool_call",
+                            "tool": tc.name,
+                            "args": tc.arguments,
+                        }
+
+                        # 执行工具
+                        try:
+                            result = await mcp_manager.call_tool(tc.name, tc.arguments)
+                            result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
+                        except Exception as e:
+                            logger.error(f"[PDF Chat] 工具执行失败: {tc.name}: {e}")
+                            result_str = f"Error: {str(e)}"
+
+                        # 发送工具结果事件
+                        yield {
+                            "type": "tool_result",
+                            "tool": tc.name,
+                            "result": result_str[:500] if len(result_str) > 500 else result_str,
+                        }
+
+                        tool_results.append({
+                            "id": tc.id,
+                            "name": tc.name,
+                            "result": result_str,
+                        })
+
+                    # 添加助手消息（包含工具调用）
+                    assistant_content = []
+                    if response.text:
+                        assistant_content.append(MessageContent(type="text", text=response.text))
+                    for tc in response.tool_calls:
+                        assistant_content.append(MessageContent(
+                            type="tool_use",
+                            tool_call_id=tc.id,
+                            tool_name=tc.name,
+                            tool_input=tc.arguments,
+                        ))
+                    messages.append(Message(role=MessageRole.ASSISTANT, content=assistant_content))
+
+                    # 添加工具结果
+                    for tr in tool_results:
+                        messages.append(Message(
+                            role=MessageRole.TOOL,
+                            content=[MessageContent(
+                                type="tool_result",
+                                tool_call_id=tr["id"],
+                                tool_result=tr["result"],
+                            )],
+                            name=tr["name"],
+                        ))
+
+                    # 如果有文本响应，也输出
+                    if response.text:
+                        yield {"type": "chunk", "content": response.text}
+
+                else:
+                    # 没有工具调用，输出最终响应
+                    if response.text:
+                        # 模拟流式输出
+                        sentences = re.split(r'([。！？\.\!\?])', response.text)
+                        buffer = ""
+                        for part in sentences:
+                            buffer += part
+                            if part in '。！？.!?':
+                                yield {"type": "chunk", "content": buffer}
+                                buffer = ""
+                                await asyncio.sleep(0.02)
+                        if buffer:
+                            yield {"type": "chunk", "content": buffer}
+                    break
+
+        except Exception as e:
+            logger.error(f"[PDF Chat] 适配器工具调用失败: {e}")
+            # 回退到普通生成（无工具）
+            async for chunk in self._generate_response(
+                prompt, None, model_id, provider_type, api_host, api_key
+            ):
+                yield {"type": "chunk", "content": chunk}
+        finally:
+            if adapter:
+                await adapter.close()
+
+    def _convert_claude_tools_to_adapter(self, claude_tools: list[dict]) -> list:
+        """将 Claude API 格式的工具定义转换为适配器的 ToolDefinition 格式
+
+        Claude API 格式:
+        {
+            "name": "tool_name",
+            "description": "Tool description",
+            "input_schema": {
+                "type": "object",
+                "properties": {...},
+                "required": [...]
+            }
+        }
+
+        ToolDefinition 格式:
+        ToolDefinition(
+            name="tool_name",
+            description="Tool description",
+            parameters={...}  # JSON Schema
+        )
+        """
+        from src.services.llm_adapters import ToolDefinition
+
+        tools = []
+        for ct in claude_tools:
+            tools.append(ToolDefinition(
+                name=ct.get("name", ""),
+                description=ct.get("description", ""),
+                parameters=ct.get("input_schema", {}),
+            ))
+        return tools
 
 
 # =============================================================================

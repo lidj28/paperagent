@@ -1,23 +1,32 @@
 <script setup lang="ts">
 /**
  * Chat Panel - PDF Document Chat Interface
- * Using useChat composable with block-based message rendering
+ * Uses backend SSE streaming with block-based message rendering
+ * Supports multiple conversation threads per PDF document
  */
-import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
-import { useChat, type ReasoningEffort, type ThinkingOptions } from '@/composables/useChat'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch, shallowRef } from 'vue'
+import type { ReasoningEffort } from '@/services/ai'
 import { useAttachments } from '@/composables/useAttachments'
 import { useProvidersStore } from '@/stores/providers'
-import { clearMessages as clearMessagesApi, getSessionText } from '@/api/pdfChat'
+import { useMessagesStore } from '@/stores/messages'
+import {
+  getSessionText,
+  getThreads,
+  createThread,
+  getThreadMessages,
+  clearThreadMessages,
+  streamChat,
+  type ThreadInfo,
+} from '@/api/pdfChat'
 import ModelSelector from '@/components/chat/ModelSelector.vue'
 import AttachmentBar from '@/components/pdf-chat/chat/AttachmentBar.vue'
 import BlockRenderer from '@/components/chat/blocks/BlockRenderer.vue'
 import MarkdownRenderer from '@/components/chat/MarkdownRenderer.vue'
 import MessageActions from '@/components/chat/message/MessageActions.vue'
 import MessageEditor from '@/components/chat/message/MessageEditor.vue'
-import MessageSearch from '@/components/chat/message/MessageSearch.vue'
-import GlobalSearch from '@/components/chat/GlobalSearch.vue'
 import InputbarTools from '@/components/chat/InputbarTools.vue'
 import ExportDialog from '@/components/chat/ExportDialog.vue'
+import ThreadList from '@/components/pdf-chat/chat/ThreadList.vue'
 import type { Message } from '@/types/message'
 
 const props = defineProps<{
@@ -30,32 +39,26 @@ const emit = defineEmits<{
   promptConsumed: []
 }>()
 
-// Session ID as computed ref for useChat
-const sessionIdRef = computed(() => props.sessionId)
-
-// Initialize useChat composable
-const {
-  state,
-  messages,
-  canSend,
-  tokenUsage,
-  send,
-  stop,
-  retry,
-  editMessage,
-  deleteMessage,
-  clearMessages: clearChatMessages,
-  cleanup: cleanupChat,
-} = useChat(sessionIdRef, {
-  autoLoadMessages: true,
-  enableWebSearch: true,
-  enableKnowledge: true,
-  enableTools: true,
-  apiEndpoint: '/api/pdf-chat/sessions',
-  useDirectAi: true,
-})
+// Thread management state
+const threads = ref<ThreadInfo[]>([])
+const currentThreadId = ref<string | null>(null)
+const showThreadSidebar = ref(false)
+const threadsLoading = ref(false)
 
 const providersStore = useProvidersStore()
+const messagesStore = useMessagesStore()
+
+// Chat state (streaming + error)
+const state = ref({
+  isStreaming: false,
+  error: null as string | null,
+})
+
+const messages = computed(() => messagesStore.getMessagesForSession(props.sessionId))
+const canSend = computed(() => !state.value.isStreaming)
+
+// AbortController for cancelling streaming
+const abortController = shallowRef<AbortController | null>(null)
 
 const inputText = ref('')
 const messagesContainer = ref<HTMLDivElement | null>(null)
@@ -66,22 +69,93 @@ const documentTextLoading = ref(false)
 // Message editing state
 const editingMessageId = ref<string | null>(null)
 
-// Search state
-const showSearch = ref(false)
-const showGlobalSearch = ref(false)
-
 // Export dialog state
 const showExportDialog = ref(false)
 
 // Clear confirmation dialog state
 const showClearConfirm = ref(false)
 
-// Stats panel state
-const showStatsPanel = ref(false)
+// Thread sidebar resize state
+const sidebarWidth = ref(240)
+const isSidebarDragging = ref(false)
+const sidebarDragStartX = ref(0)
+const sidebarDragStartWidth = ref(0)
+
+// Load threads for current session
+async function loadThreads() {
+  if (!props.sessionId) return
+
+  threadsLoading.value = true
+  try {
+    const result = await getThreads(props.sessionId)
+    threads.value = result.threads
+
+    // Auto-select first thread or create one if none exist
+    if (threads.value.length > 0 && !currentThreadId.value) {
+      await selectThread(threads.value[0])
+    } else if (threads.value.length === 0) {
+      await handleCreateThread()
+    }
+  } catch (e) {
+    console.error('Failed to load threads:', e)
+  } finally {
+    threadsLoading.value = false
+  }
+}
+
+// Select a thread and load its messages
+async function selectThread(thread: ThreadInfo) {
+  if (currentThreadId.value === thread.id) return
+
+  currentThreadId.value = thread.id
+  messagesStore.clearSessionMessages(props.sessionId) // Clear current messages from store
+
+  try {
+    const result = await getThreadMessages(thread.id)
+    // Add messages to the store
+    for (const msg of result.messages) {
+      if (!messagesStore.getMessage(msg.id)) {
+        messagesStore.addMessage({
+          id: msg.id,
+          sessionId: props.sessionId,
+          role: msg.role as 'user' | 'assistant',
+          content: msg.content,
+          blocks: [],
+          status: 'complete',
+          createdAt: msg.timestamp,
+        })
+      }
+    }
+    scrollToBottom()
+  } catch (e) {
+    console.error('Failed to load thread messages:', e)
+  }
+}
+
+// Create a new thread
+async function handleCreateThread() {
+  if (!props.sessionId) return
+
+  try {
+    const result = await createThread(props.sessionId)
+    threads.value.unshift(result.thread)
+    await selectThread(result.thread)
+  } catch (e) {
+    console.error('Failed to create thread:', e)
+  }
+}
+
+// Handle thread created from ThreadList component
+function onThreadCreated(thread: ThreadInfo) {
+  // Thread is already added by the component, just select it
+  selectThread(thread)
+}
 
 // Tool states for InputbarTools
 const webSearchEnabled = ref(false)
 const knowledgeEnabled = ref(false)
+const mcpMode = ref<'off' | 'auto' | 'manual'>('off')
+const selectedMcpServers = ref<string[]>([])
 const thinkingEffort = ref<ReasoningEffort>('off')
 const selectedKnowledgeBases = ref<string[]>([])
 
@@ -111,32 +185,6 @@ const filteredCommands = computed(() => {
   )
 })
 
-// Conversation statistics
-const conversationStats = computed(() => {
-  const msgs = messages.value
-  const userMsgs = msgs.filter(m => m.role === 'user').length
-  const assistantMsgs = msgs.filter(m => m.role === 'assistant').length
-
-  // Calculate session duration
-  let duration = ''
-  if (msgs.length > 0) {
-    const first = new Date(msgs[0].createdAt || Date.now())
-    const last = new Date(msgs[msgs.length - 1].createdAt || Date.now())
-    const diffMs = last.getTime() - first.getTime()
-    if (diffMs < 60000) duration = '< 1 分钟'
-    else if (diffMs < 3600000) duration = `${Math.floor(diffMs / 60000)} 分钟`
-    else if (diffMs < 86400000) duration = `${Math.floor(diffMs / 3600000)} 小时`
-    else duration = `${Math.floor(diffMs / 86400000)} 天`
-  }
-
-  return {
-    total: msgs.length,
-    user: userMsgs,
-    assistant: assistantMsgs,
-    duration
-  }
-})
-
 // Attachments
 const {
   attachments,
@@ -159,17 +207,23 @@ const quickPrompts = [
 onMounted(async () => {
   providersStore.initialize()
   await loadDocumentText()
+  await loadThreads()
   scrollToBottom()
 })
 
-// Cleanup on unmount
 onUnmounted(() => {
-  cleanupChat()
+  if (abortController.value) {
+    abortController.value.abort()
+    abortController.value = null
+  }
 })
 
+// Cleanup on unmount
 // Watch for session changes
 watch(() => props.sessionId, async () => {
+  currentThreadId.value = null // Reset thread on session change
   await loadDocumentText()
+  await loadThreads()
   scrollToBottom()
 })
 
@@ -205,17 +259,6 @@ watch(messages, () => {
 function scrollToBottom() {
   if (messagesContainer.value) {
     messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight
-  }
-}
-
-// Scroll to specific message by ID
-function scrollToMessage(messageId: string) {
-  const messageEl = messagesContainer.value?.querySelector(`[data-message-id="${messageId}"]`)
-  if (messageEl) {
-    messageEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    // Highlight effect
-    messageEl.classList.add('highlight')
-    setTimeout(() => messageEl.classList.remove('highlight'), 2000)
   }
 }
 
@@ -257,27 +300,145 @@ const groupedMessages = computed(() => {
 
 async function handleSend() {
   const text = inputText.value.trim()
-  if (!text || !canSend.value) return
+  if (!text || !canSend.value || !currentThreadId.value) return
 
   inputText.value = ''
   clearAtts()
 
-  // Build document context for direct AI mode
-  const pdfContext = documentText.value
-    ? `<document>\n${documentText.value}\n</document>\n\nAnswer the user's question based on the document above.`
-    : ''
-
-  // Build thinking options from effort level
-  const thinking: ThinkingOptions | undefined = thinkingEffort.value !== 'off'
-    ? { enabled: true, effort: thinkingEffort.value }
-    : undefined
-
-  await send(text, {
-    context: pdfContext,
-    webSearch: webSearchEnabled.value,
-    knowledge: knowledgeEnabled.value ? selectedKnowledgeBases.value : [],
-    thinking
+  // Add user message to local store
+  const userMsgId = crypto.randomUUID()
+  messagesStore.addMessage({
+    id: userMsgId,
+    sessionId: props.sessionId,
+    role: 'user',
+    content: text,
+    blocks: [],
+    status: 'complete',
+    createdAt: new Date().toISOString(),
   })
+
+  // Start streaming response
+  const assistantMsgId = crypto.randomUUID()
+  messagesStore.addMessage({
+    id: assistantMsgId,
+    sessionId: props.sessionId,
+    role: 'assistant',
+    content: '',
+    blocks: [],
+    status: 'streaming',
+    createdAt: new Date().toISOString(),
+  })
+
+  // Create abort controller for cancellation
+  abortController.value = new AbortController()
+
+  state.value.isStreaming = true
+  state.value.error = null
+
+  try {
+    // Get provider configuration for tool calling
+    const currentProvider = providersStore.currentProvider
+    const currentModel = providersStore.currentModel
+    const resolvedProviderType = currentModel?.endpointType === 'openai-response'
+      ? 'openai-response'
+      : currentProvider?.type
+    const providerConfig = currentProvider ? {
+      providerType: resolvedProviderType,
+      apiHost: currentProvider.apiHost,
+      apiKey: currentProvider.apiKey,
+      modelId: currentModel?.id,
+    } : undefined
+
+    // Debug log
+    console.log('[PDF Chat] 发送请求:', {
+      hasProvider: !!currentProvider,
+      providerType: resolvedProviderType,
+      endpointType: currentModel?.endpointType,
+      apiHost: currentProvider?.apiHost,
+      hasApiKey: !!currentProvider?.apiKey,
+      modelId: currentModel?.id,
+      mcpMode: mcpMode.value,
+      selectedMcpServers: selectedMcpServers.value,
+      providerConfig,
+    })
+
+    const generator = streamChat(
+      props.sessionId,
+      text,
+      undefined,
+      currentThreadId.value,
+      abortController.value.signal,
+      mcpMode.value,
+      selectedMcpServers.value,
+      providerConfig,
+    )
+
+    for await (const event of generator) {
+      switch (event.type) {
+        case 'chunk':
+          if (event.content) {
+            messagesStore.appendStreamingText(assistantMsgId, event.content)
+          }
+          break
+        case 'tool_call':
+          // Display tool call as a formatted block in the message
+          if (event.tool) {
+            messagesStore.appendStreamingText(
+              assistantMsgId,
+              `\n\n> **🔧 调用工具: ${event.tool}**\n`
+            )
+          }
+          break
+        case 'tool_result':
+          // Display tool result
+          if (event.result) {
+            const resultPreview = event.result.length > 200
+              ? event.result.slice(0, 200) + '...'
+              : event.result
+            messagesStore.appendStreamingText(
+              assistantMsgId,
+              `> 结果: ${resultPreview}\n\n`
+            )
+          }
+          break
+        case 'done':
+          messagesStore.finishStreaming(assistantMsgId)
+          break
+        case 'error':
+          state.value.error = event.content || 'Stream error'
+          messagesStore.setMessageStatus(assistantMsgId, 'error')
+          break
+      }
+    }
+
+    // Update thread message count locally
+    const thread = threads.value.find(t => t.id === currentThreadId.value)
+    if (thread) {
+      thread.message_count += 2
+    }
+
+  } catch (e) {
+    if (e instanceof Error && e.name === 'AbortError') {
+      // User cancelled - mark as aborted/stopped
+      messagesStore.finishStreaming(assistantMsgId)
+      state.value.error = null
+    } else {
+      state.value.error = e instanceof Error ? e.message : 'Unknown error'
+      messagesStore.setMessageStatus(assistantMsgId, 'error')
+    }
+  } finally {
+    state.value.isStreaming = false
+    abortController.value = null
+    scrollToBottom()
+  }
+}
+
+/** Stop the current generation */
+function stopGeneration() {
+  if (abortController.value) {
+    abortController.value.abort()
+    abortController.value = null
+  }
 }
 
 function handleKeyDown(event: KeyboardEvent) {
@@ -354,6 +515,27 @@ function stopDrag() {
   document.removeEventListener('mouseup', stopDrag)
 }
 
+// Sidebar resize drag handlers
+function startSidebarDrag(e: MouseEvent) {
+  isSidebarDragging.value = true
+  sidebarDragStartX.value = e.clientX
+  sidebarDragStartWidth.value = sidebarWidth.value
+  document.addEventListener('mousemove', onSidebarDrag)
+  document.addEventListener('mouseup', stopSidebarDrag)
+}
+
+function onSidebarDrag(e: MouseEvent) {
+  if (!isSidebarDragging.value) return
+  const delta = e.clientX - sidebarDragStartX.value
+  sidebarWidth.value = Math.min(Math.max(sidebarDragStartWidth.value + delta, 180), 400)
+}
+
+function stopSidebarDrag() {
+  isSidebarDragging.value = false
+  document.removeEventListener('mousemove', onSidebarDrag)
+  document.removeEventListener('mouseup', stopSidebarDrag)
+}
+
 async function handleInputPaste(event: ClipboardEvent) {
   const handled = await handlePaste(event)
   if (handled) {
@@ -387,11 +569,19 @@ async function copyMessage(content: string) {
   }
 }
 
-// Clear all messages (via API and local)
+// Clear all messages in current thread (via API and local)
 async function handleClearMessages() {
+  if (!currentThreadId.value) return
+
   try {
-    await clearMessagesApi(props.sessionId)
-    clearChatMessages()
+    await clearThreadMessages(currentThreadId.value)
+    messagesStore.clearSessionMessages(props.sessionId)
+
+    // Update thread message count locally
+    const thread = threads.value.find(t => t.id === currentThreadId.value)
+    if (thread) {
+      thread.message_count = 0
+    }
   } catch (e) {
     console.error('Failed to clear messages:', e)
   }
@@ -404,7 +594,30 @@ async function confirmClearMessages() {
 
 // Regenerate last response
 function handleRegenerate() {
-  retry()
+  if (state.value.isStreaming) return
+
+  // Find last user message
+  const lastUserMsg = messages.value
+    .filter((m) => m.role === 'user')
+    .pop()
+
+  if (lastUserMsg) {
+    // Delete failed assistant message
+    const lastAssistantMsg = messages.value
+      .filter((m) => m.role === 'assistant')
+      .pop()
+    if (lastAssistantMsg) {
+      messagesStore.deleteMessage(lastAssistantMsg.id)
+    }
+
+    // Get content and delete user message (handleSend will recreate it)
+    const content = lastUserMsg.content
+    messagesStore.deleteMessage(lastUserMsg.id)
+
+    // Resend using the same path as normal send
+    inputText.value = content
+    nextTick(() => handleSend())
+  }
 }
 
 // Start editing a message
@@ -424,104 +637,76 @@ async function saveAndResend(newContent: string) {
 
   editingMessageId.value = null
 
-  // Build document context for direct AI mode
-  const pdfContext = documentText.value
-    ? `<document>\n${documentText.value}\n</document>\n\nAnswer the user's question based on the document above.`
-    : ''
+  // Delete this message and all subsequent messages
+  const index = messages.value.findIndex((m) => m.id === messageId)
+  if (index !== -1) {
+    const messagesToDelete = messages.value.slice(index)
+    for (const msg of messagesToDelete) {
+      messagesStore.deleteMessage(msg.id)
+    }
+  }
 
-  // Build thinking options from effort level
-  const thinking: ThinkingOptions | undefined = thinkingEffort.value !== 'off'
-    ? { enabled: true, effort: thinkingEffort.value }
-    : undefined
-
-  // Use useChat's editMessage function to handle the edit
-  editMessage(messageId, newContent, {
-    context: pdfContext,
-    webSearch: webSearchEnabled.value,
-    knowledge: knowledgeEnabled.value ? selectedKnowledgeBases.value : [],
-    thinking
-  })
+  // Resend using backend stream path
+  inputText.value = newContent
+  await nextTick()
+  await handleSend()
 }
 
 // Delete a single message
 function handleDeleteMessage(messageId: string) {
   // Delete the message and all subsequent messages
-  deleteMessage(messageId, true)
-}
-
-// Format token usage for display
-function formatUsage(usage: typeof tokenUsage.value): string {
-  if (!usage) return ''
-  return `${usage.totalTokens.toLocaleString()} tokens`
+  const index = messages.value.findIndex((m) => m.id === messageId)
+  if (index === -1) return
+  const messagesToDelete = messages.value.slice(index)
+  for (const msg of messagesToDelete) {
+    messagesStore.deleteMessage(msg.id)
+  }
 }
 </script>
 
 <template>
-  <div class="chat-panel">
-    <!-- Header -->
-    <div class="chat-header">
-      <ModelSelector :compact="true" :show-provider-name="false" />
-      <div class="header-right">
-        <button
-          v-if="messages.length > 0"
-          class="stats-btn"
-          :class="{ active: showStatsPanel }"
-          :title="tokenUsage ? `${formatUsage(tokenUsage)} · 点击查看统计` : '对话统计'"
-          @click="showStatsPanel = !showStatsPanel"
-        >
-          <span class="material-symbols-outlined">analytics</span>
-          <span v-if="messages.length > 0" class="stats-badge">{{ messages.length }}</span>
-        </button>
-        <button class="header-btn" title="搜索消息" @click="showSearch = !showSearch">
-          <span class="material-symbols-outlined">search</span>
-        </button>
-        <button class="header-btn" title="全局搜索 (Ctrl+Shift+F)" @click="showGlobalSearch = true">
-          <span class="material-symbols-outlined">manage_search</span>
-        </button>
-        <button class="header-btn" title="导出对话" @click="showExportDialog = true">
-          <span class="material-symbols-outlined">download</span>
-        </button>
-        <button class="header-btn" title="清空对话" @click="showClearConfirm = true">
-          <span class="material-symbols-outlined">delete_sweep</span>
-        </button>
-      </div>
-    </div>
-
-    <!-- Stats Panel -->
-    <Transition name="slide-down">
-      <div v-if="showStatsPanel" class="stats-panel">
-        <div class="stats-grid">
-          <div class="stat-item">
-            <span class="stat-value">{{ conversationStats.total }}</span>
-            <span class="stat-label">总消息</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-value">{{ conversationStats.user }}</span>
-            <span class="stat-label">用户</span>
-          </div>
-          <div class="stat-item">
-            <span class="stat-value">{{ conversationStats.assistant }}</span>
-            <span class="stat-label">AI</span>
-          </div>
-          <div v-if="conversationStats.duration" class="stat-item">
-            <span class="stat-value">{{ conversationStats.duration }}</span>
-            <span class="stat-label">时长</span>
-          </div>
-        </div>
-        <div v-if="tokenUsage" class="stats-tokens">
-          <span class="material-symbols-outlined">token</span>
-          <span>输入: {{ tokenUsage.promptTokens.toLocaleString() }} · 输出: {{ tokenUsage.completionTokens.toLocaleString() }} · 总计: {{ tokenUsage.totalTokens.toLocaleString() }}</span>
+  <div class="chat-panel" :class="{ 'sidebar-open': showThreadSidebar }">
+    <!-- Thread Sidebar -->
+    <Transition name="slide-left">
+      <div v-if="showThreadSidebar" class="thread-sidebar" :style="{ width: sidebarWidth + 'px' }">
+        <ThreadList
+          :session-id="sessionId"
+          :current-thread-id="currentThreadId"
+          @select="selectThread"
+          @thread-created="onThreadCreated"
+        />
+        <!-- Resize handle -->
+        <div class="sidebar-resize-handle" @mousedown="startSidebarDrag">
+          <div class="resize-line"></div>
         </div>
       </div>
     </Transition>
 
-    <!-- Message Search -->
-    <MessageSearch
-      v-if="showSearch"
-      :messages="messages"
-      @scroll-to="scrollToMessage"
-      @close="showSearch = false"
-    />
+    <!-- Main Chat Area -->
+    <div class="chat-main">
+      <!-- Header -->
+      <div class="chat-header">
+        <div class="header-left">
+          <button
+            class="header-btn"
+            :class="{ active: showThreadSidebar }"
+            title="对话历史"
+            @click="showThreadSidebar = !showThreadSidebar"
+          >
+            <span class="material-symbols-outlined">forum</span>
+            <span v-if="threads.length > 1" class="thread-count">{{ threads.length }}</span>
+          </button>
+          <ModelSelector :compact="true" :show-provider-name="false" />
+        </div>
+        <div class="header-right">
+          <button class="header-btn" title="导出对话" @click="showExportDialog = true">
+            <span class="material-symbols-outlined">download</span>
+          </button>
+          <button class="header-btn" title="清空对话" @click="showClearConfirm = true">
+            <span class="material-symbols-outlined">delete_sweep</span>
+          </button>
+        </div>
+      </div>
 
     <!-- Messages -->
     <div ref="messagesContainer" class="messages-container">
@@ -630,9 +815,9 @@ function formatUsage(usage: typeof tokenUsage.value): string {
 
     <!-- Input area -->
     <div class="input-area">
-      <!-- Drag handle -->
-      <div class="drag-handle" @mousedown="startDrag">
-        <span class="material-symbols-outlined">drag_handle</span>
+      <!-- Drag handle (input height resizer) -->
+      <div class="input-resizer" @mousedown="startDrag">
+        <div class="resizer-line"></div>
       </div>
 
       <!-- Tool buttons -->
@@ -641,6 +826,8 @@ function formatUsage(usage: typeof tokenUsage.value): string {
         v-model:knowledge-enabled="knowledgeEnabled"
         v-model:thinking-effort="thinkingEffort"
         v-model:selected-knowledge-bases="selectedKnowledgeBases"
+        v-model:mcp-mode="mcpMode"
+        v-model:selected-mcp-servers="selectedMcpServers"
         :disabled="state.isStreaming"
       />
 
@@ -707,7 +894,7 @@ function formatUsage(usage: typeof tokenUsage.value): string {
             v-if="state.isStreaming"
             class="action-btn stop"
             title="Stop generating"
-            @click="stop"
+            @click="stopGeneration"
           >
             <span class="material-symbols-outlined">stop</span>
           </button>
@@ -723,20 +910,14 @@ function formatUsage(usage: typeof tokenUsage.value): string {
         </div>
       </div>
     </div>
+    </div>
+    <!-- End of chat-main -->
 
     <!-- Export Dialog -->
     <ExportDialog
       v-model:visible="showExportDialog"
       :messages="messages"
       :session-title="'PDF Chat Export'"
-    />
-
-    <!-- Global Search -->
-    <GlobalSearch
-      v-if="showGlobalSearch"
-      @close="showGlobalSearch = false"
-      @select-message="(msgId) => { showGlobalSearch = false; scrollToMessage(msgId) }"
-      @select-session="() => { showGlobalSearch = false }"
     />
 
     <!-- Clear Confirmation Dialog -->
@@ -765,10 +946,66 @@ function formatUsage(usage: typeof tokenUsage.value): string {
 <style scoped>
 .chat-panel {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   height: 100%;
   overflow: hidden;
   background: var(--bg-main);
+}
+
+/* Thread Sidebar */
+.thread-sidebar {
+  position: relative;
+  flex-shrink: 0;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+/* Sidebar resize handle - matches SplitPane style */
+.sidebar-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 4px;
+  height: 100%;
+  cursor: ew-resize;
+  z-index: 10;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sidebar-resize-handle .resize-line {
+  width: 1px;
+  height: 100%;
+  background: var(--c-border, rgba(255, 255, 255, 0.1));
+  transition: background-color 0.15s ease;
+}
+
+.sidebar-resize-handle:hover .resize-line,
+.sidebar-resize-handle:active .resize-line {
+  background: var(--c-primary, #00f2ff);
+}
+
+/* Sidebar slide transition */
+.slide-left-enter-active,
+.slide-left-leave-active {
+  transition: all 0.2s ease;
+}
+
+.slide-left-enter-from,
+.slide-left-leave-to {
+  width: 0;
+  opacity: 0;
+}
+
+/* Main Chat Area */
+.chat-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
 }
 
 /* Header */
@@ -782,102 +1019,28 @@ function formatUsage(usage: typeof tokenUsage.value): string {
   background: var(--bg-panel);
 }
 
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .header-right {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-/* Stats button */
-.stats-btn {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 8px;
-  background: var(--bg-main);
-  border: none;
-  border-radius: 4px;
-  color: var(--c-text-muted);
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.stats-btn:hover {
-  background: var(--c-primary-dim);
-  color: var(--c-primary);
-}
-
-.stats-btn.active {
-  background: var(--c-primary-dim);
-  color: var(--c-primary);
-}
-
-.stats-btn .material-symbols-outlined {
-  font-size: 16px;
-}
-
-.stats-badge {
-  font-size: 0.7rem;
-  font-weight: 600;
-}
-
-/* Stats panel */
-.stats-panel {
-  padding: 10px 12px;
-  background: var(--bg-panel);
-  border-bottom: var(--border-base);
-}
-
-.stats-grid {
-  display: flex;
-  gap: 16px;
-}
-
-.stat-item {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-}
-
-.stat-value {
-  font-size: 1rem;
-  font-weight: 600;
-  color: var(--c-primary);
-}
-
-.stat-label {
+/* Thread count badge */
+.thread-count {
   font-size: 0.65rem;
-  color: var(--c-text-muted);
-}
-
-.stats-tokens {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--c-border);
-  font-size: 0.7rem;
-  color: var(--c-text-muted);
-}
-
-.stats-tokens .material-symbols-outlined {
-  font-size: 14px;
-}
-
-/* Stats panel transition */
-.slide-down-enter-active,
-.slide-down-leave-active {
-  transition: all 0.2s ease;
-}
-
-.slide-down-enter-from,
-.slide-down-leave-to {
-  opacity: 0;
-  max-height: 0;
-  padding-top: 0;
-  padding-bottom: 0;
+  font-weight: 600;
+  padding: 1px 4px;
+  background: var(--c-primary);
+  color: var(--bg-main);
+  border-radius: 8px;
+  min-width: 14px;
+  text-align: center;
 }
 
 .header-btn {
@@ -895,6 +1058,11 @@ function formatUsage(usage: typeof tokenUsage.value): string {
 }
 
 .header-btn:hover {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
+.header-btn.active {
   background: var(--c-primary-dim);
   color: var(--c-primary);
 }
@@ -1125,7 +1293,6 @@ function formatUsage(usage: typeof tokenUsage.value): string {
 
 /* Input area */
 .input-area {
-  border-top: var(--border-base);
   display: flex;
   flex-direction: column;
   background: var(--bg-panel);
@@ -1244,24 +1411,26 @@ function formatUsage(usage: typeof tokenUsage.value): string {
   line-height: 1.6;
 }
 
-/* Drag handle */
-.drag-handle {
+/* Input height resizer - matches SplitPane style */
+.input-resizer {
+  height: 4px;
+  cursor: ns-resize;
   display: flex;
   align-items: center;
   justify-content: center;
-  height: 16px;
-  cursor: ns-resize;
-  color: var(--c-text-muted);
-  opacity: 0.5;
-  transition: opacity 0.2s ease;
+  background: transparent;
 }
 
-.drag-handle:hover {
-  opacity: 1;
+.input-resizer .resizer-line {
+  width: 100%;
+  height: 1px;
+  background: var(--c-border, rgba(255, 255, 255, 0.1));
+  transition: background-color 0.15s ease;
 }
 
-.drag-handle .material-symbols-outlined {
-  font-size: 16px;
+.input-resizer:hover .resizer-line,
+.input-resizer:active .resizer-line {
+  background: var(--c-primary, #00f2ff);
 }
 
 /* Command panel */
@@ -1357,13 +1526,13 @@ function formatUsage(usage: typeof tokenUsage.value): string {
 }
 
 .clear-dialog {
-  background: var(--bg-panel, #111822);
-  border: 1px solid var(--c-border, rgba(255, 255, 255, 0.1));
+  background: #1a2332;
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 12px;
   padding: 24px;
   width: 320px;
   text-align: center;
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.6);
 }
 
 .dialog-icon {
