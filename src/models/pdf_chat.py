@@ -94,6 +94,7 @@ class PDFChatMessage(BaseModel):
     intent: Optional[QueryIntent] = Field(None, description="查询意图")
     citations: list[AnswerCitation] = Field(default_factory=list, description="回答引用")
     references: list[str] = Field(default_factory=list, description="引用的文档片段 (legacy)")
+    blocks: list[dict] = Field(default_factory=list, description="工具调用块")
     timestamp: datetime = Field(default_factory=datetime.now)
 
     class Config:
@@ -122,10 +123,16 @@ class ChatRequest(BaseModel):
     selection: Optional[SelectionContext] = Field(None, description="选区上下文")
     provider_id: Optional[str] = Field(None, description="LLM提供商ID")
     model_id: Optional[str] = Field(None, description="模型ID")
+    system_prompt: Optional[str] = Field(None, description="系统提示词")
     # Inline provider config (optional, for direct adapter creation)
     provider_type: Optional[str] = Field(None, description="Provider类型: openai/anthropic/gemini等")
     api_host: Optional[str] = Field(None, description="API Host URL")
     api_key: Optional[str] = Field(None, description="API Key")
+    # Thread support
+    thread_id: Optional[str] = Field(None, description="对话线程ID")
+    # MCP tools support
+    mcp_mode: Optional[str] = Field(None, description="MCP工具模式: off/auto/manual")
+    mcp_servers: Optional[list[str]] = Field(None, description="选中的MCP服务器列表（manual模式）")
 
 
 class ChatResponse(BaseModel):

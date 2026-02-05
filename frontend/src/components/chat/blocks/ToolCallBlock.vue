@@ -72,18 +72,24 @@ const argCount = computed(() => {
   return 0
 })
 
-// Status display
+// Status display - check both status and approval fields
 const statusInfo = computed(() => {
-  switch (props.block.approval) {
-    case 'pending':
-      return { icon: 'hourglass_empty', text: '等待批准', color: '#f39c12', class: 'pending' }
-    case 'approved':
-      return { icon: 'check_circle', text: '已批准', color: '#27ae60', class: 'approved' }
-    case 'rejected':
-      return { icon: 'cancel', text: '已拒绝', color: '#e74c3c', class: 'rejected' }
-    default:
-      return { icon: 'play_circle', text: '执行中', color: 'var(--c-primary)', class: 'running' }
+  // First check approval status (for tools that need user approval)
+  if (props.block.approval === 'pending') {
+    return { icon: 'hourglass_empty', text: '等待批准', color: '#f39c12', class: 'pending' }
   }
+  if (props.block.approval === 'rejected') {
+    return { icon: 'cancel', text: '已拒绝', color: '#e74c3c', class: 'rejected' }
+  }
+  // Then check execution status
+  if (props.block.status === 'complete' || props.block.approval === 'approved') {
+    return { icon: 'check_circle', text: '已完成', color: '#27ae60', class: 'complete' }
+  }
+  if (props.block.status === 'error') {
+    return { icon: 'error', text: '执行失败', color: '#e74c3c', class: 'error' }
+  }
+  // Default: running
+  return { icon: 'play_circle', text: '执行中', color: 'var(--c-primary)', class: 'running' }
 })
 
 const needsApproval = computed(() => props.block.approval === 'pending')
@@ -226,6 +232,14 @@ const toolIcon = computed(() => {
 
 .tool-call-block.running {
   border-left-color: var(--c-primary);
+}
+
+.tool-call-block.complete {
+  border-left-color: #27ae60;
+}
+
+.tool-call-block.error {
+  border-left-color: #e74c3c;
 }
 
 /* Header */

@@ -401,15 +401,17 @@ async function handleSend() {
           }
           break
         case 'tool_result':
-          // Update tool call block with result
+          // Update tool call block with result - find the last RUNNING tool call block
           {
             const currentMsg = messagesStore.getMessage(assistantMsgId)
             if (currentMsg) {
-              const lastToolBlock = [...currentMsg.blocks].reverse().find(b => b.type === 'tool_call')
-              if (lastToolBlock) {
+              const lastRunningToolBlock = [...currentMsg.blocks].reverse().find(
+                b => b.type === 'tool_call' && b.status === 'running'
+              )
+              if (lastRunningToolBlock) {
                 messagesStore.applyBlockOperation({
                   type: 'update',
-                  blockId: lastToolBlock.id,
+                  blockId: lastRunningToolBlock.id,
                   updates: { result: event.result, status: 'complete' as const },
                 })
               }
@@ -702,14 +704,16 @@ async function handleRegenerate(assistantMsgId: string) {
           status: 'running',
         })
       } else if (event.type === 'tool_result') {
-        // Update tool call block with result
+        // Update tool call block with result - find the last RUNNING tool call block
         const currentMsg = messagesStore.getMessage(assistantMsgId)
         if (currentMsg) {
-          const lastToolBlock = [...currentMsg.blocks].reverse().find(b => b.type === 'tool_call')
-          if (lastToolBlock) {
+          const lastRunningToolBlock = [...currentMsg.blocks].reverse().find(
+            b => b.type === 'tool_call' && b.status === 'running'
+          )
+          if (lastRunningToolBlock) {
             messagesStore.applyBlockOperation({
               type: 'update',
-              blockId: lastToolBlock.id,
+              blockId: lastRunningToolBlock.id,
               updates: { result: event.result, status: 'complete' as const },
             })
           }

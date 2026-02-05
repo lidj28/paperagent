@@ -68,6 +68,7 @@ class Message(BaseModel):
     content: str
     references: list[str] = []
     timestamp: str
+    blocks: list[dict] = []
 
 
 class MessageListResponse(BaseModel):
@@ -353,6 +354,7 @@ async def get_messages(
                 content=m.content,
                 references=m.references,
                 timestamp=m.timestamp.isoformat() if isinstance(m.timestamp, datetime) else m.timestamp,
+                blocks=m.blocks if hasattr(m, 'blocks') else [],
             )
             for m in messages
         ],
@@ -538,6 +540,7 @@ async def get_thread_messages(
                 content=m.content,
                 references=m.references,
                 timestamp=m.timestamp.isoformat() if isinstance(m.timestamp, datetime) else m.timestamp,
+                blocks=m.blocks if hasattr(m, 'blocks') else [],
             )
             for m in messages
         ],
