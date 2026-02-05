@@ -1,20 +1,45 @@
 """MCP 客户端实现
 
-通过 stdio 与 MCP Server 进行 JSON-RPC 通信。
+使用官方 MCP Python SDK 与 MCP Server 通信。
+支持三种传输协议: stdio, SSE, Streamable HTTP。
+参考 cherry-studio 实现。
 """
 
 import asyncio
-import json
 import logging
 import os
-import subprocess
 import sys
-from dataclasses import dataclass
-from typing import Any, Optional
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Callable, Optional
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.client.sse import sse_client
+from mcp.client.streamable_http import streamablehttp_client
 
 from src.services.mcp.config import MCPServerConfig
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class MCPLogEntry:
+    """MCP 日志条目"""
+
+    timestamp: str
+    level: str  # 'info' | 'warn' | 'error' | 'debug'
+    message: str
+    source: str = ""  # 'stdout' | 'stderr' | 'client'
+
+    def to_dict(self) -> dict:
+        return {
+            "timestamp": self.timestamp,
+            "level": self.level,
+            "message": self.message,
+            "source": self.source,
+        }
 
 
 class MCPError(Exception):
@@ -57,6 +82,15 @@ class MCPToolDefinition:
             input_schema=data.get("inputSchema", {}),
         )
 
+    @classmethod
+    def from_sdk_tool(cls, tool) -> "MCPToolDefinition":
+        """从 SDK 工具对象创建"""
+        return cls(
+            name=tool.name,
+            description=tool.description or "",
+            input_schema=tool.inputSchema if hasattr(tool, 'inputSchema') else {},
+        )
+
 
 @dataclass
 class MCPResourceDefinition:
@@ -76,145 +110,264 @@ class MCPResourceDefinition:
             mime_type=data.get("mimeType", ""),
         )
 
+    @classmethod
+    def from_sdk_resource(cls, resource) -> "MCPResourceDefinition":
+        """从 SDK 资源对象创建"""
+        return cls(
+            uri=str(resource.uri) if hasattr(resource, 'uri') else "",
+            name=resource.name if hasattr(resource, 'name') else "",
+            description=resource.description if hasattr(resource, 'description') else "",
+            mime_type=resource.mimeType if hasattr(resource, 'mimeType') else "",
+        )
+
 
 class MCPClient:
-    """MCP 客户端 - 通过 stdio 与 MCP Server 通信
+    """MCP 客户端 - 使用官方 MCP SDK 与 MCP Server 通信
 
     实现 MCP 协议的客户端，支持:
     - 工具调用 (tools/call)
     - 资源读取 (resources/read)
     - 工具列表 (tools/list)
     - 资源列表 (resources/list)
+    - 日志收集和流式传输
     """
 
     PROTOCOL_VERSION = "2024-11-05"
+    MAX_LOG_ENTRIES = 1000
 
     def __init__(self, config: MCPServerConfig):
         self.config = config
-        self._process: Optional[subprocess.Popen] = None
+        self._session: Optional[ClientSession] = None
+        self._read_stream = None
+        self._write_stream = None
+        self._context_manager = None
+        self._session_context = None
         self._initialized = False
-        self._request_id = 0
-        self._pending_requests: dict[int, asyncio.Future] = {}
-        self._reader_task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
 
         # Server 能力
         self.server_info: Optional[dict] = None
         self.capabilities: dict = {}
 
+        # 日志存储
+        self._logs: deque[MCPLogEntry] = deque(maxlen=self.MAX_LOG_ENTRIES)
+        self._log_callbacks: list[Callable[[MCPLogEntry], None]] = []
+
+    def add_log(self, level: str, message: str, source: str = "client") -> None:
+        """添加日志条目"""
+        entry = MCPLogEntry(
+            timestamp=datetime.utcnow().isoformat() + "Z",
+            level=level,
+            message=message,
+            source=source,
+        )
+        self._logs.append(entry)
+        # 通知所有监听器
+        for callback in self._log_callbacks:
+            try:
+                callback(entry)
+            except Exception as e:
+                logger.warning(f"Log callback error: {e}")
+
+    def subscribe_logs(self, callback: Callable[[MCPLogEntry], None]) -> Callable[[], None]:
+        """订阅日志更新，返回取消订阅函数"""
+        self._log_callbacks.append(callback)
+
+        def unsubscribe():
+            if callback in self._log_callbacks:
+                self._log_callbacks.remove(callback)
+
+        return unsubscribe
+
+    def get_logs(
+        self,
+        level: Optional[str] = None,
+        limit: int = 100,
+        since: Optional[str] = None,
+    ) -> list[dict]:
+        """获取日志列表"""
+        logs = list(self._logs)
+
+        # 按时间过滤
+        if since:
+            logs = [log for log in logs if log.timestamp > since]
+
+        # 按级别过滤
+        if level and level != "all":
+            logs = [log for log in logs if log.level == level]
+
+        # 返回最新的 limit 条
+        return [log.to_dict() for log in logs[-limit:]]
+
+    def clear_logs(self) -> None:
+        """清空日志"""
+        self._logs.clear()
+
     @property
     def is_connected(self) -> bool:
         """是否已连接"""
-        return self._process is not None and self._process.poll() is None
+        return self._session is not None and self._initialized
 
     async def connect(self) -> None:
-        """启动 MCP Server 进程并初始化连接"""
+        """启动 MCP Server 进程并初始化连接
+
+        根据配置的 transport 类型选择连接方式:
+        - stdio: 启动子进程通过 stdin/stdout 通信
+        - sse: 连接到 SSE 端点
+        - streamable-http: 连接到 Streamable HTTP 端点
+        """
         if self.is_connected:
             logger.warning(f"MCP Server {self.config.name} is already connected")
             return
 
+        transport = self.config.transport.lower()
+
         try:
-            # 准备环境变量
-            env = os.environ.copy()
-            env.update(self.config.resolve_env())
-
-            # 构建完整命令
-            cmd = [self.config.command] + self.config.args
-
-            logger.info(f"Starting MCP Server {self.config.name}: {' '.join(cmd)}")
-
-            # 启动进程
-            # Windows 需要特殊处理
-            if sys.platform == "win32":
-                self._process = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=env,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
+            if transport == "stdio":
+                await self._connect_stdio()
+            elif transport == "sse":
+                await self._connect_sse()
+            elif transport in ("streamable-http", "streamable_http", "http"):
+                await self._connect_streamable_http()
             else:
-                self._process = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=env,
-                )
+                raise MCPConnectionError(f"Unsupported transport type: {transport}")
 
-            # 启动读取器任务
-            self._reader_task = asyncio.create_task(self._reader_loop())
+            # 创建 ClientSession
+            self._session_context = ClientSession(self._read_stream, self._write_stream)
+            self._session = await self._session_context.__aenter__()
 
             # 初始化连接
             await self._initialize()
 
-            logger.info(f"MCP Server {self.config.name} connected successfully")
+            self.add_log("info", f"Server connected successfully via {transport}", "client")
+            logger.info(f"MCP Server {self.config.name} connected successfully via {transport}")
 
         except Exception as e:
+            self.add_log("error", f"Failed to connect: {e}", "client")
             logger.error(f"Failed to connect to MCP Server {self.config.name}: {e}")
             await self.disconnect()
             raise MCPConnectionError(f"Failed to connect: {e}")
+
+    async def _connect_stdio(self) -> None:
+        """使用 stdio 传输连接"""
+        # 准备环境变量
+        env = os.environ.copy()
+        env.update(self.config.resolve_env())
+
+        # 构建 StdioServerParameters
+        server_params = StdioServerParameters(
+            command=self.config.command,
+            args=self.config.args,
+            env=env,
+        )
+
+        cmd_str = f"{self.config.command} {' '.join(self.config.args)}"
+        self.add_log("info", f"Starting server: {cmd_str}", "client")
+        logger.info(f"Starting MCP Server {self.config.name}: {cmd_str}")
+
+        # 使用官方 SDK 的 stdio_client
+        self._context_manager = stdio_client(server_params)
+        self._read_stream, self._write_stream = await self._context_manager.__aenter__()
+
+    async def _connect_sse(self) -> None:
+        """使用 SSE 传输连接"""
+        if not self.config.url:
+            raise MCPConnectionError("SSE transport requires a URL")
+
+        self.add_log("info", f"Connecting to SSE endpoint: {self.config.url}", "client")
+        logger.info(f"Connecting MCP Server {self.config.name} to SSE: {self.config.url}")
+
+        # 转换超时从 ms 到 s
+        timeout_seconds = self.config.timeout / 1000
+
+        # 使用官方 SDK 的 sse_client
+        self._context_manager = sse_client(
+            url=self.config.url,
+            headers=self.config.headers if self.config.headers else None,
+            timeout=timeout_seconds,
+            sse_read_timeout=timeout_seconds * 10,  # SSE 读取超时更长
+        )
+        self._read_stream, self._write_stream = await self._context_manager.__aenter__()
+
+    async def _connect_streamable_http(self) -> None:
+        """使用 Streamable HTTP 传输连接"""
+        if not self.config.url:
+            raise MCPConnectionError("Streamable HTTP transport requires a URL")
+
+        self.add_log("info", f"Connecting to HTTP endpoint: {self.config.url}", "client")
+        logger.info(f"Connecting MCP Server {self.config.name} to HTTP: {self.config.url}")
+
+        # 转换超时从 ms 到 s
+        timeout_seconds = self.config.timeout / 1000
+
+        # 使用官方 SDK 的 streamablehttp_client
+        self._context_manager = streamablehttp_client(
+            url=self.config.url,
+            headers=self.config.headers if self.config.headers else None,
+            timeout=timeout_seconds,
+            sse_read_timeout=timeout_seconds * 10,
+        )
+        self._read_stream, self._write_stream = await self._context_manager.__aenter__()
 
     async def disconnect(self) -> None:
         """关闭连接和进程"""
         self._initialized = False
 
-        # 取消读取器任务
-        if self._reader_task:
-            self._reader_task.cancel()
+        # 关闭 session
+        if self._session_context:
             try:
-                await self._reader_task
-            except asyncio.CancelledError:
-                pass
-            self._reader_task = None
-
-        # 取消所有待处理请求
-        for future in self._pending_requests.values():
-            if not future.done():
-                future.cancel()
-        self._pending_requests.clear()
-
-        # 终止进程
-        if self._process:
-            try:
-                self._process.terminate()
-                self._process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
+                await self._session_context.__aexit__(None, None, None)
             except Exception as e:
-                logger.warning(f"Error terminating MCP Server process: {e}")
-            self._process = None
+                logger.warning(f"Error closing session: {e}")
+            self._session_context = None
+            self._session = None
 
+        # 关闭 transport
+        if self._context_manager:
+            try:
+                await self._context_manager.__aexit__(None, None, None)
+            except Exception as e:
+                logger.warning(f"Error closing transport: {e}")
+            self._context_manager = None
+            self._read_stream = None
+            self._write_stream = None
+
+        self.add_log("info", "Server disconnected", "client")
         logger.info(f"MCP Server {self.config.name} disconnected")
 
     async def _initialize(self) -> None:
         """初始化 MCP 连接"""
-        # 发送 initialize 请求
-        result = await self._send_request(
-            "initialize",
-            {
-                "protocolVersion": self.PROTOCOL_VERSION,
-                "capabilities": {
-                    "roots": {"listChanged": True},
-                    "sampling": {},
-                },
-                "clientInfo": {
-                    "name": "paperagent",
-                    "version": "1.0.0",
-                },
-            },
-        )
+        self.add_log("debug", "Sending initialize request", "client")
 
-        self.server_info = result.get("serverInfo", {})
-        self.capabilities = result.get("capabilities", {})
+        # 使用 SDK 的 initialize 方法
+        result = await self._session.initialize()
 
-        # 发送 initialized 通知
-        await self._send_notification("notifications/initialized", {})
+        # 提取服务器信息
+        if hasattr(result, 'serverInfo') and result.serverInfo:
+            self.server_info = {
+                "name": result.serverInfo.name if hasattr(result.serverInfo, 'name') else "unknown",
+                "version": result.serverInfo.version if hasattr(result.serverInfo, 'version') else "unknown",
+            }
+        else:
+            self.server_info = {"name": "unknown", "version": "unknown"}
+
+        # 提取能力
+        if hasattr(result, 'capabilities') and result.capabilities:
+            self.capabilities = {}
+            if hasattr(result.capabilities, 'tools') and result.capabilities.tools:
+                self.capabilities['tools'] = True
+            if hasattr(result.capabilities, 'resources') and result.capabilities.resources:
+                self.capabilities['resources'] = True
+            if hasattr(result.capabilities, 'prompts') and result.capabilities.prompts:
+                self.capabilities['prompts'] = True
+        else:
+            self.capabilities = {}
 
         self._initialized = True
+        server_name = self.server_info.get("name", "unknown")
+        self.add_log("info", f"Initialized: {server_name}", "client")
         logger.info(
-            f"MCP Server {self.config.name} initialized: {self.server_info.get('name', 'unknown')}"
+            f"MCP Server {self.config.name} initialized: {server_name}"
         )
 
     async def list_tools(self) -> list[MCPToolDefinition]:
@@ -222,44 +375,48 @@ class MCPClient:
         if not self._initialized:
             raise MCPConnectionError("Not initialized")
 
-        result = await self._send_request("tools/list", {})
-        tools = result.get("tools", [])
+        result = await self._session.list_tools()
+        tools = result.tools if hasattr(result, 'tools') else []
 
-        return [MCPToolDefinition.from_dict(t) for t in tools]
+        return [MCPToolDefinition.from_sdk_tool(t) for t in tools]
 
     async def call_tool(self, name: str, arguments: dict) -> Any:
         """调用工具"""
         if not self._initialized:
             raise MCPConnectionError("Not initialized")
 
-        result = await self._send_request(
-            "tools/call",
-            {
-                "name": name,
-                "arguments": arguments,
-            },
-        )
+        try:
+            result = await self._session.call_tool(name, arguments)
+        except asyncio.TimeoutError:
+            raise MCPTimeoutError(f"Tool call {name} timed out")
 
-        # 处理工具调用结果
-        content = result.get("content", [])
-        if result.get("isError"):
+        # 检查是否有错误
+        if hasattr(result, 'isError') and result.isError:
             error_text = ""
+            content = result.content if hasattr(result, 'content') else []
             for item in content:
-                if item.get("type") == "text":
-                    error_text += item.get("text", "")
+                if hasattr(item, 'type') and item.type == "text":
+                    error_text += item.text if hasattr(item, 'text') else ""
             raise MCPError(-3, f"Tool error: {error_text}")
 
         # 提取结果
+        content = result.content if hasattr(result, 'content') else []
         results = []
         for item in content:
-            if item.get("type") == "text":
-                results.append(item.get("text", ""))
-            elif item.get("type") == "image":
-                results.append(
-                    {"type": "image", "data": item.get("data"), "mimeType": item.get("mimeType")}
-                )
-            elif item.get("type") == "resource":
-                results.append({"type": "resource", "resource": item.get("resource")})
+            item_type = item.type if hasattr(item, 'type') else None
+            if item_type == "text":
+                results.append(item.text if hasattr(item, 'text') else "")
+            elif item_type == "image":
+                results.append({
+                    "type": "image",
+                    "data": item.data if hasattr(item, 'data') else None,
+                    "mimeType": item.mimeType if hasattr(item, 'mimeType') else None
+                })
+            elif item_type == "resource":
+                results.append({
+                    "type": "resource",
+                    "resource": item.resource if hasattr(item, 'resource') else None
+                })
 
         return results[0] if len(results) == 1 else results
 
@@ -268,137 +425,25 @@ class MCPClient:
         if not self._initialized:
             raise MCPConnectionError("Not initialized")
 
-        result = await self._send_request("resources/list", {})
-        resources = result.get("resources", [])
+        result = await self._session.list_resources()
+        resources = result.resources if hasattr(result, 'resources') else []
 
-        return [MCPResourceDefinition.from_dict(r) for r in resources]
+        return [MCPResourceDefinition.from_sdk_resource(r) for r in resources]
 
     async def read_resource(self, uri: str) -> dict:
         """读取资源"""
         if not self._initialized:
             raise MCPConnectionError("Not initialized")
 
-        result = await self._send_request(
-            "resources/read",
-            {"uri": uri},
-        )
+        result = await self._session.read_resource(uri)
 
-        contents = result.get("contents", [])
-        return contents[0] if contents else {}
-
-    async def _send_request(self, method: str, params: dict) -> dict:
-        """发送 JSON-RPC 请求并等待响应"""
-        async with self._lock:
-            self._request_id += 1
-            request_id = self._request_id
-
-        request = {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "method": method,
-            "params": params,
-        }
-
-        # 创建 Future 等待响应
-        future: asyncio.Future = asyncio.get_event_loop().create_future()
-        self._pending_requests[request_id] = future
-
-        try:
-            # 发送请求
-            await self._write_message(request)
-
-            # 等待响应
-            timeout = self.config.timeout / 1000  # 转换为秒
-            result = await asyncio.wait_for(future, timeout=timeout)
-
-            return result
-
-        except asyncio.TimeoutError:
-            self._pending_requests.pop(request_id, None)
-            raise MCPTimeoutError(f"Request {method} timed out after {timeout}s")
-        except Exception as e:
-            self._pending_requests.pop(request_id, None)
-            raise
-
-    async def _send_notification(self, method: str, params: dict) -> None:
-        """发送 JSON-RPC 通知 (无需响应)"""
-        notification = {
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        }
-        await self._write_message(notification)
-
-    async def _write_message(self, message: dict) -> None:
-        """写入消息到进程 stdin"""
-        if not self._process or not self._process.stdin:
-            raise MCPConnectionError("Process not running")
-
-        data = json.dumps(message) + "\n"
-        self._process.stdin.write(data.encode("utf-8"))
-        self._process.stdin.flush()
-
-        logger.debug(f"Sent to {self.config.name}: {data.strip()}")
-
-    async def _reader_loop(self) -> None:
-        """读取进程 stdout 的循环"""
-        if not self._process or not self._process.stdout:
-            return
-
-        try:
-            while self.is_connected:
-                # 使用线程池执行阻塞读取
-                line = await asyncio.get_event_loop().run_in_executor(
-                    None, self._process.stdout.readline
-                )
-
-                if not line:
-                    break
-
-                try:
-                    message = json.loads(line.decode("utf-8"))
-                    await self._handle_message(message)
-                except json.JSONDecodeError as e:
-                    logger.warning(f"Invalid JSON from {self.config.name}: {e}")
-
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            logger.error(f"Reader loop error for {self.config.name}: {e}")
-
-    async def _handle_message(self, message: dict) -> None:
-        """处理收到的消息"""
-        logger.debug(f"Received from {self.config.name}: {message}")
-
-        if "id" in message:
-            # 这是响应
-            request_id = message["id"]
-            future = self._pending_requests.pop(request_id, None)
-
-            if future and not future.done():
-                if "error" in message:
-                    error = message["error"]
-                    future.set_exception(
-                        MCPError(
-                            error.get("code", -1),
-                            error.get("message", "Unknown error"),
-                            error.get("data"),
-                        )
-                    )
-                else:
-                    future.set_result(message.get("result", {}))
-        else:
-            # 这是通知
-            method = message.get("method", "")
-            params = message.get("params", {})
-            await self._handle_notification(method, params)
-
-    async def _handle_notification(self, method: str, params: dict) -> None:
-        """处理服务端通知"""
-        logger.debug(f"Notification from {self.config.name}: {method}")
-
-        # 目前只记录日志，后续可以添加事件处理
-        if method == "notifications/tools/list_changed":
-            logger.info(f"Tools changed for {self.config.name}")
-        elif method == "notifications/resources/list_changed":
-            logger.info(f"Resources changed for {self.config.name}")
+        contents = result.contents if hasattr(result, 'contents') else []
+        if contents:
+            first = contents[0]
+            return {
+                "uri": first.uri if hasattr(first, 'uri') else uri,
+                "mimeType": first.mimeType if hasattr(first, 'mimeType') else None,
+                "text": first.text if hasattr(first, 'text') else None,
+                "blob": first.blob if hasattr(first, 'blob') else None,
+            }
+        return {}

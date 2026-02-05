@@ -6,11 +6,22 @@
 import asyncio
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional, Set
 
 from src.services.mcp.adapter import MCPToolAdapter
 from src.services.mcp.client import MCPClient, MCPConnectionError
 from src.services.mcp.config import MCPConfig, MCPServerConfig
+from src.services.mcp.naming import (
+    MCP_PREFIX,
+    MCP_DELIMITER,
+    generate_mcp_tool_name,
+    parse_mcp_tool_name,
+    is_mcp_tool_name,
+    to_camel_case,
+)
+
+if TYPE_CHECKING:
+    from src.services.mcp.hub.server import HubServer
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +48,7 @@ class MCPServerManager:
         self._tools: dict[str, MCPToolAdapter] = {}  # tool_name -> adapter
         self._initialized = False
         self._lock = asyncio.Lock()
+        self._hub_server: Optional["HubServer"] = None
 
     @property
     def is_initialized(self) -> bool:
@@ -111,6 +123,10 @@ class MCPServerManager:
         # 注册工具
         await self._register_server_tools(server_name, client)
 
+        # 使 Hub 缓存失效
+        if self._hub_server:
+            self._hub_server.invalidate_cache()
+
         logger.info(f"MCP Server {server_name} started")
 
     async def stop_server(self, server_name: str) -> None:
@@ -132,6 +148,10 @@ class MCPServerManager:
         # 注销工具
         self._unregister_server_tools(server_name)
 
+        # 使 Hub 缓存失效
+        if self._hub_server:
+            self._hub_server.invalidate_cache()
+
         logger.info(f"MCP Server {server_name} stopped")
 
     async def restart_server(self, server_name: str) -> None:
@@ -152,8 +172,14 @@ class MCPServerManager:
             tools = await client.list_tools()
             executor = get_tool_executor()
 
+            # 收集已存在的工具名，用于碰撞检测
+            existing_names: Set[str] = set(self._tools.keys())
+
             for mcp_tool in tools:
-                adapter = MCPToolAdapter(mcp_tool, client, server_name)
+                adapter = MCPToolAdapter(
+                    mcp_tool, client, server_name,
+                    existing_names=existing_names
+                )
                 self._tools[adapter.name] = adapter
                 executor.register(adapter)
                 logger.info(f"Registered MCP tool: {adapter.name}")
@@ -171,8 +197,9 @@ class MCPServerManager:
         try:
             from src.services.tools import get_tool_executor
 
-            # 找出该 Server 的所有工具
-            prefix = f"mcp_{server_name}_"
+            # 使用新命名格式匹配: mcp__{serverCamelCase}__
+            server_camel = to_camel_case(server_name)
+            prefix = f"{MCP_PREFIX}{server_camel}{MCP_DELIMITER}"
             to_remove = [name for name in self._tools if name.startswith(prefix)]
 
             executor = get_tool_executor()
@@ -208,12 +235,9 @@ class MCPServerManager:
             self._config.remove_server(server_name)
 
     def save_config(self, path: Optional[Path] = None) -> None:
-        """保存配置"""
+        """保存配置到 ~/.paperagent/mcp.json"""
         if not self._config:
             return
-
-        if path is None:
-            path = (self.config_path or Path.cwd()) / ".mcp.json"
 
         self._config.save(path)
 
@@ -224,9 +248,19 @@ class MCPServerManager:
 
         result = []
         for config in self._config.list_servers():
-            # 计算该 Server 的工具数量
-            prefix = f"mcp_{config.name}_"
+            # 计算该 Server 的工具数量 (使用新命名格式)
+            server_camel = to_camel_case(config.name)
+            prefix = f"{MCP_PREFIX}{server_camel}{MCP_DELIMITER}"
             tools_count = len([t for t in self._tools if t.startswith(prefix)])
+
+            # 获取客户端信息
+            client = self._clients.get(config.name)
+            server_info = {}
+            if client:
+                server_info = {
+                    "server_info": client.server_info,
+                    "capabilities": client.capabilities,
+                }
 
             result.append(
                 {
@@ -234,10 +268,14 @@ class MCPServerManager:
                     "description": config.description,
                     "command": config.command,
                     "args": config.args,
+                    "env": config.env,
+                    "transport": config.transport,
                     "enabled": config.enabled,
                     "auto_start": config.auto_start,
+                    "timeout": config.timeout,
                     "running": config.name in self._clients,
                     "tools_count": tools_count,
+                    **server_info,
                 }
             )
 
@@ -252,7 +290,9 @@ class MCPServerManager:
         if not config:
             return None
 
-        prefix = f"mcp_{server_name}_"
+        # 使用新命名格式计算工具数量
+        server_camel = to_camel_case(server_name)
+        prefix = f"{MCP_PREFIX}{server_camel}{MCP_DELIMITER}"
         tools_count = len([t for t in self._tools if t.startswith(prefix)])
 
         return {
@@ -267,34 +307,137 @@ class MCPServerManager:
         }
 
     def get_tools(self) -> list[dict]:
-        """获取所有 MCP 工具信息"""
-        return [tool.to_dict() for tool in self._tools.values()]
-
-    def get_tools_for_server(self, server_name: str) -> list[dict]:
-        """获取指定 Server 的工具"""
-        prefix = f"mcp_{server_name}_"
+        """获取所有 MCP 工具信息（不包括禁用的工具）"""
         return [
             tool.to_dict()
             for tool in self._tools.values()
-            if tool.name.startswith(prefix)
+            if not self._is_tool_disabled(tool.name)
+        ]
+
+    def get_tools_for_server(self, server_name: str) -> list[dict]:
+        """获取指定 Server 的工具（不包括禁用的工具）"""
+        # 使用新命名格式
+        server_camel = to_camel_case(server_name)
+        prefix = f"{MCP_PREFIX}{server_camel}{MCP_DELIMITER}"
+        return [
+            tool.to_dict()
+            for tool in self._tools.values()
+            if tool.name.startswith(prefix) and not self._is_tool_disabled(tool.name)
         ]
 
     def get_claude_tools_schema(self) -> list[dict]:
-        """获取所有 MCP 工具的 Claude API 格式"""
-        return [tool.to_claude_tool_schema() for tool in self._tools.values()]
+        """获取所有 MCP 工具的 Claude API 格式（不包括禁用的工具）"""
+        return [
+            tool.to_claude_tool_schema()
+            for tool in self._tools.values()
+            if not self._is_tool_disabled(tool.name)
+        ]
+
+    def _is_tool_disabled(self, full_tool_name: str) -> bool:
+        """检查工具是否被禁用
+
+        Args:
+            full_tool_name: 完整工具名，格式为 mcp__{server}__{tool}
+        """
+        # 使用新的命名解析
+        if not is_mcp_tool_name(full_tool_name):
+            return False
+
+        try:
+            server_camel, tool_camel = parse_mcp_tool_name(full_tool_name)
+        except ValueError:
+            return False
+
+        # 从已知的 clients 中匹配 server 名 (需要对比 camelCase 版本)
+        for server_name in self._clients.keys():
+            if to_camel_case(server_name) == server_camel:
+                config = self._config.get_server(server_name) if self._config else None
+                if config:
+                    # 获取该 server 的工具适配器，提取原始工具名
+                    adapter = self._tools.get(full_tool_name)
+                    if adapter:
+                        original_name = adapter.original_name
+                        if config.is_tool_disabled(original_name):
+                            return True
+                break
+
+        return False
+
+    def disable_tool(self, server_name: str, tool_name: str) -> bool:
+        """禁用指定 Server 的工具
+
+        Args:
+            server_name: Server 名称
+            tool_name: 工具名称（不含 mcp_ 前缀）
+
+        Returns:
+            True 如果成功禁用
+        """
+        if not self._config:
+            return False
+
+        config = self._config.get_server(server_name)
+        if not config:
+            return False
+
+        result = config.disable_tool(tool_name)
+        if result:
+            # 使 Hub 缓存失效
+            if self._hub_server:
+                self._hub_server.invalidate_cache()
+            logger.info(f"Disabled tool: {server_name}/{tool_name}")
+
+        return result
+
+    def enable_tool(self, server_name: str, tool_name: str) -> bool:
+        """启用指定 Server 的工具
+
+        Args:
+            server_name: Server 名称
+            tool_name: 工具名称
+
+        Returns:
+            True 如果成功启用
+        """
+        if not self._config:
+            return False
+
+        config = self._config.get_server(server_name)
+        if not config:
+            return False
+
+        result = config.enable_tool(tool_name)
+        if result:
+            # 使 Hub 缓存失效
+            if self._hub_server:
+                self._hub_server.invalidate_cache()
+            logger.info(f"Enabled tool: {server_name}/{tool_name}")
+
+        return result
+
+    def get_disabled_tools(self, server_name: str) -> list[str]:
+        """获取指定 Server 的禁用工具列表"""
+        if not self._config:
+            return []
+
+        config = self._config.get_server(server_name)
+        if not config:
+            return []
+
+        return config.disabled_tools.copy()
 
     async def call_tool(self, tool_name: str, arguments: dict) -> dict:
         """直接调用 MCP 工具
 
         Args:
-            tool_name: 完整工具名 (mcp_{server}_{tool}) 或简写 ({server}/{tool})
+            tool_name: 完整工具名 (mcp__{server}__{tool}) 或简写 ({server}/{tool})
         """
         # 解析工具名
-        if tool_name.startswith("mcp_"):
+        if is_mcp_tool_name(tool_name):
             full_name = tool_name
         elif "/" in tool_name:
             server, tool = tool_name.split("/", 1)
-            full_name = f"mcp_{server}_{tool}"
+            full_name = generate_mcp_tool_name(server, tool)
         else:
             raise ValueError(f"Invalid tool name format: {tool_name}")
 
@@ -306,6 +449,129 @@ class MCPServerManager:
         # 执行工具
         result = await adapter.execute(**arguments)
         return result.to_dict()
+
+    def get_server_logs(
+        self,
+        server_name: str,
+        level: str | None = None,
+        limit: int = 100,
+        since: str | None = None,
+    ) -> list[dict]:
+        """获取指定 Server 的日志"""
+        client = self._clients.get(server_name)
+        if not client:
+            return []
+        return client.get_logs(level=level, limit=limit, since=since)
+
+    def clear_server_logs(self, server_name: str) -> bool:
+        """清空指定 Server 的日志"""
+        client = self._clients.get(server_name)
+        if client:
+            client.clear_logs()
+            return True
+        return False
+
+    async def list_server_resources(self, server_name: str) -> list[dict]:
+        """获取指定 Server 的资源列表"""
+        client = self._clients.get(server_name)
+        if not client:
+            raise ValueError(f"Server not running: {server_name}")
+
+        resources = await client.list_resources()
+        return [
+            {
+                "uri": r.uri,
+                "name": r.name,
+                "description": r.description,
+                "mime_type": r.mime_type,
+            }
+            for r in resources
+        ]
+
+    async def read_server_resource(self, server_name: str, uri: str) -> dict:
+        """读取指定 Server 的资源"""
+        client = self._clients.get(server_name)
+        if not client:
+            raise ValueError(f"Server not running: {server_name}")
+
+        return await client.read_resource(uri)
+
+    async def check_server_health(self, server_name: str) -> dict:
+        """检查 Server 健康状态"""
+        client = self._clients.get(server_name)
+        if not client:
+            return {"status": "stopped", "healthy": False}
+
+        if not client.is_connected:
+            return {"status": "disconnected", "healthy": False}
+
+        try:
+            # 尝试列出工具作为健康检查
+            await asyncio.wait_for(client.list_tools(), timeout=5)
+            return {"status": "running", "healthy": True}
+        except asyncio.TimeoutError:
+            return {"status": "timeout", "healthy": False}
+        except Exception as e:
+            return {"status": "error", "healthy": False, "error": str(e)}
+
+    def get_hub_server(self) -> "HubServer":
+        """获取 Hub Server（懒加载）
+
+        Hub Server 聚合所有活跃的 MCP 服务器，提供 search/exec 两个元工具。
+        用于 Auto 模式下的 MCP 工具发现和调用。
+
+        Returns:
+            HubServer 实例
+        """
+        if self._hub_server is None:
+            from src.services.mcp.hub.server import HubServer
+            self._hub_server = HubServer(self)
+            logger.info("Hub Server created")
+        return self._hub_server
+
+    async def get_all_active_tools(self) -> list[dict]:
+        """获取所有运行中 Server 的工具（供 Hub 使用）
+
+        遍历所有运行中的 MCP Server，收集其工具定义。
+        不包括被禁用的工具。
+
+        Returns:
+            工具定义列表，每个元素包含:
+            - server_id: server 唯一标识
+            - server_name: server 名称
+            - name: 工具名称
+            - description: 工具描述
+            - input_schema: 输入参数 JSON Schema
+        """
+        tools = []
+
+        for server_name, client in self._clients.items():
+            # 获取该 server 的禁用工具列表
+            disabled = set(self.get_disabled_tools(server_name))
+
+            try:
+                # 获取该 server 的工具
+                mcp_tools = await client.list_tools()
+                for t in mcp_tools:
+                    # 跳过禁用的工具
+                    if t.name in disabled:
+                        logger.debug(f"Skipping disabled tool: {server_name}/{t.name}")
+                        continue
+
+                    tools.append({
+                        "server_id": server_name,
+                        "server_name": server_name,
+                        "name": t.name,
+                        "description": t.description or "",
+                        "input_schema": t.input_schema if hasattr(t, 'input_schema') else {},
+                        "output_schema": t.output_schema if hasattr(t, 'output_schema') else None,
+                    })
+            except Exception as e:
+                logger.warning(f"Failed to get tools from {server_name}: {e}")
+                continue
+
+        logger.debug(f"Collected {len(tools)} tools from {len(self._clients)} active servers")
+        return tools
 
 
 # ============ 全局单例 ============

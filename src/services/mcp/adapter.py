@@ -2,12 +2,24 @@
 
 将 MCP 工具适配为系统 Tool 基类，使 MCP 工具能够
 与现有工具系统无缝集成。
+
+工具命名格式: mcp__{server}__{tool} (对齐 Cherry Studio)
 """
 
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Set
 
+from src.services.mcp.naming import (
+    generate_mcp_tool_name,
+    MCP_PREFIX,
+    MCP_DELIMITER,
+)
+from src.services.mcp.telemetry import get_mcp_telemetry, SpanStatus
+from src.services.mcp.cancellation import (
+    get_task_manager,
+    CancellationError,
+)
 from src.services.tools import (
     Tool,
     ToolCategory,
@@ -39,7 +51,7 @@ class MCPToolAdapter(Tool):
 
     特点:
     - 自动从 MCP 工具定义生成 ToolParameter
-    - 命名空间隔离 (mcp_{server_name}_{tool_name})
+    - 命名格式: mcp__{server}__{tool} (对齐 Cherry Studio)
     - 默认为 NETWORK 安全级别
     - 支持异步执行
     """
@@ -51,6 +63,7 @@ class MCPToolAdapter(Tool):
         server_name: str,
         category: Optional[ToolCategory] = None,
         security_level: Optional[ToolSecurityLevel] = None,
+        existing_names: Optional[Set[str]] = None,
     ):
         """初始化 MCP 工具适配器
 
@@ -60,12 +73,14 @@ class MCPToolAdapter(Tool):
             server_name: 所属 Server 名称
             category: 工具类别 (默认自动推断)
             security_level: 安全级别 (默认 NETWORK)
+            existing_names: 已存在的工具名集合 (用于碰撞检测)
         """
         # 保存原始信息
         self._mcp_tool = mcp_tool
         self._client = client
         self._server_name = server_name
         self._original_name = mcp_tool.name
+        self._raw_input_schema = mcp_tool.input_schema or {}
 
         # 从 MCP 工具定义构造 Tool 参数
         parameters = self._convert_schema(mcp_tool.input_schema)
@@ -78,9 +93,14 @@ class MCPToolAdapter(Tool):
         if security_level is None:
             security_level = ToolSecurityLevel.NETWORK
 
+        # 生成工具名称 (mcp__{server}__{tool} 格式)
+        tool_name = generate_mcp_tool_name(
+            server_name, mcp_tool.name, existing_names
+        )
+
         # 调用父类初始化
         super().__init__(
-            name=f"mcp_{server_name}_{mcp_tool.name}",  # 命名空间隔离
+            name=tool_name,
             description=mcp_tool.description or f"MCP tool from {server_name}",
             category=category,
             parameters=parameters,
@@ -98,21 +118,51 @@ class MCPToolAdapter(Tool):
         return self._original_name
 
     async def execute(self, **kwargs) -> ToolResult:
-        """执行 MCP 工具调用"""
+        """执行 MCP 工具调用
+
+        支持取消和遥测追踪。
+        """
         start_time = time.time()
+
+        # 创建任务（可取消）
+        task_manager = get_task_manager()
+        task = await task_manager.create_task(
+            tool_name=self._original_name,
+            server_name=self._server_name,
+            arguments=kwargs,
+        )
+        task.start()
+
+        # 创建遥测 Span
+        telemetry = get_mcp_telemetry()
+        span = telemetry.start_span(
+            tool_name=self._original_name,
+            server_name=self._server_name,
+            arguments=kwargs,
+            metadata={"task_id": task.id},
+        )
 
         try:
             logger.info(
                 f"Calling MCP tool {self._server_name}/{self._original_name} "
-                f"with args: {kwargs}"
+                f"with args: {kwargs} [task={task.id}]"
             )
 
-            # 调用 MCP 工具
-            result = await self._client.call_tool(self._original_name, kwargs)
+            # 使用可取消的执行方式
+            result = await task_manager.run_with_cancellation(
+                self._client.call_tool(self._original_name, kwargs),
+                task.token,
+            )
 
             execution_time = time.time() - start_time
             self._call_count += 1
             self._total_time += execution_time
+
+            # 标记任务完成
+            task.complete(result)
+
+            # 完成 Span - 成功
+            span.finish(SpanStatus.SUCCESS, result)
 
             logger.info(
                 f"MCP tool {self._server_name}/{self._original_name} "
@@ -126,11 +176,45 @@ class MCPToolAdapter(Tool):
                 metadata={
                     "server": self._server_name,
                     "tool": self._original_name,
+                    "span_id": span.id,
+                    "task_id": task.id,
+                },
+            )
+
+        except CancellationError as e:
+            execution_time = time.time() - start_time
+
+            # 完成 Span - 取消
+            span.finish(SpanStatus.CANCELLED, error=str(e))
+
+            logger.warning(
+                f"MCP tool {self._server_name}/{self._original_name} "
+                f"cancelled: {e}"
+            )
+
+            return ToolResult(
+                success=False,
+                data=None,
+                error=f"Cancelled: {e}",
+                execution_time=execution_time,
+                metadata={
+                    "server": self._server_name,
+                    "tool": self._original_name,
+                    "span_id": span.id,
+                    "task_id": task.id,
+                    "cancelled": True,
                 },
             )
 
         except Exception as e:
             execution_time = time.time() - start_time
+
+            # 标记任务失败
+            task.fail(str(e))
+
+            # 完成 Span - 错误
+            span.finish(SpanStatus.ERROR, error=str(e))
+
             logger.error(
                 f"MCP tool {self._server_name}/{self._original_name} "
                 f"failed: {e}"
@@ -144,6 +228,8 @@ class MCPToolAdapter(Tool):
                 metadata={
                     "server": self._server_name,
                     "tool": self._original_name,
+                    "span_id": span.id,
+                    "task_id": task.id,
                 },
             )
 
@@ -203,10 +289,11 @@ class MCPToolAdapter(Tool):
         return {
             "name": self.name,
             "original_name": self._original_name,
-            "server_name": self._server_name,
+            "server": self._server_name,
             "description": self.description,
             "category": self.category.value,
             "security_level": self.security_level.value,
+            "inputSchema": self._raw_input_schema,
             "parameters": [
                 {
                     "name": p.name,
@@ -217,4 +304,24 @@ class MCPToolAdapter(Tool):
                 for p in self.parameters
             ],
             "stats": self.get_stats(),
+        }
+
+    def to_claude_tool_schema(self) -> dict:
+        """转换为 Claude API 工具定义格式
+
+        返回符合 Anthropic Claude API 工具定义的字典:
+        {
+            "name": "tool_name",
+            "description": "Tool description",
+            "input_schema": {
+                "type": "object",
+                "properties": {...},
+                "required": [...]
+            }
+        }
+        """
+        return {
+            "name": self.name,
+            "description": self.description or f"MCP tool from {self._server_name}",
+            "input_schema": self._raw_input_schema,
         }

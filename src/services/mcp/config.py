@@ -15,17 +15,26 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class MCPServerConfig:
-    """MCP Server 配置"""
+    """MCP Server 配置
+
+    支持三种传输类型:
+    - stdio: 通过 stdin/stdout 通信 (需要 command + args)
+    - sse: 通过 Server-Sent Events 通信 (需要 url)
+    - streamable-http: 通过 Streamable HTTP 通信 (需要 url)
+    """
 
     name: str  # 唯一标识
-    command: str  # 启动命令 (如 "npx", "python", "cmd")
-    args: list[str] = field(default_factory=list)  # 命令参数
+    command: str = ""  # 启动命令 (stdio 模式, 如 "npx", "python", "cmd")
+    args: list[str] = field(default_factory=list)  # 命令参数 (stdio 模式)
     description: str = ""  # 描述
     env: dict[str, str] = field(default_factory=dict)  # 环境变量
-    transport: str = "stdio"  # 传输类型: stdio | http
+    transport: str = "stdio"  # 传输类型: stdio | sse | streamable-http
+    url: str = ""  # 服务器 URL (sse/streamable-http 模式)
+    headers: dict[str, str] = field(default_factory=dict)  # 自定义 HTTP 头 (sse/streamable-http)
     enabled: bool = True  # 是否启用
     timeout: int = 30000  # 超时(ms)
     auto_start: bool = False  # 是否自动启动
+    disabled_tools: list[str] = field(default_factory=list)  # 禁用的工具名列表
 
     @classmethod
     def from_dict(cls, name: str, data: dict) -> "MCPServerConfig":
@@ -37,23 +46,59 @@ class MCPServerConfig:
             description=data.get("description", ""),
             env=data.get("env", {}),
             transport=data.get("transport", "stdio"),
+            url=data.get("url", ""),
+            headers=data.get("headers", {}),
             enabled=data.get("enabled", True),
             timeout=data.get("timeout", 30000),
             auto_start=data.get("autoStart", False),
+            disabled_tools=data.get("disabledTools", []),
         )
 
     def to_dict(self) -> dict:
         """转换为字典"""
-        return {
-            "command": self.command,
-            "args": self.args,
+        result = {
+            "transport": self.transport,
             "description": self.description,
             "env": self.env,
-            "transport": self.transport,
             "enabled": self.enabled,
             "timeout": self.timeout,
             "autoStart": self.auto_start,
+            "disabledTools": self.disabled_tools,
         }
+        if self.transport == "stdio":
+            result["command"] = self.command
+            result["args"] = self.args
+        else:
+            result["url"] = self.url
+            if self.headers:
+                result["headers"] = self.headers
+        return result
+
+    def is_tool_disabled(self, tool_name: str) -> bool:
+        """检查工具是否被禁用"""
+        return tool_name in self.disabled_tools
+
+    def disable_tool(self, tool_name: str) -> bool:
+        """禁用指定工具
+
+        Returns:
+            True 如果成功禁用，False 如果已经禁用
+        """
+        if tool_name not in self.disabled_tools:
+            self.disabled_tools.append(tool_name)
+            return True
+        return False
+
+    def enable_tool(self, tool_name: str) -> bool:
+        """启用指定工具（从禁用列表移除）
+
+        Returns:
+            True 如果成功启用，False 如果本来就没禁用
+        """
+        if tool_name in self.disabled_tools:
+            self.disabled_tools.remove(tool_name)
+            return True
+        return False
 
     def resolve_env(self) -> dict[str, str]:
         """解析环境变量 - 支持 ${VAR} 语法引用系统环境变量"""
@@ -72,37 +117,40 @@ class MCPConfig:
     """MCP 配置集合"""
 
     servers: dict[str, MCPServerConfig] = field(default_factory=dict)
+    _config_path: Optional[Path] = field(default=None, repr=False)
 
     @classmethod
-    def load(cls, project_path: Optional[Path] = None) -> "MCPConfig":
-        """加载配置 - 合并项目级和用户级
-
-        优先级: 项目级 > 用户级
+    def load(cls, config_path: Optional[Path] = None) -> "MCPConfig":
+        """加载配置
+        
+        配置存储位置: {project}/data/mcp.json
+        注意: 项目根目录的 .mcp.json 是给 Claude Code 用的，不是给 PaperAgent 用的
         """
         config = cls()
 
-        # 1. 加载用户级配置 (~/.paperagent/mcp.json)
-        user_config_path = Path.home() / ".paperagent" / "mcp.json"
-        if user_config_path.exists():
-            try:
-                config._load_from_file(user_config_path)
-                logger.info(f"Loaded user MCP config from {user_config_path}")
-            except Exception as e:
-                logger.warning(f"Failed to load user MCP config: {e}")
+        # 配置文件位置 - 使用项目 data 目录
+        if config_path is None:
+            # 从代码位置推断项目根目录
+            project_root = Path(__file__).parent.parent.parent.parent  # src/services/mcp -> project root
+            config_path = project_root / "data" / "mcp.json"
 
-        # 2. 加载项目级配置 (.mcp.json)
-        if project_path is None:
-            project_path = Path.cwd()
-
-        project_config_path = project_path / ".mcp.json"
-        if project_config_path.exists():
+        if config_path.exists():
             try:
-                config._load_from_file(project_config_path)
-                logger.info(f"Loaded project MCP config from {project_config_path}")
+                config._load_from_file(config_path)
+                logger.info(f"Loaded MCP config from {config_path}")
             except Exception as e:
-                logger.warning(f"Failed to load project MCP config: {e}")
+                logger.warning(f"Failed to load MCP config: {e}")
+        else:
+            logger.info(f"No MCP config found at {config_path}, starting with empty config")
+            # 确保配置目录存在
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # 保存配置文件路径以便后续保存
+        config._config_path = config_path
 
         return config
+
+
 
     def _load_from_file(self, path: Path) -> None:
         """从文件加载配置并合并"""
@@ -114,8 +162,16 @@ class MCPConfig:
             # 项目级配置会覆盖用户级配置
             self.servers[name] = MCPServerConfig.from_dict(name, server_data)
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Optional[Path] = None) -> None:
         """保存配置到文件"""
+        if path is None:
+            if self._config_path:
+                path = self._config_path
+            else:
+                # 默认保存到项目 data 目录
+                project_root = Path(__file__).parent.parent.parent.parent
+                path = project_root / "data" / "mcp.json"
+            
         data = {
             "mcpServers": {
                 name: config.to_dict() for name, config in self.servers.items()
@@ -156,3 +212,135 @@ class MCPConfig:
     def list_auto_start_servers(self) -> list[MCPServerConfig]:
         """列出所有自动启动的 Server 配置"""
         return [s for s in self.servers.values() if s.enabled and s.auto_start]
+
+
+@dataclass
+class MCPSettings:
+    """MCP 全局设置
+
+    与前端 McpSettings.vue 对应的设置项
+    """
+
+    # Connection settings
+    default_timeout: int = 30  # 秒
+    max_retries: int = 3
+    retry_delay: int = 1000  # 毫秒
+
+    # Trust settings
+    trust_mode: str = "prompt"  # "always" | "prompt" | "never"
+    trusted_servers: list[str] = field(default_factory=list)
+
+    # Logging settings
+    log_level: str = "info"  # "debug" | "info" | "warn" | "error"
+    max_log_entries: int = 1000
+    persist_logs: bool = False
+
+    # Performance settings
+    max_concurrent_calls: int = 5
+    cache_tool_results: bool = True
+    cache_ttl: int = 300  # 秒
+
+    # Auto-start settings
+    auto_start_enabled: bool = True
+    auto_start_servers: list[str] = field(default_factory=list)
+
+    _settings_path: Optional[Path] = field(default=None, repr=False)
+
+    @classmethod
+    def load(cls, settings_path: Optional[Path] = None) -> "MCPSettings":
+        """加载设置
+
+        设置存储位置: {project}/data/mcp_settings.json
+        """
+        settings = cls()
+
+        if settings_path is None:
+            project_root = Path(__file__).parent.parent.parent.parent
+            settings_path = project_root / "data" / "mcp_settings.json"
+
+        if settings_path.exists():
+            try:
+                with open(settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                settings = cls.from_dict(data)
+                logger.info(f"Loaded MCP settings from {settings_path}")
+            except Exception as e:
+                logger.warning(f"Failed to load MCP settings: {e}")
+        else:
+            logger.info(f"No MCP settings found at {settings_path}, using defaults")
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
+
+        settings._settings_path = settings_path
+        return settings
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "MCPSettings":
+        """从字典创建设置"""
+        return cls(
+            default_timeout=data.get("defaultTimeout", 30),
+            max_retries=data.get("maxRetries", 3),
+            retry_delay=data.get("retryDelay", 1000),
+            trust_mode=data.get("trustMode", "prompt"),
+            trusted_servers=data.get("trustedServers", []),
+            log_level=data.get("logLevel", "info"),
+            max_log_entries=data.get("maxLogEntries", 1000),
+            persist_logs=data.get("persistLogs", False),
+            max_concurrent_calls=data.get("maxConcurrentCalls", 5),
+            cache_tool_results=data.get("cacheToolResults", True),
+            cache_ttl=data.get("cacheTTL", 300),
+            auto_start_enabled=data.get("autoStartEnabled", True),
+            auto_start_servers=data.get("autoStartServers", []),
+        )
+
+    def to_dict(self) -> dict:
+        """转换为字典（前端格式）"""
+        return {
+            "defaultTimeout": self.default_timeout,
+            "maxRetries": self.max_retries,
+            "retryDelay": self.retry_delay,
+            "trustMode": self.trust_mode,
+            "trustedServers": self.trusted_servers,
+            "logLevel": self.log_level,
+            "maxLogEntries": self.max_log_entries,
+            "persistLogs": self.persist_logs,
+            "maxConcurrentCalls": self.max_concurrent_calls,
+            "cacheToolResults": self.cache_tool_results,
+            "cacheTTL": self.cache_ttl,
+            "autoStartEnabled": self.auto_start_enabled,
+            "autoStartServers": self.auto_start_servers,
+        }
+
+    def save(self, path: Optional[Path] = None) -> None:
+        """保存设置到文件"""
+        if path is None:
+            if self._settings_path:
+                path = self._settings_path
+            else:
+                project_root = Path(__file__).parent.parent.parent.parent
+                path = project_root / "data" / "mcp_settings.json"
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
+
+        logger.info(f"Saved MCP settings to {path}")
+
+
+# 全局设置实例（延迟初始化）
+_mcp_settings: Optional[MCPSettings] = None
+
+
+def get_mcp_settings() -> MCPSettings:
+    """获取 MCP 设置单例"""
+    global _mcp_settings
+    if _mcp_settings is None:
+        _mcp_settings = MCPSettings.load()
+    return _mcp_settings
+
+
+def reload_mcp_settings() -> MCPSettings:
+    """重新加载设置"""
+    global _mcp_settings
+    _mcp_settings = MCPSettings.load()
+    return _mcp_settings

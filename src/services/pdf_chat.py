@@ -5,12 +5,15 @@
 
 import asyncio
 import json
+import logging
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import AsyncGenerator, Optional
 import uuid
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 from src.config import get_settings
 from src.models.pdf_chat import (
@@ -186,6 +189,7 @@ class PDFChatService:
         message: str,
         selection: Optional[SelectionContext] = None,
         max_history: int = 10,
+        system_prompt: Optional[str] = None,
         provider_id: Optional[str] = None,
         model_id: Optional[str] = None,
         provider_type: Optional[str] = None,
@@ -202,6 +206,7 @@ class PDFChatService:
             message: 用户消息
             selection: 选区上下文
             max_history: 包含的历史消息轮数
+            system_prompt: 自定义系统提示词（可选）
             provider_id: LLM提供商ID
             model_id: 模型ID
             provider_type: Provider类型 (openai/anthropic/gemini等)
@@ -257,18 +262,27 @@ class PDFChatService:
         else:
             history = self._get_chat_history(session_id, max_history)
 
-        # 构建提示词
-        prompt = self._build_prompt(message, context, history, selection, intent)
-
         # 获取 MCP 工具（如果启用）
         mcp_tools = []
+        hub_system_prompt = None
         if mcp_mode and mcp_mode != 'off':
-            mcp_tools = await self._get_mcp_tools(mcp_mode, mcp_servers)
+            mcp_tools, hub_system_prompt = await self._get_mcp_tools(mcp_mode, mcp_servers)
             import logging
             logging.info(
                 f"[PDF Chat] MCP工具获取: mode={mcp_mode}, servers={mcp_servers}, "
-                f"tools_count={len(mcp_tools)}, tool_names={[t.get('name') for t in mcp_tools[:5]]}"
+                f"tools_count={len(mcp_tools)}, tool_names={[t.get('name') for t in mcp_tools[:5]]}, "
+                f"has_hub_prompt={hub_system_prompt is not None}"
             )
+
+        # 构建提示词（Auto 模式时注入 Hub 系统提示）
+        effective_system_prompt = system_prompt
+        if hub_system_prompt:
+            # 在 Auto 模式下，将 Hub 系统提示与自定义系统提示合并
+            if system_prompt:
+                effective_system_prompt = f"{hub_system_prompt}\n\n---\n\n{system_prompt}"
+            else:
+                effective_system_prompt = hub_system_prompt
+        prompt = self._build_prompt(message, context, history, selection, intent, effective_system_prompt)
 
         # 调试：打印 provider 配置
         import logging
@@ -395,6 +409,7 @@ class PDFChatService:
         history: list[dict],
         selection: Optional[SelectionContext],
         intent: QueryIntent,
+        system_prompt_override: Optional[str] = None,
     ) -> str:
         """构建LLM提示词"""
         # 根据意图调整系统提示
@@ -406,7 +421,10 @@ class PDFChatService:
             QueryIntent.GENERAL: "",
         }
 
-        base_system_prompt = getattr(self.settings.llm, "default_system_prompt", "") or ""
+        if system_prompt_override is None:
+            base_system_prompt = getattr(self.settings.llm, "default_system_prompt", "") or ""
+        else:
+            base_system_prompt = system_prompt_override or ""
         intent_hint = intent_prompts.get(intent, "")
         system_prompt = "\n".join(
             p for p in [base_system_prompt.strip(), intent_hint.strip()] if p
@@ -554,6 +572,18 @@ class PDFChatService:
     def clear_thread_messages(self, thread_id: str) -> bool:
         """清空线程消息"""
         return self.db.clear_pdf_chat_thread_messages(thread_id)
+
+    def delete_message(self, message_id: str) -> bool:
+        """删除单条消息"""
+        return self.db.delete_pdf_chat_message(message_id)
+
+    def delete_messages_from(self, thread_id: str, message_id: str) -> int:
+        """删除从指定消息开始的所有后续消息（包括指定消息）"""
+        return self.db.delete_pdf_chat_messages_from(thread_id, message_id)
+
+    def update_message_blocks(self, message_id: str, blocks: list) -> bool:
+        """更新消息的 blocks（工具调用信息）"""
+        return self.db.update_pdf_chat_message_blocks(message_id, blocks)
 
     # =========================================================================
     # 私有方法
@@ -755,11 +785,71 @@ class PDFChatService:
             if buffer:
                 yield buffer
 
+    def _check_provider_tools_support(
+        self,
+        provider_type: Optional[str],
+        api_host: Optional[str],
+    ) -> bool:
+        """检查提供商是否支持工具调用（function calling）
+
+        某些国内 API 虽然兼容 OpenAI 格式，但不支持 tools 参数。
+
+        Returns:
+            True 如果支持工具调用，False 如果不支持或不确定
+        """
+        # 已知支持工具调用的提供商类型
+        TOOLS_SUPPORTED_TYPES = {
+            'openai',      # OpenAI 官方
+            'anthropic',   # Anthropic Claude
+            'gemini',      # Google Gemini
+        }
+
+        # 已知不支持工具调用的 API Host 关键词
+        TOOLS_UNSUPPORTED_HOSTS = [
+            'qwen',        # 通义千问部分接口不支持
+            'dashscope',   # 阿里云 DashScope
+            'baichuan',    # 百川
+            'minimax',     # MiniMax
+            'zhipu',       # 智谱
+            'moonshot',    # Moonshot/Kimi (部分不支持)
+            'yi.01',       # 零一万物
+            'spark',       # 讯飞星火
+        ]
+
+        # 已知支持工具调用的 API Host
+        TOOLS_SUPPORTED_HOSTS = [
+            'openai.com',
+            'anthropic.com',
+            'deepseek',     # DeepSeek 支持
+            'openrouter',   # OpenRouter 支持
+            'together',     # Together AI 支持
+            'groq',         # Groq 支持
+        ]
+
+        if provider_type:
+            pt = provider_type.lower()
+            if pt in TOOLS_SUPPORTED_TYPES:
+                return True
+
+        if api_host:
+            host_lower = api_host.lower()
+            # 检查是否是已知支持的 host
+            for supported in TOOLS_SUPPORTED_HOSTS:
+                if supported in host_lower:
+                    return True
+            # 检查是否是已知不支持的 host
+            for unsupported in TOOLS_UNSUPPORTED_HOSTS:
+                if unsupported in host_lower:
+                    return False
+
+        # 默认假设支持（会在失败时回退）
+        return True
+
     async def _get_mcp_tools(
         self,
         mcp_mode: str,
         mcp_servers: Optional[list[str]] = None,
-    ) -> list[dict]:
+    ) -> tuple[list[dict], Optional[str]]:
         """获取 MCP 工具定义
 
         Args:
@@ -767,29 +857,70 @@ class PDFChatService:
             mcp_servers: manual 模式下选中的服务器列表
 
         Returns:
-            Claude API 格式的工具定义列表
+            (工具定义列表, Auto模式下的系统提示 或 None)
         """
         try:
-            from src.services.mcp.manager import get_mcp_manager
+            from src.services.mcp.manager import get_mcp_manager, initialize_mcp_manager
             manager = get_mcp_manager()
 
+            # 确保 MCP 管理器已初始化（避免启动事件未触发的情况）
+            if not manager.is_initialized:
+                try:
+                    await initialize_mcp_manager()
+                    manager = get_mcp_manager()
+                except Exception as e:
+                    import logging
+                    logging.error(f"MCP 管理器初始化失败: {e}")
+                    return [], None
+
             if mcp_mode == 'auto':
-                # 自动模式：返回所有运行中服务器的工具
-                return manager.get_claude_tools_schema()
+                # Auto 模式：返回 Hub 工具 (search, exec) + Hub 系统提示
+                # 按需启动所有启用的服务器（Hub 需要它们来聚合工具）
+                servers = manager.list_servers()
+                for server in servers:
+                    if server.get("enabled") and not server.get("running"):
+                        try:
+                            await manager.start_server(server["name"])
+                        except Exception as e:
+                            import logging
+                            logging.warning(f"MCP Server 启动失败: {server.get('name')}: {e}")
+
+                # 获取 Hub Server
+                hub = manager.get_hub_server()
+
+                # 获取 Hub 工具定义和系统提示
+                from src.services.mcp.hub.prompts import get_hub_system_prompt
+                tools_for_prompt = await hub.get_tools_for_prompt()
+                hub_system_prompt = get_hub_system_prompt(tools_for_prompt)
+                return hub.get_hub_tools_schema(), hub_system_prompt
+
             elif mcp_mode == 'manual' and mcp_servers:
-                # 手动模式：只返回选中服务器的工具
+                # Manual 模式：只返回选中服务器的工具（不需要 Hub 提示）
+                for server_name in mcp_servers:
+                    status = manager.get_server_status(server_name)
+                    if status and not status.get("running"):
+                        try:
+                            await manager.start_server(server_name)
+                        except Exception as e:
+                            import logging
+                            logging.warning(f"MCP Server 启动失败: {server_name}: {e}")
+
+                # 返回选中服务器的工具
+                from src.services.mcp.naming import to_camel_case, MCP_PREFIX, MCP_DELIMITER
                 all_tools = manager.get_claude_tools_schema()
-                # 过滤：工具名前缀为 mcp_{server_name}_
-                selected_prefixes = [f"mcp_{s}_" for s in mcp_servers]
-                return [
+                # 工具名格式: mcp__{serverCamel}__{toolCamel}
+                selected_prefixes = [f"{MCP_PREFIX}{to_camel_case(s)}{MCP_DELIMITER}" for s in mcp_servers]
+                tools = [
                     t for t in all_tools
                     if any(t.get("name", "").startswith(p) for p in selected_prefixes)
                 ]
-            return []
+                return tools, None
+
+            return [], None
         except Exception as e:
             import logging
             logging.error(f"获取 MCP 工具失败: {e}")
-            return []
+            return [], None
 
     async def _generate_response_with_tools(
         self,
@@ -838,6 +969,19 @@ class PDFChatService:
             api_key or provider_type.lower() == "ollama"
         )
 
+        # 检查提供商是否支持工具调用
+        # 某些国内 API 不支持 OpenAI 的 function calling 接口
+        tools_supported = self._check_provider_tools_support(provider_type, api_host)
+        if not tools_supported:
+            logger.warning(f"[PDF Chat] 提供商不支持原生工具调用，使用 Prompt Tool Use: provider={provider_type}, host={api_host}")
+            yield {"type": "tool_result", "tool": "_system", "result": "当前模型不支持原生工具调用，已切换到 XML 工具模式"}
+            # 使用 Prompt Tool Use 回退
+            async for event in self._generate_response_with_prompt_tool_use(
+                prompt, provider_id, model_id, provider_type, api_host, api_key, mcp_tools
+            ):
+                yield event
+            return
+
         logger.info(
             f"[PDF Chat] 工具调用判断: use_adapter={use_adapter}, "
             f"provider_type={provider_type}, has_api_key={bool(api_key)}, "
@@ -848,6 +992,7 @@ class PDFChatService:
             # 使用 LLM 适配器进行带工具的生成
             async for event in self._generate_with_adapter_tools(
                 prompt=prompt,
+                provider_id=provider_id,
                 model_id=model_id,
                 provider_type=provider_type,
                 api_host=api_host,
@@ -896,6 +1041,7 @@ class PDFChatService:
     async def _generate_with_adapter_tools(
         self,
         prompt: str,
+        provider_id: Optional[str],
         model_id: Optional[str],
         provider_type: str,
         api_host: Optional[str],
@@ -941,10 +1087,37 @@ class PDFChatService:
         mcp_manager = get_mcp_manager()
 
         adapter = None
+        effective_provider_type = provider_type
+        model_lower = (model_id or "").lower()
+
+        # OpenAI 的 o 系列推理模型需要 /responses 端点
+        # 但仅在直连 OpenAI API 时使用，代理服务通常不支持 /responses
+        is_direct_openai = (
+            not api_host
+            or "api.openai.com" in (api_host or "")
+        )
+
+        if provider_type and provider_type.lower() == "openai":
+            if re.match(r"^o\d", model_lower) and is_direct_openai:
+                effective_provider_type = "openai-response"
+                logger.info(
+                    f"[PDF Chat] 检测到 OpenAI 推理模型 {model_id}（直连），切换到 openai-response 适配器"
+                )
+            elif re.match(r"^o\d", model_lower):
+                logger.info(
+                    f"[PDF Chat] 检测到推理模型 {model_id}，但通过代理 {api_host}，使用 openai-chat 适配器"
+                )
+
+        # 如果用户显式设置了 openai-response 但通过代理，降级到 openai-chat
+        if effective_provider_type and effective_provider_type.lower() == "openai-response" and not is_direct_openai:
+            logger.warning(
+                f"[PDF Chat] openai-response 适配器不兼容代理 {api_host}，降级到 openai-chat"
+            )
+            effective_provider_type = "openai"
         try:
-            # 创建适配器
+            # 创建适配器（用户选择 openai-response 或检测到 o 系列模型则使用 /responses 端点）
             adapter = create_adapter_for_provider(
-                provider_type=provider_type,
+                provider_type=effective_provider_type,
                 api_key=api_key or "",
                 api_host=api_host,
                 default_model=model_id,
@@ -992,8 +1165,16 @@ class PDFChatService:
 
                         # 执行工具
                         try:
-                            result = await mcp_manager.call_tool(tc.name, tc.arguments)
-                            result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
+                            # 检查是否是 Hub 工具 (search/exec)
+                            if tc.name in ("search", "exec"):
+                                # Hub 工具调用
+                                hub = mcp_manager.get_hub_server()
+                                result = await hub.call_tool(tc.name, tc.arguments)
+                                result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
+                            else:
+                                # 普通 MCP 工具调用
+                                result = await mcp_manager.call_tool(tc.name, tc.arguments)
+                                result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
                         except Exception as e:
                             logger.error(f"[PDF Chat] 工具执行失败: {tc.name}: {e}")
                             result_str = f"Error: {str(e)}"
@@ -1031,14 +1212,16 @@ class PDFChatService:
                             content=[MessageContent(
                                 type="tool_result",
                                 tool_call_id=tr["id"],
+                                tool_name=tr["name"],
                                 tool_result=tr["result"],
                             )],
                             name=tr["name"],
                         ))
 
-                    # 如果有文本响应，也输出
+                    # 中间轮次的文本（LLM 的 reasoning/commentary）不发送给用户
+                    # 只有最终轮次（无工具调用）的文本才发送
                     if response.text:
-                        yield {"type": "chunk", "content": response.text}
+                        logger.debug(f"[PDF Chat] 中间轮次文本（不发送）: {response.text[:200]}...")
 
                 else:
                     # 没有工具调用，输出最终响应
@@ -1057,12 +1240,23 @@ class PDFChatService:
                     break
 
         except Exception as e:
-            logger.error(f"[PDF Chat] 适配器工具调用失败: {e}")
-            # 回退到普通生成（无工具）
-            async for chunk in self._generate_response(
-                prompt, None, model_id, provider_type, api_host, api_key
-            ):
-                yield {"type": "chunk", "content": chunk}
+            import traceback
+            logger.error(f"[PDF Chat] 适配器工具调用失败（尝试 Prompt Tool Use 回退）: {e}\n{traceback.format_exc()}")
+            # 通知前端发生了回退
+            yield {"type": "tool_result", "tool": "_system", "result": f"原生工具调用失败，尝试 XML 工具模式: {str(e)[:100]}"}
+            # 尝试使用 Prompt Tool Use 回退
+            try:
+                async for event in self._generate_response_with_prompt_tool_use(
+                    prompt, provider_id, model_id, provider_type, api_host, api_key, mcp_tools
+                ):
+                    yield event
+            except Exception as fallback_error:
+                logger.error(f"[PDF Chat] Prompt Tool Use 也失败，回退到无工具模式: {fallback_error}")
+                yield {"type": "tool_result", "tool": "_system", "result": f"工具调用完全失败，回退到普通对话: {str(fallback_error)[:100]}"}
+                async for chunk in self._generate_response(
+                    prompt, None, model_id, provider_type, api_host, api_key
+                ):
+                    yield {"type": "chunk", "content": chunk}
         finally:
             if adapter:
                 await adapter.close()
@@ -1098,6 +1292,131 @@ class PDFChatService:
                 parameters=ct.get("input_schema", {}),
             ))
         return tools
+
+    async def _generate_response_with_prompt_tool_use(
+        self,
+        prompt: str,
+        provider_id: Optional[str],
+        model_id: str,
+        provider_type: str,
+        api_host: Optional[str],
+        api_key: Optional[str],
+        mcp_tools: list[dict],
+        max_tool_rounds: int = 5,
+    ) -> AsyncGenerator[dict, None]:
+        """使用 Prompt Tool Use (XML格式) 生成带工具调用的响应
+
+        用于不支持原生工具调用的模型的回退方案。
+
+        Args:
+            prompt: 用户问题
+            provider_id: Provider ID
+            model_id: 模型ID
+            provider_type: Provider类型
+            api_host: API Host URL
+            api_key: API Key
+            mcp_tools: Claude API 格式的工具定义列表
+            max_tool_rounds: 最大工具调用轮数
+
+        Yields:
+            事件字典：
+            - {"type": "chunk", "content": "..."}
+            - {"type": "tool_call", "tool": "...", "args": {...}}
+            - {"type": "tool_result", "tool": "...", "result": "..."}
+        """
+        from src.services.mcp.prompt_tool_use import (
+            format_tools_prompt,
+            format_tool_result,
+            format_tool_error,
+            StreamingTagExtractor,
+        )
+        from src.services.mcp.manager import get_mcp_manager
+
+        logger.info(f"[PDF Chat] 使用 Prompt Tool Use 模式: tools_count={len(mcp_tools)}")
+
+        # 生成工具提示
+        tools_prompt = format_tools_prompt(mcp_tools)
+
+        # 构建增强的 prompt
+        enhanced_prompt = f"{prompt}\n\n{tools_prompt}"
+
+        mcp_manager = get_mcp_manager()
+
+        for round_num in range(max_tool_rounds):
+            logger.info(f"[PDF Chat] Prompt Tool Use 轮次 {round_num + 1}/{max_tool_rounds}")
+
+            # 创建流式提取器
+            extractor = StreamingTagExtractor()
+            full_response = ""
+
+            # 生成响应
+            async for chunk in self._generate_response(
+                enhanced_prompt, provider_id, model_id, provider_type, api_host, api_key
+            ):
+                full_response += chunk
+                extractor.feed(chunk)
+
+                # 输出非工具调用的文本
+                clean_text = extractor.get_clean_text()
+                if clean_text:
+                    yield {"type": "chunk", "content": clean_text}
+
+                # 检查并处理完成的工具调用
+                for call in extractor.get_completed_calls():
+                    logger.info(f"[PDF Chat] 检测到 XML 工具调用: {call.name}")
+
+                    yield {
+                        "type": "tool_call",
+                        "tool": call.name,
+                        "args": call.arguments,
+                    }
+
+                    # 执行工具
+                    try:
+                        if call.name in ("search", "exec"):
+                            # Hub 工具
+                            hub = mcp_manager.get_hub_server()
+                            result = await hub.call_tool(call.name, call.arguments)
+                            result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
+                        else:
+                            # 普通 MCP 工具
+                            result = await mcp_manager.call_tool(call.name, call.arguments)
+                            result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
+
+                        tool_result_xml = format_tool_result(call.name, result_str)
+                        yield {
+                            "type": "tool_result",
+                            "tool": call.name,
+                            "result": result_str[:500] + "..." if len(result_str) > 500 else result_str,
+                        }
+
+                    except Exception as e:
+                        logger.error(f"[PDF Chat] 工具执行失败: {call.name}: {e}")
+                        tool_result_xml = format_tool_error(call.name, str(e))
+                        yield {
+                            "type": "tool_result",
+                            "tool": call.name,
+                            "result": f"Error: {str(e)}",
+                        }
+
+                    # 将工具结果注入到下一轮的 prompt
+                    enhanced_prompt = f"{enhanced_prompt}\n\n{tool_result_xml}\n\nPlease continue based on the tool result."
+
+            # Flush 剩余文本
+            remaining = extractor.flush()
+            if remaining:
+                yield {"type": "chunk", "content": remaining}
+
+            # 如果本轮没有工具调用，结束
+            if not extractor.has_pending_calls and round_num > 0:
+                break
+
+            # 检查是否还有未处理的工具调用
+            pending = extractor.get_completed_calls()
+            if not pending:
+                break
+
+        logger.info(f"[PDF Chat] Prompt Tool Use 完成")
 
 
 # =============================================================================
