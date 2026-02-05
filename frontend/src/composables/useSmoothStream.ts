@@ -8,7 +8,7 @@
  * and requestAnimationFrame for smooth rendering.
  */
 
-import { ref, onUnmounted, watch } from 'vue'
+import { ref, onUnmounted } from 'vue'
 
 // ==================== Types ====================
 
@@ -44,8 +44,9 @@ const SUPPORTED_LANGUAGES = [
 ]
 
 // Create segmenter for proper Unicode character splitting
-let segmenter: Intl.Segmenter | null = null
+let segmenter: any = null
 try {
+  // @ts-expect-error Intl.Segmenter may not be available in all environments
   segmenter = new Intl.Segmenter(SUPPORTED_LANGUAGES)
 } catch {
   // Fallback for browsers without Intl.Segmenter support
@@ -57,7 +58,7 @@ try {
  */
 function splitIntoChars(text: string): string[] {
   if (segmenter) {
-    return Array.from(segmenter.segment(text)).map(s => s.segment)
+    return Array.from(segmenter.segment(text)).map((s: any) => s.segment)
   }
   // Fallback: use spread operator (handles most cases but not all)
   return [...text]

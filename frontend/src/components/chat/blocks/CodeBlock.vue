@@ -2,26 +2,47 @@
 /**
  * Code Block Component
  * Syntax highlighted code with copy and actions
- * Enhanced with HTML Artifacts support
+ * Enhanced with:
+ * - Line numbers
+ * - Auto-collapse for long code
+ * - Copy feedback animation
+ * - HTML Artifacts support
+ * - Multiple syntax themes
  */
 import { computed, ref, watch } from 'vue'
 import hljs from 'highlight.js'
 import type { CodeBlock } from '@/types/message'
 import HtmlArtifactsCard from './HtmlArtifactsCard.vue'
 import HtmlArtifactsPopup from './HtmlArtifactsPopup.vue'
+import { useSettingsStore } from '@/stores/settings'
+
+// Settings store for syntax theme
+const settingsStore = useSettingsStore()
 
 const props = defineProps<{
   block: CodeBlock
   isStreaming?: boolean
+  /** Show line numbers */
+  showLineNumbers?: boolean
+  /** Auto-collapse threshold (lines) */
+  collapseThreshold?: number
+  /** Max visible lines when collapsed */
+  collapsedLines?: number
 }>()
 
 const emit = defineEmits<{
   update: [content: string]
 }>()
 
+// Defaults
+const LINE_NUMBER_DEFAULT = true
+const COLLAPSE_THRESHOLD = 30
+const COLLAPSED_LINES = 10
+
 const copied = ref(false)
 const expanded = ref(true)
 const showEditor = ref(false)
+const isCollapsed = ref(false)
 
 // Detect language or use provided
 const language = computed(() => {
@@ -38,11 +59,10 @@ const isHtmlArtifact = computed(() => {
 })
 
 // View mode: 'source' | 'preview' | 'artifacts'
-// Default to artifacts for HTML/SVG, source for others
 type ViewMode = 'source' | 'preview' | 'artifacts'
 const viewMode = ref<ViewMode>(isHtmlArtifact.value ? 'artifacts' : 'source')
 
-// Auto-switch to artifacts when language is detected as HTML (e.g. via hljs auto-detect)
+// Auto-switch to artifacts when language is detected as HTML
 const hasAutoSwitched = ref(isHtmlArtifact.value)
 watch(isHtmlArtifact, (val) => {
   if (val && !hasAutoSwitched.value) {
@@ -51,24 +71,75 @@ watch(isHtmlArtifact, (val) => {
   }
 })
 
-// Syntax highlighted HTML
-const highlightedCode = computed(() => {
-  try {
-    if (language.value && hljs.getLanguage(language.value)) {
-      return hljs.highlight(props.block.content, { language: language.value }).value
-    }
-    return hljs.highlightAuto(props.block.content).value
-  } catch {
-    return escapeHtml(props.block.content)
-  }
+// Split content into lines
+const codeLines = computed(() => {
+  return props.block.content.split('\n')
 })
 
 // Line count for display
-const lineCount = computed(() => {
-  return props.block.content.split('\n').length
+const lineCount = computed(() => codeLines.value.length)
+
+// Should show line numbers
+const shouldShowLineNumbers = computed(() => {
+  return props.showLineNumbers ?? LINE_NUMBER_DEFAULT
 })
 
-// Copy to clipboard
+// Should auto-collapse
+const shouldAutoCollapse = computed(() => {
+  const threshold = props.collapseThreshold ?? COLLAPSE_THRESHOLD
+  return lineCount.value > threshold && !props.isStreaming
+})
+
+// Initialize collapse state
+watch([lineCount, () => props.isStreaming], () => {
+  if (shouldAutoCollapse.value && !props.isStreaming) {
+    isCollapsed.value = true
+  }
+}, { immediate: true })
+
+// Visible lines (when collapsed)
+const visibleLines = computed(() => {
+  if (!isCollapsed.value) return codeLines.value
+  const maxLines = props.collapsedLines ?? COLLAPSED_LINES
+  return codeLines.value.slice(0, maxLines)
+})
+
+// Hidden line count
+const hiddenLineCount = computed(() => {
+  if (!isCollapsed.value) return 0
+  return lineCount.value - visibleLines.value.length
+})
+
+// Syntax highlighted HTML for each line
+const highlightedLines = computed(() => {
+  const content = visibleLines.value.join('\n')
+  try {
+    let highlighted: string
+    if (language.value && hljs.getLanguage(language.value)) {
+      highlighted = hljs.highlight(content, { language: language.value }).value
+    } else {
+      highlighted = hljs.highlightAuto(content).value
+    }
+    return highlighted.split('\n')
+  } catch {
+    return visibleLines.value.map(line => escapeHtml(line))
+  }
+})
+
+// Full highlighted code (for non-line-number mode)
+const highlightedCode = computed(() => {
+  const content = isCollapsed.value ? visibleLines.value.join('\n') : props.block.content
+  try {
+    if (language.value && hljs.getLanguage(language.value)) {
+      return hljs.highlight(content, { language: language.value }).value
+    }
+    return hljs.highlightAuto(content).value
+  } catch {
+    return escapeHtml(content)
+  }
+})
+
+// Copy to clipboard with animation
 async function copyCode() {
   try {
     await navigator.clipboard.writeText(props.block.content)
@@ -84,6 +155,11 @@ function escapeHtml(text: string): string {
   const div = document.createElement('div')
   div.textContent = text
   return div.innerHTML
+}
+
+// Toggle collapse state
+function toggleCollapse() {
+  isCollapsed.value = !isCollapsed.value
 }
 
 // Check if code is executable (HTML preview) - legacy
@@ -115,7 +191,11 @@ function toggleViewMode() {
 </script>
 
 <template>
-  <div class="code-block" :class="{ collapsed: !expanded, 'html-artifact': isHtmlArtifact }">
+  <div
+    class="code-block"
+    :class="{ collapsed: !expanded, 'html-artifact': isHtmlArtifact }"
+    :data-syntax-theme="settingsStore.effectiveSyntaxTheme"
+  >
     <!-- Use HTML Artifacts Card for HTML/SVG content -->
     <template v-if="isHtmlArtifact && viewMode === 'artifacts'">
       <HtmlArtifactsCard
@@ -175,7 +255,8 @@ function toggleViewMode() {
             <span class="material-symbols-outlined">{{ expanded ? 'expand_less' : 'expand_more' }}</span>
           </button>
           <button
-            class="action-btn"
+            class="action-btn copy-btn"
+            :class="{ copied }"
             @click="copyCode"
             :title="copied ? 'Copied!' : 'Copy'"
           >
@@ -184,9 +265,31 @@ function toggleViewMode() {
         </div>
       </div>
 
-      <!-- Code Content -->
-      <div v-show="expanded && !showPreview" class="code-content">
-        <pre><code v-html="highlightedCode"></code></pre>
+      <!-- Code Content with Line Numbers -->
+      <div v-show="expanded && !showPreview" class="code-content" :class="{ 'with-line-numbers': shouldShowLineNumbers }">
+        <!-- With line numbers -->
+        <template v-if="shouldShowLineNumbers">
+          <div class="line-numbers">
+            <span v-for="(_, idx) in highlightedLines" :key="idx" class="line-number">{{ idx + 1 }}</span>
+          </div>
+          <pre class="code-lines"><code><span v-for="(line, idx) in highlightedLines" :key="idx" class="code-line" v-html="line + '\n'"></span></code></pre>
+        </template>
+        <!-- Without line numbers -->
+        <template v-else>
+          <pre><code v-html="highlightedCode"></code></pre>
+        </template>
+
+        <!-- Collapse indicator -->
+        <div v-if="isCollapsed && hiddenLineCount > 0" class="collapse-indicator" @click="toggleCollapse">
+          <span class="material-symbols-outlined">unfold_more</span>
+          <span>Show {{ hiddenLineCount }} more lines</span>
+        </div>
+      </div>
+
+      <!-- Expand button when collapsed -->
+      <div v-if="!isCollapsed && shouldAutoCollapse && expanded" class="collapse-toggle" @click="toggleCollapse">
+        <span class="material-symbols-outlined">unfold_less</span>
+        <span>Collapse code</span>
       </div>
 
       <!-- HTML Preview (legacy inline) -->
@@ -298,6 +401,42 @@ function toggleViewMode() {
   max-height: 500px;
 }
 
+.code-content.with-line-numbers {
+  display: flex;
+}
+
+.line-numbers {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 0;
+  padding-left: 12px;
+  padding-right: 8px;
+  background: var(--bg-card);
+  border-right: 1px solid var(--c-border);
+  user-select: none;
+  text-align: right;
+  min-width: 40px;
+}
+
+.line-number {
+  font-family: 'Fira Code', 'Consolas', 'Monaco', monospace;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--c-text-muted);
+  opacity: 0.6;
+}
+
+.code-lines {
+  flex: 1;
+  margin: 0;
+  padding: 12px 16px;
+  overflow-x: auto;
+}
+
+.code-line {
+  display: block;
+}
+
 .code-content pre {
   margin: 0;
   padding: 12px 16px;
@@ -309,6 +448,61 @@ function toggleViewMode() {
 
 .code-content code {
   font-family: inherit;
+}
+
+/* Collapse indicator */
+.collapse-indicator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: linear-gradient(to bottom, transparent, var(--bg-card));
+  color: var(--c-primary);
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  border-top: 1px dashed var(--c-border);
+}
+
+.collapse-indicator:hover {
+  background: var(--c-primary-dim);
+}
+
+.collapse-indicator .material-symbols-outlined {
+  font-size: 18px;
+}
+
+.collapse-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 16px;
+  background: var(--bg-card);
+  color: var(--c-text-muted);
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  border-top: var(--border-base);
+}
+
+.collapse-toggle:hover {
+  color: var(--c-primary);
+  background: var(--c-primary-dim);
+}
+
+.collapse-toggle .material-symbols-outlined {
+  font-size: 16px;
+}
+
+/* Copy button animation */
+.copy-btn.copied {
+  color: var(--c-success);
+}
+
+.copy-btn.copied .material-symbols-outlined {
+  animation: copy-success 0.3s ease;
 }
 
 /* Collapsed state */
@@ -329,43 +523,10 @@ function toggleViewMode() {
   background: #fff;
 }
 
-/* Highlight.js theme: One Dark Pro (dark) */
-.code-content :deep(.hljs-keyword) { color: #c678dd; }
-.code-content :deep(.hljs-string) { color: #98c379; }
-.code-content :deep(.hljs-number) { color: #d19a66; }
-.code-content :deep(.hljs-comment) { color: #5c6370; font-style: italic; }
-.code-content :deep(.hljs-function) { color: #61afef; }
-.code-content :deep(.hljs-class) { color: #e5c07b; }
-.code-content :deep(.hljs-variable) { color: #e06c75; }
-.code-content :deep(.hljs-attr) { color: #d19a66; }
-.code-content :deep(.hljs-tag) { color: #e06c75; }
-.code-content :deep(.hljs-name) { color: #e06c75; }
-.code-content :deep(.hljs-attribute) { color: #d19a66; }
-.code-content :deep(.hljs-selector-class) { color: #d19a66; }
-.code-content :deep(.hljs-selector-id) { color: #61afef; }
-.code-content :deep(.hljs-built_in) { color: #e5c07b; }
-.code-content :deep(.hljs-type) { color: #e5c07b; }
-.code-content :deep(.hljs-params) { color: #abb2bf; }
-.code-content :deep(.hljs-literal) { color: #56b6c2; }
-.code-content :deep(.hljs-meta) { color: #61afef; }
-
-/* Highlight.js theme: One Light (light) */
-[data-theme="light"] .code-content :deep(.hljs-keyword) { color: #a626a4; }
-[data-theme="light"] .code-content :deep(.hljs-string) { color: #50a14f; }
-[data-theme="light"] .code-content :deep(.hljs-number) { color: #986801; }
-[data-theme="light"] .code-content :deep(.hljs-comment) { color: #a0a1a7; font-style: italic; }
-[data-theme="light"] .code-content :deep(.hljs-function) { color: #4078f2; }
-[data-theme="light"] .code-content :deep(.hljs-class) { color: #c18401; }
-[data-theme="light"] .code-content :deep(.hljs-variable) { color: #e45649; }
-[data-theme="light"] .code-content :deep(.hljs-attr) { color: #986801; }
-[data-theme="light"] .code-content :deep(.hljs-tag) { color: #e45649; }
-[data-theme="light"] .code-content :deep(.hljs-name) { color: #e45649; }
-[data-theme="light"] .code-content :deep(.hljs-attribute) { color: #986801; }
-[data-theme="light"] .code-content :deep(.hljs-selector-class) { color: #986801; }
-[data-theme="light"] .code-content :deep(.hljs-selector-id) { color: #4078f2; }
-[data-theme="light"] .code-content :deep(.hljs-built_in) { color: #c18401; }
-[data-theme="light"] .code-content :deep(.hljs-type) { color: #c18401; }
-[data-theme="light"] .code-content :deep(.hljs-params) { color: #383a42; }
-[data-theme="light"] .code-content :deep(.hljs-literal) { color: #0184bc; }
-[data-theme="light"] .code-content :deep(.hljs-meta) { color: #4078f2; }
+/* Copy success animation */
+@keyframes copy-success {
+  0% { transform: scale(1); }
+  50% { transform: scale(1.2); }
+  100% { transform: scale(1); }
+}
 </style>

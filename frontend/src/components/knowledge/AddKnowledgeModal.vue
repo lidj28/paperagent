@@ -118,6 +118,10 @@ function handleKeyDown(e: KeyboardEvent) {
   z-index: 9999;
 }
 
+:global([data-theme="light"]) .modal-overlay {
+  background: transparent;
+}
+
 .modal-content {
   width: 90%;
   max-width: 480px;
@@ -126,6 +130,12 @@ function handleKeyDown(e: KeyboardEvent) {
   border-radius: 12px;
   overflow: hidden;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4);
+}
+
+:global([data-theme="light"]) .modal-content {
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.15), 0 2px 10px rgba(0, 0, 0, 0.1);
 }
 
 .modal-header {

@@ -94,7 +94,7 @@ class KnowledgeService {
   async addDocument(
     knowledgeBaseId: string,
     file: File,
-    onProgress?: (progress: number) => void
+    _onProgress?: (progress: number) => void
   ): Promise<KnowledgeDocument> {
     const formData = new FormData()
     formData.append('file', file)

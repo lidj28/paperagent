@@ -292,34 +292,3 @@ class TestRerankService:
         assert result.results[0].document is None
         assert result.results[0].relevance_score == 0.9
 
-
-# =============================================================================
-# ModelCapabilities Integration Tests
-# =============================================================================
-
-class TestModelCapabilities:
-    """Test that model capabilities are correctly defined in provider_registry."""
-
-    def test_image_capabilities(self):
-        """Verify OPENAI_IMAGE has correct capabilities."""
-        from src.services.provider_registry import ProviderType, ProviderRegistry
-
-        registry = ProviderRegistry.__new__(ProviderRegistry)
-        registry._providers = {}
-        caps = registry._default_capabilities(ProviderType.OPENAI_IMAGE)
-
-        assert caps.text is False  # Not text generation
-        assert caps.stream is False  # Not streaming
-        assert caps.vision is True  # Image output capability
-
-    def test_rerank_capabilities(self):
-        """Verify JINA_RERANK has correct capabilities."""
-        from src.services.provider_registry import ProviderType, ProviderRegistry
-
-        registry = ProviderRegistry.__new__(ProviderRegistry)
-        registry._providers = {}
-        caps = registry._default_capabilities(ProviderType.JINA_RERANK)
-
-        assert caps.text is False  # Not text generation
-        assert caps.stream is False  # Not streaming
-        assert caps.vision is False  # Not vision

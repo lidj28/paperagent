@@ -8,14 +8,20 @@
  * - Click to use a template
  * - Add custom templates
  */
-import { ref, computed } from 'vue'
+import { ref, computed, toRef } from 'vue'
 import { usePromptTemplates, type PromptTemplate } from '@/composables/usePromptTemplates'
+import { usePdfChatSystemPrompt } from '@/composables/usePdfChatSystemPrompt'
+
+const props = defineProps<{
+  sessionId?: string
+}>()
 
 const emit = defineEmits<{
   use: [prompt: string]
 }>()
 
 const { allTemplates, categories, getByCategory, search, addTemplate, removeTemplate } = usePromptTemplates()
+const { systemPrompt } = usePdfChatSystemPrompt(toRef(props, 'sessionId'))
 
 const searchQuery = ref('')
 const showAddForm = ref(false)
@@ -64,10 +70,36 @@ function handleDelete(template: PromptTemplate) {
   if (template.isBuiltIn) return
   removeTemplate(template.id)
 }
+
+function clearSystemPrompt() {
+  systemPrompt.value = ''
+}
 </script>
 
 <template>
   <div class="prompt-panel">
+    <!-- System Prompt -->
+    <div class="system-prompt">
+      <div class="system-header">
+        <span class="system-title">系统提示词</span>
+        <button
+          class="clear-btn"
+          :disabled="!props.sessionId || !systemPrompt"
+          @click="clearSystemPrompt"
+        >
+          清空
+        </button>
+      </div>
+      <textarea
+        v-model="systemPrompt"
+        class="system-textarea"
+        rows="4"
+        :disabled="!props.sessionId"
+        placeholder="(可选) 留空使用默认提示词"
+      />
+      <div class="system-hint">仅对当前 PDF 会话生效</div>
+    </div>
+
     <!-- Search -->
     <div class="panel-search">
       <span class="material-symbols-outlined">search</span>
@@ -160,6 +192,68 @@ function handleDelete(template: PromptTemplate) {
   flex-direction: column;
   height: 100%;
   overflow: hidden;
+}
+
+/* System prompt */
+.system-prompt {
+  padding: 12px;
+  border-bottom: var(--border-base);
+  background: var(--bg-panel);
+}
+
+.system-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.system-title {
+  font-size: 0.85rem;
+  color: var(--c-text-main);
+}
+
+.system-textarea {
+  width: 100%;
+  resize: vertical;
+  background: var(--bg-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  padding: 8px;
+  color: var(--c-text-main);
+  font-size: 0.85rem;
+  font-family: inherit;
+}
+
+.system-textarea:disabled {
+  opacity: 0.6;
+}
+
+.system-hint {
+  margin-top: 6px;
+  font-size: 0.75rem;
+  color: var(--c-text-muted);
+}
+
+.clear-btn {
+  padding: 2px 8px;
+  border: 1px solid var(--c-border);
+  background: transparent;
+  color: var(--c-text-muted);
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.75rem;
+  transition: all 0.12s ease;
+}
+
+.clear-btn:hover:not(:disabled) {
+  border-color: var(--c-primary);
+  color: var(--c-primary);
+}
+
+.clear-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* Search */

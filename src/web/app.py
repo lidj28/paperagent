@@ -35,8 +35,8 @@ from src.web.routes import lectures as lectures_routes
 from src.web.routes import tools as tools_routes
 from src.web.routes import knowledge as knowledge_routes
 from src.web.routes import skills as skills_routes
-from src.web.routes import providers as providers_routes
 from src.web.routes import llm as llm_routes
+from src.web.routes import llm_providers as llm_providers_routes
 from src.web.routes import rendering as rendering_routes
 from src.web import mcp_routes
 
@@ -78,8 +78,8 @@ app.include_router(lectures_routes.router)
 app.include_router(tools_routes.router)
 app.include_router(knowledge_routes.router)
 app.include_router(skills_routes.router)
-app.include_router(providers_routes.router)
 app.include_router(llm_routes.router)
+app.include_router(llm_providers_routes.router)
 app.include_router(mcp_routes.router)
 app.include_router(rendering_routes.router)
 
@@ -1160,7 +1160,7 @@ app.include_router(pdf_chat_router, prefix="/api/pdf-chat", tags=["PDF Chat"])
 
 # ==================== 启动入口 ====================
 
-def run_server(host: str = "127.0.0.1", port: int = 8080):
+def run_server(host: str = "127.0.0.1", port: int = 8100):
     """运行Web服务器"""
     import uvicorn
     uvicorn.run(app, host=host, port=port)

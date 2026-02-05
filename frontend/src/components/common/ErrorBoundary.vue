@@ -6,7 +6,7 @@
  */
 import { ref, onErrorCaptured, type Component } from 'vue'
 
-const props = withDefaults(defineProps<{
+withDefaults(defineProps<{
   /** Fallback message to display */
   fallbackMessage?: string
   /** Show error details (for development) */

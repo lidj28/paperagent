@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { ref, computed } from 'vue'
 import type { MCPServer, MCPTool } from '@/api/mcp'
 
 const props = defineProps<{
@@ -11,13 +11,17 @@ const emit = defineEmits<{
   select: [tool: MCPTool]
 }>()
 
+// Search state
+const searchQuery = ref('')
+const selectedServer = ref<string>('all')
+
 interface ServerWithTools {
   name: string
   running: boolean
   tools: MCPTool[]
 }
 
-const serversWithTools = computed<ServerWithTools[]>(() => {
+const allServersWithTools = computed<ServerWithTools[]>(() => {
   return props.servers
     .filter(s => s.tools && s.tools.length > 0)
     .map(s => ({
@@ -27,13 +31,53 @@ const serversWithTools = computed<ServerWithTools[]>(() => {
     }))
 })
 
+const serversWithTools = computed<ServerWithTools[]>(() => {
+  const query = searchQuery.value.toLowerCase().trim()
+  let servers = allServersWithTools.value
+
+  // Filter by selected server
+  if (selectedServer.value !== 'all') {
+    servers = servers.filter(s => s.name === selectedServer.value)
+  }
+
+  // Filter by search query
+  if (query) {
+    servers = servers.map(s => ({
+      ...s,
+      tools: s.tools.filter(t =>
+        t.name.toLowerCase().includes(query) ||
+        t.description?.toLowerCase().includes(query)
+      ),
+    })).filter(s => s.tools.length > 0)
+  }
+
+  return servers
+})
+
 const totalTools = computed(() =>
+  allServersWithTools.value.reduce((sum, s) => sum + s.tools.length, 0)
+)
+
+const filteredToolsCount = computed(() =>
   serversWithTools.value.reduce((sum, s) => sum + s.tools.length, 0)
 )
+
+const serverOptions = computed(() => {
+  const opts = [{ value: 'all', label: 'All Servers' }]
+  for (const server of allServersWithTools.value) {
+    opts.push({ value: server.name, label: `${server.name} (${server.tools.length})` })
+  }
+  return opts
+})
 
 function isSelected(tool: MCPTool): boolean {
   return props.selectedTool?.name === tool.name &&
     props.selectedTool?.server === tool.server
+}
+
+function clearSearch() {
+  searchQuery.value = ''
+  selectedServer.value = 'all'
 }
 </script>
 
@@ -44,13 +88,40 @@ function isSelected(tool: MCPTool): boolean {
         <span class="material-symbols-outlined">build</span>
         AVAILABLE TOOLS
       </h3>
-      <span class="tool-count">{{ totalTools }} tools</span>
+      <span class="tool-count">{{ filteredToolsCount }}/{{ totalTools }} tools</span>
+    </div>
+
+    <!-- Search Section -->
+    <div class="search-section">
+      <div class="search-box">
+        <span class="material-symbols-outlined">search</span>
+        <input
+          v-model="searchQuery"
+          type="text"
+          placeholder="Search tools..."
+          class="search-input"
+        />
+        <button
+          v-if="searchQuery || selectedServer !== 'all'"
+          class="clear-btn"
+          @click="clearSearch"
+        >
+          <span class="material-symbols-outlined">close</span>
+        </button>
+      </div>
+      <select v-model="selectedServer" class="server-filter">
+        <option v-for="opt in serverOptions" :key="opt.value" :value="opt.value">
+          {{ opt.label }}
+        </option>
+      </select>
     </div>
 
     <div v-if="serversWithTools.length === 0" class="empty-state">
       <span class="material-symbols-outlined">build_circle</span>
-      <p>No tools available</p>
-      <p class="text-muted">Start a server to see its tools</p>
+      <p v-if="searchQuery || selectedServer !== 'all'">No tools match your search</p>
+      <p v-else>No tools available</p>
+      <p class="text-muted" v-if="!searchQuery && selectedServer === 'all'">Start a server to see its tools</p>
+      <button v-else class="btn-clear" @click="clearSearch">Clear filters</button>
     </div>
 
     <div v-else class="servers-list">
@@ -137,6 +208,103 @@ function isSelected(tool: MCPTool): boolean {
   font-size: 48px;
   color: var(--c-text-muted);
   margin-bottom: 12px;
+}
+
+.btn-clear {
+  margin-top: 12px;
+  padding: 6px 14px;
+  background: transparent;
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  color: var(--c-text-muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.btn-clear:hover {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+  border-color: var(--c-primary);
+}
+
+/* Search Section */
+.search-section {
+  display: flex;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: var(--border-base);
+  background: rgba(0, 0, 0, 0.1);
+}
+
+.search-box {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  background: var(--bg-main);
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+}
+
+.search-box .material-symbols-outlined {
+  font-size: 18px;
+  color: var(--c-text-muted);
+}
+
+.search-input {
+  flex: 1;
+  padding: 8px 0;
+  background: transparent;
+  border: none;
+  color: var(--c-text-main);
+  font-size: 0.85rem;
+}
+
+.search-input:focus {
+  outline: none;
+}
+
+.search-input::placeholder {
+  color: var(--c-text-muted);
+}
+
+.clear-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  background: transparent;
+  border: none;
+  color: var(--c-text-muted);
+  cursor: pointer;
+  border-radius: 4px;
+  transition: all 0.2s ease;
+}
+
+.clear-btn:hover {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
+.clear-btn .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.server-filter {
+  padding: 8px 12px;
+  background: var(--bg-main);
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  color: var(--c-text-main);
+  font-size: 0.85rem;
+  min-width: 140px;
+}
+
+.server-filter:focus {
+  outline: none;
+  border-color: var(--c-primary);
 }
 
 .servers-list {

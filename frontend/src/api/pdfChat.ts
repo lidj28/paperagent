@@ -43,6 +43,15 @@ export interface ChatMessage {
   content: string
   references: string[]
   timestamp: string
+  blocks?: Array<{
+    id: string
+    type: string
+    toolName?: string
+    toolId?: string
+    arguments?: Record<string, unknown>
+    result?: string
+    status?: string
+  }>
 }
 
 export interface SelectionContext {

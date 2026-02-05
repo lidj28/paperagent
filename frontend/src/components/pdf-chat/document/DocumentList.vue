@@ -875,7 +875,7 @@ onUnmounted(() => {
 .dialog-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.85);
+  background: rgba(0, 0, 0, 0.7);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -883,13 +883,13 @@ onUnmounted(() => {
 }
 
 .delete-dialog {
-  background: var(--bg-panel, #111822);
-  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  background: var(--bg-card);
+  border: 1px solid var(--c-border);
   border-radius: 12px;
   padding: 24px;
   width: 320px;
   text-align: center;
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2), 0 2px 10px rgba(0, 0, 0, 0.1);
 }
 
 .dialog-icon {
@@ -944,12 +944,12 @@ onUnmounted(() => {
 }
 
 .btn-cancel {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--bg-panel-hover);
   color: var(--c-text-main, #e6e6e6);
 }
 
 .btn-cancel:hover {
-  background: rgba(255, 255, 255, 0.14);
+  opacity: 0.8;
 }
 
 .btn-delete {
@@ -963,11 +963,11 @@ onUnmounted(() => {
 
 /* Tag Dialog */
 .tag-dialog {
-  background: var(--bg-panel, #111822);
-  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  background: var(--bg-card);
+  border: 1px solid var(--c-border);
   border-radius: 12px;
   width: 320px;
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2), 0 2px 10px rgba(0, 0, 0, 0.1);
   overflow: hidden;
 }
 
@@ -1171,5 +1171,12 @@ onUnmounted(() => {
 .modal-leave-to .delete-dialog,
 .modal-leave-to .tag-dialog {
   transform: scale(0.95);
+}
+</style>
+
+<!-- Global styles for theme handling -->
+<style>
+[data-theme="light"] .dialog-overlay {
+  background: transparent !important;
 }
 </style>

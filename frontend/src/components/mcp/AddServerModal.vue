@@ -12,14 +12,17 @@ const emit = defineEmits<{
 }>()
 
 const isEdit = computed(() => !!props.server)
+const isStdio = computed(() => form.value.transport === 'stdio')
 
 const form = ref<AddServerRequest>({
   name: '',
+  transport: 'stdio',
   command: '',
   args: [],
+  url: '',
+  headers: {},
   description: '',
   env: {},
-  transport: 'stdio',
   enabled: true,
   timeout: 30,
   auto_start: false,
@@ -27,6 +30,7 @@ const form = ref<AddServerRequest>({
 
 const argsString = ref('')
 const envString = ref('')
+const headersString = ref('')
 const saving = ref(false)
 const error = ref<string | null>(null)
 
@@ -35,11 +39,13 @@ watch(() => props.server, (server) => {
   if (server) {
     form.value = {
       name: server.name,
-      command: server.command,
+      transport: server.transport || 'stdio',
+      command: server.command || '',
       args: server.args || [],
+      url: server.url || '',
+      headers: server.headers || {},
       description: server.description || '',
       env: server.env || {},
-      transport: server.transport || 'stdio',
       enabled: server.enabled,
       timeout: server.timeout || 30,
       auto_start: server.auto_start,
@@ -47,6 +53,9 @@ watch(() => props.server, (server) => {
     argsString.value = (server.args || []).join(' ')
     envString.value = Object.entries(server.env || {})
       .map(([k, v]) => `${k}=${v}`)
+      .join('\n')
+    headersString.value = Object.entries(server.headers || {})
+      .map(([k, v]) => `${k}: ${v}`)
       .join('\n')
   }
 }, { immediate: true })
@@ -70,13 +79,49 @@ function parseEnv() {
   form.value.env = env
 }
 
+function parseHeaders() {
+  const headers: Record<string, string> = {}
+  for (const line of headersString.value.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const idx = trimmed.indexOf(':')
+    if (idx > 0) {
+      headers[trimmed.slice(0, idx).trim()] = trimmed.slice(idx + 1).trim()
+    }
+  }
+  form.value.headers = headers
+}
+
 async function handleSubmit() {
-  if (!form.value.name || !form.value.command) {
-    error.value = 'Name and command are required'
+  // Trim server name to prevent space issues
+  form.value.name = form.value.name.trim()
+
+  if (!form.value.name) {
+    error.value = 'Server name is required'
     return
   }
 
-  parseArgs()
+  // Validate server name format
+  if (!/^[a-zA-Z0-9_-]+$/.test(form.value.name)) {
+    error.value = 'Server name can only contain letters, numbers, underscores and hyphens'
+    return
+  }
+
+  // Validate required fields based on transport
+  if (isStdio.value) {
+    if (!form.value.command) {
+      error.value = 'Command is required for stdio transport'
+      return
+    }
+    parseArgs()
+  } else {
+    if (!form.value.url) {
+      error.value = 'URL is required for SSE/HTTP transport'
+      return
+    }
+    parseHeaders()
+  }
+
   parseEnv()
 
   try {
@@ -85,9 +130,12 @@ async function handleSubmit() {
 
     if (isEdit.value && props.server) {
       await updateServer(props.server.name, {
+        transport: form.value.transport,
         description: form.value.description,
-        command: form.value.command,
-        args: form.value.args,
+        command: isStdio.value ? form.value.command : undefined,
+        args: isStdio.value ? form.value.args : undefined,
+        url: !isStdio.value ? form.value.url : undefined,
+        headers: !isStdio.value ? form.value.headers : undefined,
         env: form.value.env,
         enabled: form.value.enabled,
         timeout: form.value.timeout,
@@ -132,40 +180,13 @@ async function handleSubmit() {
           />
         </div>
 
-        <div class="form-group">
-          <label>Command *</label>
-          <input
-            v-model="form.command"
-            type="text"
-            placeholder="npx or python"
-          />
-        </div>
-
-        <div class="form-group">
-          <label>Arguments (space-separated)</label>
-          <input
-            v-model="argsString"
-            type="text"
-            placeholder="-m my_server --port 8080"
-          />
-        </div>
-
-        <div class="form-group">
-          <label>Description</label>
-          <input
-            v-model="form.description"
-            type="text"
-            placeholder="What does this server do?"
-          />
-        </div>
-
         <div class="form-row">
           <div class="form-group">
             <label>Transport</label>
             <select v-model="form.transport">
               <option value="stdio">stdio</option>
-              <option value="http">http</option>
-              <option value="websocket">websocket</option>
+              <option value="sse">SSE</option>
+              <option value="streamable-http">Streamable HTTP</option>
             </select>
           </div>
 
@@ -178,6 +199,57 @@ async function handleSubmit() {
               max="300"
             />
           </div>
+        </div>
+
+        <!-- stdio fields -->
+        <template v-if="isStdio">
+          <div class="form-group">
+            <label>Command *</label>
+            <input
+              v-model="form.command"
+              type="text"
+              placeholder="npx or python"
+            />
+          </div>
+
+          <div class="form-group">
+            <label>Arguments (space-separated)</label>
+            <input
+              v-model="argsString"
+              type="text"
+              placeholder="-m my_server --port 8080"
+            />
+          </div>
+        </template>
+
+        <!-- SSE / Streamable HTTP fields -->
+        <template v-else>
+          <div class="form-group">
+            <label>URL *</label>
+            <input
+              v-model="form.url"
+              type="text"
+              placeholder="https://api.example.com/mcp"
+            />
+          </div>
+
+          <div class="form-group">
+            <label>HTTP Headers (Header: value, one per line)</label>
+            <textarea
+              v-model="headersString"
+              rows="2"
+              placeholder="Authorization: Bearer token123&#10;X-Custom-Header: value"
+            ></textarea>
+          </div>
+        </template>
+
+        <div class="form-group">
+          <label>Description</label>
+          <input
+            v-model="form.description"
+            type="text"
+            placeholder="What does this server do?"
+          />
         </div>
 
         <div class="form-group">
@@ -218,7 +290,7 @@ async function handleSubmit() {
 .modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.8);
+  background: rgba(0, 0, 0, 0.7);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -226,12 +298,13 @@ async function handleSubmit() {
 }
 
 .modal-content {
-  background: var(--bg-main);
+  background: var(--bg-card);
   border: var(--border-base);
   width: 100%;
   max-width: 500px;
   max-height: 90vh;
   overflow-y: auto;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2), 0 2px 10px rgba(0, 0, 0, 0.1);
 }
 
 .modal-header {
@@ -371,5 +444,12 @@ form {
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+</style>
+
+<!-- Global styles for theme handling -->
+<style>
+[data-theme="light"] .modal-overlay {
+  background: transparent !important;
 }
 </style>

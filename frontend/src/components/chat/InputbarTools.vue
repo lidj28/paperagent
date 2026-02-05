@@ -2,12 +2,13 @@
 /**
  * Inputbar Tools Component
  * Tool buttons container for chat input area
- * Supports web search, knowledge base, thinking mode, etc.
+ * Manages menu exclusivity - only one menu can be open at a time
  */
-import { computed } from 'vue'
+import { ref, computed, provide } from 'vue'
 import WebSearchButton from './tools/WebSearchButton.vue'
 import KnowledgeButton from './tools/KnowledgeButton.vue'
 import ThinkingButton from './tools/ThinkingButton.vue'
+import McpToolsButton, { type McpMode } from './tools/McpToolsButton.vue'
 import type { ReasoningEffort } from '@/services/ai'
 
 defineProps<{
@@ -15,6 +16,8 @@ defineProps<{
   knowledgeEnabled?: boolean
   thinkingEffort?: ReasoningEffort
   selectedKnowledgeBases?: string[]
+  mcpMode?: McpMode
+  selectedMcpServers?: string[]
   disabled?: boolean
 }>()
 
@@ -23,12 +26,26 @@ const emit = defineEmits<{
   'update:knowledgeEnabled': [value: boolean]
   'update:thinkingEffort': [value: ReasoningEffort]
   'update:selectedKnowledgeBases': [value: string[]]
+  'update:mcpMode': [value: McpMode]
+  'update:selectedMcpServers': [value: string[]]
 }>()
+
+// Active menu management - only one menu open at a time
+const activeMenu = ref<string | null>(null)
+
+function setActiveMenu(menuId: string | null) {
+  activeMenu.value = menuId
+}
+
+// Provide to child components
+provide('activeMenu', activeMenu)
+provide('setActiveMenu', setActiveMenu)
 
 // Tool visibility based on feature flags (can be extended)
 const showWebSearch = computed(() => true)
 const showKnowledge = computed(() => true)
 const showThinking = computed(() => true)
+const showMcp = computed(() => true)
 </script>
 
 <template>
@@ -57,6 +74,16 @@ const showThinking = computed(() => true)
       :effort="thinkingEffort"
       :disabled="disabled"
       @update:effort="emit('update:thinkingEffort', $event)"
+    />
+
+    <!-- MCP Tools Toggle -->
+    <McpToolsButton
+      v-if="showMcp"
+      :mode="mcpMode"
+      :selected-servers="selectedMcpServers"
+      :disabled="disabled"
+      @update:mode="emit('update:mcpMode', $event)"
+      @update:selected-servers="emit('update:selectedMcpServers', $event)"
     />
   </div>
 </template>

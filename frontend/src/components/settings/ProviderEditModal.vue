@@ -125,7 +125,7 @@ function handleAddModel() {
     group: newModel.value.group || undefined,
     endpointType: newModel.value.endpointType,
     contextLength: newModel.value.contextLength,
-    capabilities: { text: true, stream: true, vision: false, functionCall: false, embedding: false, reasoning: false },
+    capabilities: { text: true, stream: true, vision: false, functionCall: true, embedding: false, reasoning: false },
     isCustom: true,
   }
 
@@ -136,6 +136,11 @@ function handleAddModel() {
 
 function handleRemoveModel(modelId: string) {
   form.value.models = form.value.models.filter((m) => m.id !== modelId)
+}
+
+function toggleFunctionCall(model: LLMModel) {
+  if (!model.isCustom) return
+  model.capabilities.functionCall = !model.capabilities.functionCall
 }
 </script>
 
@@ -304,6 +309,16 @@ function handleRemoveModel(modelId: string) {
                   <span v-if="model.group" class="badge group">{{ model.group }}</span>
                   <span v-if="model.endpointType" class="badge endpoint">{{ model.endpointType }}</span>
                   <span v-if="model.capabilities.vision" class="badge">Vision</span>
+                  <span
+                    v-if="model.isCustom"
+                    class="badge function-call clickable"
+                    :class="{ enabled: model.capabilities.functionCall }"
+                    title="点击切换工具调用支持"
+                    @click="toggleFunctionCall(model)"
+                  >
+                    <span class="material-symbols-outlined">{{ model.capabilities.functionCall ? 'build' : 'build_circle' }}</span>
+                    {{ model.capabilities.functionCall ? 'Tool Call' : 'No Tools' }}
+                  </span>
                   <span v-if="model.isCustom" class="badge custom">自定义</span>
                 </div>
                 <button
@@ -347,6 +362,10 @@ function handleRemoveModel(modelId: string) {
   z-index: 1000;
 }
 
+:global([data-theme="light"]) .modal-overlay {
+  background: transparent;
+}
+
 .modal-content {
   background: var(--bg-card);
   border: var(--border-base);
@@ -354,6 +373,12 @@ function handleRemoveModel(modelId: string) {
   max-width: 500px;
   max-height: 80vh;
   overflow-y: auto;
+}
+
+:global([data-theme="light"]) .modal-content {
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.15), 0 2px 10px rgba(0, 0, 0, 0.1);
 }
 
 .modal-header {
@@ -648,6 +673,33 @@ function handleRemoveModel(modelId: string) {
 .badge.endpoint {
   background: rgba(200, 100, 255, 0.2);
   color: #c864ff;
+}
+
+.badge.function-call {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(150, 150, 150, 0.2);
+  color: #888;
+}
+
+.badge.function-call.enabled {
+  background: rgba(100, 255, 100, 0.2);
+  color: #64ff64;
+}
+
+.badge.function-call .material-symbols-outlined {
+  font-size: 12px;
+}
+
+.badge.clickable {
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.badge.clickable:hover {
+  transform: scale(1.05);
+  box-shadow: 0 0 8px rgba(100, 255, 100, 0.3);
 }
 
 .btn-icon {

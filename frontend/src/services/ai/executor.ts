@@ -114,6 +114,10 @@ export interface StreamChunk {
   error?: string
   /** Is final chunk */
   done?: boolean
+  /** Thinking elapsed time in milliseconds (for UI timer) */
+  thinkingMillsec?: number
+  /** Thinking status: 'start' | 'streaming' | 'complete' */
+  thinkingStatus?: 'start' | 'streaming' | 'complete'
 }
 
 // ==================== Middleware Types ====================

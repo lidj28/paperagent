@@ -152,6 +152,7 @@ class DatabaseService:
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
                     ref_chunks TEXT,
+                    blocks_json TEXT DEFAULT '[]',
                     timestamp TEXT NOT NULL,
                     FOREIGN KEY (session_id) REFERENCES pdf_chat_sessions(id) ON DELETE CASCADE,
                     FOREIGN KEY (thread_id) REFERENCES pdf_chat_threads(id) ON DELETE CASCADE

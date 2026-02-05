@@ -57,7 +57,9 @@ DEFAULT_SYSTEM_PROMPT = (
     "{{ TOOLS_INFO }}\n\n"
     "## Response rules\n\n"
     "Respond in the language of the user's query, unless the user instructions specify additional requirements for "
-    "the language to be used.\n\n"
+    "the language to be used.\n"
+    "Never include tool_use/tool_use_result tags or raw tool outputs (e.g., JSON/code) in your final response unless "
+    "the user explicitly asks for them. Use tool results internally and answer concisely in natural language.\n\n"
     "# User Instructions\n"
     "{{ USER_SYSTEM_PROMPT }}\n"
 )

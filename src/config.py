@@ -14,6 +14,7 @@ class LLMConfig(BaseSettings):
     api_key: str = Field(default="", alias="ANTHROPIC_API_KEY")
     max_tokens: int = 64000  # 与 Claude Code CLI 保持一致
     temperature: float = 1.0  # Claude 默认值，与 Claude Code CLI 保持一致
+    default_system_prompt: str = ""  # 默认系统提示词（可为空）
 
     # PDF support settings
     # litellm/newapi 等代理服务可能不支持 Claude 的原生 PDF 格式

@@ -1133,7 +1133,7 @@ class LLMService:
             max_tokens: 最大token数
             job_id: 任务ID（用于审计）
             paper_id: 论文ID（用于审计）
-            provider_id: LLM提供商ID（用于从ProviderRegistry查找）
+            provider_id: LLM提供商ID（用于从数据库查找提供方配置）
             model_id: 模型ID（如果提供则覆盖tier选择）
             provider_type: Provider类型（openai/anthropic/gemini等，直接指定）
             api_host: API Host URL（直接指定）
@@ -1161,18 +1161,24 @@ class LLMService:
         actual_api_key = api_key
         actual_model = model_id
 
-        # 如果提供了 provider_id，尝试从 ProviderRegistry 查找
+        # 如果提供了 provider_id，尝试从数据库查找提供方配置
         if provider_id and not provider_type:
             try:
-                from src.services.provider_registry import get_provider_registry
-                registry = get_provider_registry()
-                provider_config = registry.get_provider(provider_id)
+                from src.services.database import get_database
+                db = get_database()
+                provider_config = db.get_llm_provider(provider_id)
                 if provider_config:
-                    actual_provider_type = provider_config.type.value
-                    actual_api_host = provider_config.api_host
-                    actual_api_key = provider_config.api_key
-                    if not actual_model and provider_config.default_model:
-                        actual_model = provider_config.default_model
+                    actual_provider_type = provider_config.get("type") or actual_provider_type
+                    actual_api_host = provider_config.get("apiHost") or actual_api_host
+                    actual_api_key = provider_config.get("apiKey") or actual_api_key
+                    if not actual_model:
+                        active_model = db.get_active_model()
+                        if active_model and active_model.get("providerId") == provider_id:
+                            actual_model = active_model.get("modelId")
+                        else:
+                            models = provider_config.get("models") or []
+                            if models:
+                                actual_model = models[0].get("id") or models[0].get("name")
             except Exception as e:
                 logger.warning(f"Failed to lookup provider {provider_id}: {e}")
 

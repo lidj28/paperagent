@@ -1,10 +1,20 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed } from 'vue'
 import HudCard from '@/components/common/HudCard.vue'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import ServerCard from '@/components/mcp/ServerCard.vue'
 import AddServerModal from '@/components/mcp/AddServerModal.vue'
 import ToolsBrowser from '@/components/mcp/ToolsBrowser.vue'
 import ToolExecutor from '@/components/mcp/ToolExecutor.vue'
+import ServerLogs from '@/components/mcp/ServerLogs.vue'
+import McpSettings from '@/components/mcp/McpSettings.vue'
+import McpRegistry from '@/components/mcp/McpRegistry.vue'
+import McpTelemetry from '@/components/mcp/McpTelemetry.vue'
+import McpPermissions from '@/components/mcp/McpPermissions.vue'
+import McpApprovals from '@/components/mcp/McpApprovals.vue'
+import McpTasks from '@/components/mcp/McpTasks.vue'
+import { useToast } from '@/composables/useToast'
+import { useMcpStore } from '@/stores/mcp'
 import {
   listServers,
   startServer,
@@ -17,6 +27,9 @@ import {
   type MCPTool,
 } from '@/api/mcp'
 
+const toast = useToast()
+const mcpStore = useMcpStore()
+
 const loading = ref(true)
 const error = ref<string | null>(null)
 const servers = ref<MCPServer[]>([])
@@ -26,11 +39,38 @@ const showAddModal = ref(false)
 const editingServer = ref<MCPServer | null>(null)
 const selectedTool = ref<MCPTool | null>(null)
 
-const activeTab = ref<'servers' | 'tools'>('servers')
+type TabType = 'servers' | 'tools' | 'registry' | 'permissions' | 'approvals' | 'tasks' | 'telemetry' | 'settings'
+const activeTab = ref<TabType>('servers')
+
+// Logs panel state
+const showLogsPanel = ref(false)
+const logsServer = ref<MCPServer | null>(null)
+
+// Delete confirmation state
+const showDeleteConfirm = ref(false)
+const serverToDelete = ref<string | null>(null)
+
+// Batch selection state
+const selectedServers = ref<Set<string>>(new Set())
+const batchOperating = ref(false)
 
 // Computed
 const runningCount = computed(() => servers.value.filter(s => s.running).length)
-const totalTools = computed(() => servers.value.reduce((sum, s) => sum + (s.tools?.length ?? 0), 0))
+const totalTools = computed(() => servers.value.reduce((sum, s) => sum + (s.tools_count ?? s.tools?.length ?? 0), 0))
+const installedServerNames = computed(() => servers.value.map(s => s.name))
+
+const hasSelection = computed(() => selectedServers.value.size > 0)
+const allSelected = computed(() =>
+  servers.value.length > 0 && selectedServers.value.size === servers.value.length
+)
+const selectedRunningCount = computed(() =>
+  [...selectedServers.value].filter(name =>
+    servers.value.find(s => s.name === name)?.running
+  ).length
+)
+const selectedStoppedCount = computed(() =>
+  selectedServers.value.size - selectedRunningCount.value
+)
 
 // Load servers
 async function loadServers() {
@@ -52,8 +92,10 @@ async function handleStart(name: string) {
   try {
     await startServer(name)
     await loadServers()
+    toast.success(`Server "${name}" started`)
   } catch (err) {
     console.error('Failed to start server:', err)
+    toast.error(`Failed to start server: ${err instanceof Error ? err.message : 'Unknown error'}`)
   }
 }
 
@@ -61,8 +103,10 @@ async function handleStop(name: string) {
   try {
     await stopServer(name)
     await loadServers()
+    toast.success(`Server "${name}" stopped`)
   } catch (err) {
     console.error('Failed to stop server:', err)
+    toast.error(`Failed to stop server: ${err instanceof Error ? err.message : 'Unknown error'}`)
   }
 }
 
@@ -70,18 +114,28 @@ async function handleRestart(name: string) {
   try {
     await restartServer(name)
     await loadServers()
+    toast.success(`Server "${name}" restarted`)
   } catch (err) {
     console.error('Failed to restart server:', err)
+    toast.error(`Failed to restart server: ${err instanceof Error ? err.message : 'Unknown error'}`)
   }
 }
 
-async function handleDelete(name: string) {
-  if (!confirm(`Delete server "${name}"? This cannot be undone.`)) return
+function handleDelete(name: string) {
+  serverToDelete.value = name
+  showDeleteConfirm.value = true
+}
+
+async function confirmDelete() {
+  if (!serverToDelete.value) return
+  const name = serverToDelete.value
   try {
     await deleteServer(name)
     await loadServers()
+    toast.success(`Server "${name}" deleted`)
   } catch (err) {
     console.error('Failed to delete server:', err)
+    toast.error(`Failed to delete server: ${err instanceof Error ? err.message : 'Unknown error'}`)
   }
 }
 
@@ -93,9 +147,10 @@ function handleEdit(server: MCPServer) {
 async function handleSaveConfig() {
   try {
     await saveConfig()
-    alert('Configuration saved successfully')
+    toast.success('Configuration saved successfully')
   } catch (err) {
     console.error('Failed to save config:', err)
+    toast.error(`Failed to save configuration: ${err instanceof Error ? err.message : 'Unknown error'}`)
   }
 }
 
@@ -103,9 +158,10 @@ async function handleReloadConfig() {
   try {
     const result = await reloadConfig()
     servers.value = result.servers
-    alert('Configuration reloaded successfully')
+    toast.success('Configuration reloaded successfully')
   } catch (err) {
     console.error('Failed to reload config:', err)
+    toast.error(`Failed to reload configuration: ${err instanceof Error ? err.message : 'Unknown error'}`)
   }
 }
 
@@ -128,7 +184,156 @@ function selectTool(tool: MCPTool) {
   selectedTool.value = tool
 }
 
-onMounted(loadServers)
+function handleViewLogs(server: MCPServer) {
+  logsServer.value = server
+  showLogsPanel.value = true
+}
+
+function closeLogsPanel() {
+  showLogsPanel.value = false
+  logsServer.value = null
+}
+
+function handleServerInstalled() {
+  loadServers()
+  activeTab.value = 'servers'
+}
+
+// Batch selection functions
+function toggleServerSelection(name: string) {
+  if (selectedServers.value.has(name)) {
+    selectedServers.value.delete(name)
+  } else {
+    selectedServers.value.add(name)
+  }
+  // Force reactivity
+  selectedServers.value = new Set(selectedServers.value)
+}
+
+function toggleAllServers() {
+  if (allSelected.value) {
+    selectedServers.value = new Set()
+  } else {
+    selectedServers.value = new Set(servers.value.map(s => s.name))
+  }
+}
+
+function clearSelection() {
+  selectedServers.value = new Set()
+}
+
+// Batch operations
+async function batchStartServers() {
+  const toStart = [...selectedServers.value].filter(name =>
+    !servers.value.find(s => s.name === name)?.running
+  )
+
+  if (toStart.length === 0) {
+    toast.info('No stopped servers selected')
+    return
+  }
+
+  batchOperating.value = true
+  let successCount = 0
+  let failCount = 0
+
+  for (const name of toStart) {
+    try {
+      await startServer(name)
+      successCount++
+    } catch (err) {
+      console.error(`Failed to start ${name}:`, err)
+      failCount++
+    }
+  }
+
+  await loadServers()
+  batchOperating.value = false
+  clearSelection()
+
+  if (failCount === 0) {
+    toast.success(`Started ${successCount} servers`)
+  } else {
+    toast.warning(`Started ${successCount}, failed ${failCount}`)
+  }
+}
+
+async function batchStopServers() {
+  const toStop = [...selectedServers.value].filter(name =>
+    servers.value.find(s => s.name === name)?.running
+  )
+
+  if (toStop.length === 0) {
+    toast.info('No running servers selected')
+    return
+  }
+
+  batchOperating.value = true
+  let successCount = 0
+  let failCount = 0
+
+  for (const name of toStop) {
+    try {
+      await stopServer(name)
+      successCount++
+    } catch (err) {
+      console.error(`Failed to stop ${name}:`, err)
+      failCount++
+    }
+  }
+
+  await loadServers()
+  batchOperating.value = false
+  clearSelection()
+
+  if (failCount === 0) {
+    toast.success(`Stopped ${successCount} servers`)
+  } else {
+    toast.warning(`Stopped ${successCount}, failed ${failCount}`)
+  }
+}
+
+async function batchRestartServers() {
+  const toRestart = [...selectedServers.value]
+
+  if (toRestart.length === 0) {
+    toast.info('No servers selected')
+    return
+  }
+
+  batchOperating.value = true
+  let successCount = 0
+  let failCount = 0
+
+  for (const name of toRestart) {
+    try {
+      await restartServer(name)
+      successCount++
+    } catch (err) {
+      console.error(`Failed to restart ${name}:`, err)
+      failCount++
+    }
+  }
+
+  await loadServers()
+  batchOperating.value = false
+  clearSelection()
+
+  if (failCount === 0) {
+    toast.success(`Restarted ${successCount} servers`)
+  } else {
+    toast.warning(`Restarted ${successCount}, failed ${failCount}`)
+  }
+}
+
+onMounted(() => {
+  loadServers()
+  mcpStore.connectSSE()
+})
+
+onUnmounted(() => {
+  mcpStore.disconnectSSE()
+})
 </script>
 
 <template>
@@ -175,6 +380,10 @@ onMounted(loadServers)
         </span>
         <span class="stat-label">INITIALIZED</span>
       </div>
+      <div class="stat live-indicator">
+        <span class="live-dot" :class="{ connected: mcpStore.sseConnected }"></span>
+        <span class="stat-label">{{ mcpStore.sseConnected ? 'LIVE' : 'OFFLINE' }}</span>
+      </div>
     </div>
 
     <!-- Tabs -->
@@ -194,6 +403,60 @@ onMounted(loadServers)
       >
         <span class="material-symbols-outlined">build</span>
         TOOLS
+      </button>
+      <button
+        class="tab"
+        :class="{ active: activeTab === 'registry' }"
+        @click="activeTab = 'registry'"
+      >
+        <span class="material-symbols-outlined">extension</span>
+        REGISTRY
+      </button>
+      <button
+        class="tab"
+        :class="{ active: activeTab === 'permissions' }"
+        @click="activeTab = 'permissions'"
+      >
+        <span class="material-symbols-outlined">security</span>
+        PERMISSIONS
+      </button>
+      <button
+        class="tab"
+        :class="{ active: activeTab === 'approvals' }"
+        @click="activeTab = 'approvals'"
+      >
+        <span class="material-symbols-outlined">fact_check</span>
+        APPROVALS
+        <span v-if="mcpStore.pendingApprovalsCount > 0" class="tab-badge">
+          {{ mcpStore.pendingApprovalsCount }}
+        </span>
+      </button>
+      <button
+        class="tab"
+        :class="{ active: activeTab === 'tasks' }"
+        @click="activeTab = 'tasks'"
+      >
+        <span class="material-symbols-outlined">task</span>
+        TASKS
+        <span v-if="mcpStore.activeTasksCount > 0" class="tab-badge active-task">
+          {{ mcpStore.activeTasksCount }}
+        </span>
+      </button>
+      <button
+        class="tab"
+        :class="{ active: activeTab === 'telemetry' }"
+        @click="activeTab = 'telemetry'"
+      >
+        <span class="material-symbols-outlined">analytics</span>
+        STATS
+      </button>
+      <button
+        class="tab"
+        :class="{ active: activeTab === 'settings' }"
+        @click="activeTab = 'settings'"
+      >
+        <span class="material-symbols-outlined">settings</span>
+        SETTINGS
       </button>
     </div>
 
@@ -218,18 +481,73 @@ onMounted(loadServers)
         <button class="btn-cyber" @click="openAddModal">Add Your First Server</button>
       </div>
 
-      <div v-else class="servers-grid">
-        <ServerCard
-          v-for="server in servers"
-          :key="server.name"
-          :server="server"
-          @start="handleStart"
-          @stop="handleStop"
-          @restart="handleRestart"
-          @edit="handleEdit"
-          @delete="handleDelete"
-        />
-      </div>
+      <template v-else>
+        <!-- Batch Action Toolbar -->
+        <div class="batch-toolbar">
+          <div class="batch-select">
+            <button class="select-all-btn" @click="toggleAllServers">
+              <span class="material-symbols-outlined">
+                {{ allSelected ? 'check_box' : (hasSelection ? 'indeterminate_check_box' : 'check_box_outline_blank') }}
+              </span>
+              <span>{{ allSelected ? 'Deselect All' : 'Select All' }}</span>
+            </button>
+            <span v-if="hasSelection" class="selection-count">
+              {{ selectedServers.size }} selected
+            </span>
+          </div>
+          <div v-if="hasSelection" class="batch-actions">
+            <button
+              class="batch-btn start"
+              :disabled="batchOperating || selectedStoppedCount === 0"
+              @click="batchStartServers"
+            >
+              <span class="material-symbols-outlined">play_arrow</span>
+              Start ({{ selectedStoppedCount }})
+            </button>
+            <button
+              class="batch-btn stop"
+              :disabled="batchOperating || selectedRunningCount === 0"
+              @click="batchStopServers"
+            >
+              <span class="material-symbols-outlined">stop</span>
+              Stop ({{ selectedRunningCount }})
+            </button>
+            <button
+              class="batch-btn"
+              :disabled="batchOperating"
+              @click="batchRestartServers"
+            >
+              <span class="material-symbols-outlined">restart_alt</span>
+              Restart All
+            </button>
+            <button class="batch-btn cancel" @click="clearSelection">
+              <span class="material-symbols-outlined">close</span>
+              Clear
+            </button>
+          </div>
+          <div v-if="batchOperating" class="batch-progress">
+            <span class="material-symbols-outlined spinning">sync</span>
+            <span>Processing...</span>
+          </div>
+        </div>
+
+        <div class="servers-grid">
+          <ServerCard
+            v-for="server in servers"
+            :key="server.name"
+            :server="server"
+            :selectable="true"
+            :selected="selectedServers.has(server.name)"
+            @start="handleStart"
+            @stop="handleStop"
+            @restart="handleRestart"
+            @edit="handleEdit"
+            @delete="handleDelete"
+            @view-logs="handleViewLogs"
+            @toggle-select="toggleServerSelection"
+          />
+        </div>
+      </template>
     </template>
 
     <!-- Tools Tab -->
@@ -252,12 +570,76 @@ onMounted(loadServers)
       </div>
     </template>
 
+    <!-- Registry Tab -->
+    <template v-else-if="activeTab === 'registry'">
+      <HudCard class="registry-card">
+        <McpRegistry
+          :installed-servers="installedServerNames"
+          @installed="handleServerInstalled"
+        />
+      </HudCard>
+    </template>
+
+    <!-- Permissions Tab -->
+    <template v-else-if="activeTab === 'permissions'">
+      <HudCard class="permissions-card">
+        <McpPermissions />
+      </HudCard>
+    </template>
+
+    <!-- Approvals Tab -->
+    <template v-else-if="activeTab === 'approvals'">
+      <HudCard class="approvals-card">
+        <McpApprovals />
+      </HudCard>
+    </template>
+
+    <!-- Tasks Tab -->
+    <template v-else-if="activeTab === 'tasks'">
+      <HudCard class="tasks-card">
+        <McpTasks />
+      </HudCard>
+    </template>
+
+    <!-- Telemetry Tab -->
+    <template v-else-if="activeTab === 'telemetry'">
+      <HudCard class="telemetry-card">
+        <McpTelemetry />
+      </HudCard>
+    </template>
+
+    <!-- Settings Tab -->
+    <template v-else-if="activeTab === 'settings'">
+      <HudCard class="settings-card">
+        <McpSettings @close="activeTab = 'servers'" />
+      </HudCard>
+    </template>
+
     <!-- Add/Edit Modal -->
     <AddServerModal
       v-if="showAddModal"
       :server="editingServer"
       @close="closeModal"
       @saved="handleServerSaved"
+    />
+
+    <!-- Server Logs Panel -->
+    <ServerLogs
+      :server="logsServer"
+      :visible="showLogsPanel"
+      @close="closeLogsPanel"
+    />
+
+    <!-- Delete Confirmation -->
+    <ConfirmDialog
+      :visible="showDeleteConfirm"
+      title="Delete Server"
+      :message="`Delete server &quot;${serverToDelete}&quot;? This cannot be undone.`"
+      confirm-text="Delete"
+      cancel-text="Cancel"
+      variant="danger"
+      @confirm="confirmDelete"
+      @update:visible="showDeleteConfirm = $event"
     />
   </div>
 </template>
@@ -333,6 +715,33 @@ onMounted(loadServers)
   letter-spacing: 0.05em;
 }
 
+/* Live Indicator */
+.live-indicator {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.live-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--c-text-muted);
+  transition: all 0.3s ease;
+}
+
+.live-dot.connected {
+  background: var(--c-secondary);
+  box-shadow: 0 0 8px var(--c-secondary);
+  animation: pulse-glow 2s ease-in-out infinite;
+}
+
+@keyframes pulse-glow {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.6; }
+}
+
 .tabs {
   display: flex;
   gap: 4px;
@@ -366,6 +775,22 @@ onMounted(loadServers)
   font-size: 18px;
 }
 
+/* Tab Badge */
+.tab-badge {
+  font-size: 0.65rem;
+  padding: 2px 6px;
+  border-radius: 10px;
+  background: var(--c-alert);
+  color: #fff;
+  font-weight: 600;
+  min-width: 18px;
+  text-align: center;
+}
+
+.tab-badge.active-task {
+  background: var(--c-primary);
+}
+
 .loading-state,
 .error-state,
 .empty-state {
@@ -394,6 +819,118 @@ onMounted(loadServers)
   gap: 16px;
 }
 
+/* Batch Toolbar */
+.batch-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  background: var(--bg-panel);
+  border: var(--border-base);
+  margin-bottom: 16px;
+  gap: 16px;
+}
+
+.batch-select {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.select-all-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  background: transparent;
+  border: 1px solid var(--c-border);
+  color: var(--c-text-muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.select-all-btn:hover {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+  border-color: var(--c-primary);
+}
+
+.select-all-btn .material-symbols-outlined {
+  font-size: 20px;
+}
+
+.selection-count {
+  font-size: 0.8rem;
+  color: var(--c-primary);
+  padding: 4px 8px;
+  background: var(--c-primary-dim);
+  border-radius: 4px;
+}
+
+.batch-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.batch-btn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px;
+  background: transparent;
+  border: 1px solid var(--c-border);
+  color: var(--c-text-muted);
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.batch-btn:hover:not(:disabled) {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+  border-color: var(--c-primary);
+}
+
+.batch-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.batch-btn.start {
+  border-color: var(--c-secondary);
+  color: var(--c-secondary);
+}
+
+.batch-btn.start:hover:not(:disabled) {
+  background: rgba(0, 255, 150, 0.15);
+}
+
+.batch-btn.stop {
+  border-color: var(--c-alert);
+  color: var(--c-alert);
+}
+
+.batch-btn.stop:hover:not(:disabled) {
+  background: rgba(255, 62, 62, 0.15);
+}
+
+.batch-btn.cancel {
+  border-color: var(--c-text-muted);
+}
+
+.batch-btn .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.batch-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--c-primary);
+}
+
 .tools-layout {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -414,6 +951,18 @@ onMounted(loadServers)
 .no-tool-selected .material-symbols-outlined {
   font-size: 48px;
   margin-bottom: 12px;
+}
+
+.settings-card {
+  max-width: 800px;
+}
+
+.registry-card,
+.telemetry-card,
+.permissions-card,
+.approvals-card,
+.tasks-card {
+  max-width: 1200px;
 }
 
 .spinning {

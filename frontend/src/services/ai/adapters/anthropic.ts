@@ -12,7 +12,7 @@ import {
   type AiMessage,
   type StreamChunk,
 } from '../executor'
-import { getAnthropicReasoningParams, isReasoningModel } from '../reasoning'
+import { getAnthropicReasoningParams } from '../reasoning'
 
 // ==================== Anthropic Types ====================
 
@@ -207,13 +207,6 @@ export class AnthropicAdapter extends AiExecutor {
   }
 
   /**
-   * Check if the current model supports extended thinking
-   */
-  private supportsThinking(): boolean {
-    return isReasoningModel(this.model.id)
-  }
-
-  /**
    * Build API URL — uses anthropicApiHost if available (dual endpoint)
    * Normalizes URL to ensure proper path construction
    */
@@ -370,12 +363,12 @@ export class AnthropicAdapter extends AiExecutor {
       content: textContent,
       blocks: textContent
         ? [{
-            id: crypto.randomUUID(),
-            type: MessageBlockType.TEXT,
-            content: textContent,
-            status: 'complete' as const,
-            createdAt: Date.now(),
-          }]
+          id: crypto.randomUUID(),
+          type: MessageBlockType.TEXT,
+          content: textContent,
+          status: 'complete' as const,
+          createdAt: Date.now(),
+        }]
         : [],
       toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
       usage: {
@@ -453,6 +446,7 @@ export class AnthropicAdapter extends AiExecutor {
     let finishReason = 'stop'
     let usage: AiResponse['usage'] | undefined
     let isInThinkingBlock = false
+    let thinkingStartTime: number | null = null
 
     // Tool call accumulation
     const toolCallsMap = new Map<number, { id: string; name: string; input: string }>()
@@ -493,7 +487,8 @@ export class AnthropicAdapter extends AiExecutor {
               case 'content_block_start':
                 if (event.content_block?.type === 'thinking') {
                   isInThinkingBlock = true
-                  onChunk({ type: 'thinking', content: '' }) // Signal thinking start
+                  thinkingStartTime = Date.now()
+                  onChunk({ type: 'thinking', content: '', thinkingStatus: 'start' })
                 } else if (event.content_block?.type === 'tool_use' && event.index !== undefined) {
                   currentToolIndex = event.index
                   toolCallsMap.set(event.index, {
@@ -507,7 +502,8 @@ export class AnthropicAdapter extends AiExecutor {
               case 'content_block_delta':
                 if (event.delta?.type === 'thinking_delta' && event.delta.thinking) {
                   thinkingContent += event.delta.thinking
-                  onChunk({ type: 'thinking', content: event.delta.thinking })
+                  const elapsedMs = thinkingStartTime ? Date.now() - thinkingStartTime : 0
+                  onChunk({ type: 'thinking', content: event.delta.thinking, thinkingMillsec: elapsedMs, thinkingStatus: 'streaming' })
                 } else if (event.delta?.type === 'text_delta' && event.delta.text) {
                   fullContent += event.delta.text
                   onChunk({ type: 'text', content: event.delta.text })
@@ -522,6 +518,11 @@ export class AnthropicAdapter extends AiExecutor {
               case 'content_block_stop':
                 if (isInThinkingBlock) {
                   isInThinkingBlock = false
+                  // Emit thinking complete with final time
+                  if (thinkingStartTime) {
+                    const totalMs = Date.now() - thinkingStartTime
+                    onChunk({ type: 'thinking', content: '', thinkingMillsec: totalMs, thinkingStatus: 'complete' })
+                  }
                 }
                 break
 
@@ -552,7 +553,7 @@ export class AnthropicAdapter extends AiExecutor {
         let args = {}
         try {
           args = JSON.parse(tc.input || '{}')
-        } catch {}
+        } catch { }
 
         onChunk({
           type: 'tool_call',
@@ -581,19 +582,35 @@ export class AnthropicAdapter extends AiExecutor {
     // Send done chunk
     onChunk({ type: 'done', done: true, usage })
 
+    // Build blocks array with thinking + text
+    const blocks: AiResponse['blocks'] = []
+
+    if (thinkingContent) {
+      blocks.push({
+        id: crypto.randomUUID(),
+        type: MessageBlockType.THINKING,
+        content: thinkingContent,
+        status: 'complete' as const,
+        createdAt: Date.now(),
+        duration: thinkingStartTime ? Date.now() - thinkingStartTime : undefined,
+      })
+    }
+
+    if (fullContent) {
+      blocks.push({
+        id: crypto.randomUUID(),
+        type: MessageBlockType.TEXT,
+        content: fullContent,
+        status: 'complete' as const,
+        createdAt: Date.now(),
+      })
+    }
+
     return {
       id: responseId,
       model: responseModel,
       content: fullContent,
-      blocks: fullContent
-        ? [{
-            id: crypto.randomUUID(),
-            type: MessageBlockType.TEXT,
-            content: fullContent,
-            status: 'complete' as const,
-            createdAt: Date.now(),
-          }]
-        : [],
+      blocks,
       toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
       usage,
       finishReason: finishReason as AiResponse['finishReason'],

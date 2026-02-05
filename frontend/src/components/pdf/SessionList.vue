@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { deleteSession, type SessionInfo } from '@/api/pdfChat'
+import { deleteSession, renameSession, type SessionInfo } from '@/api/pdfChat'
 
 defineProps<{
   sessions: SessionInfo[]
@@ -10,9 +10,14 @@ defineProps<{
 const emit = defineEmits<{
   select: [session: SessionInfo]
   deleted: [sessionId: string]
+  renamed: [sessionId: string, newTitle: string]
+  uploadRequested: []
 }>()
 
 const deletingId = ref<string | null>(null)
+const editingId = ref<string | null>(null)
+const editingTitle = ref('')
+const savingId = ref<string | null>(null)
 
 function formatDate(dateStr: string): string {
   const date = new Date(dateStr)
@@ -24,6 +29,46 @@ function formatDate(dateStr: string): string {
   if (diff < 86400000) return `${Math.floor(diff / 3600000)}h ago`
   if (diff < 604800000) return `${Math.floor(diff / 86400000)}d ago`
   return date.toLocaleDateString()
+}
+
+function startEdit(event: Event, session: SessionInfo) {
+  event.stopPropagation()
+  editingId.value = session.id
+  editingTitle.value = session.title
+}
+
+async function saveTitle(session: SessionInfo) {
+  const newTitle = editingTitle.value.trim()
+  if (!newTitle || newTitle === session.title) {
+    cancelEdit()
+    return
+  }
+
+  savingId.value = session.id
+  try {
+    await renameSession(session.id, newTitle)
+    emit('renamed', session.id, newTitle)
+  } catch (e) {
+    console.error('Rename failed:', e)
+  } finally {
+    savingId.value = null
+    editingId.value = null
+    editingTitle.value = ''
+  }
+}
+
+function cancelEdit() {
+  editingId.value = null
+  editingTitle.value = ''
+}
+
+function handleKeyDown(event: KeyboardEvent, session: SessionInfo) {
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    saveTitle(session)
+  } else if (event.key === 'Escape') {
+    cancelEdit()
+  }
 }
 
 async function handleDelete(event: Event, session: SessionInfo) {
@@ -45,6 +90,14 @@ async function handleDelete(event: Event, session: SessionInfo) {
 
 <template>
   <div class="session-list">
+    <!-- Upload Button -->
+    <div class="upload-section">
+      <button class="upload-btn" @click="emit('uploadRequested')">
+        <span class="material-symbols-outlined">add</span>
+        Upload PDF
+      </button>
+    </div>
+
     <!-- Empty State -->
     <div v-if="sessions.length === 0" class="empty-state">
       <span class="material-symbols-outlined text-muted" style="font-size: 40px;">folder_off</span>
@@ -64,7 +117,18 @@ async function handleDelete(event: Event, session: SessionInfo) {
         <span class="material-symbols-outlined">description</span>
       </div>
       <div class="session-info">
-        <div class="session-title">{{ session.title }}</div>
+        <!-- Editable title -->
+        <div v-if="editingId === session.id" class="title-edit" @click.stop>
+          <input
+            v-model="editingTitle"
+            type="text"
+            autofocus
+            :disabled="savingId === session.id"
+            @keydown="handleKeyDown($event, session)"
+            @blur="saveTitle(session)"
+          />
+        </div>
+        <div v-else class="session-title">{{ session.title }}</div>
         <div class="session-meta">
           <span>{{ session.page_count }} pages</span>
           <span class="dot">•</span>
@@ -72,15 +136,25 @@ async function handleDelete(event: Event, session: SessionInfo) {
         </div>
         <div class="session-date">{{ formatDate(session.created_at) }}</div>
       </div>
-      <button
-        class="delete-btn"
-        :disabled="deletingId === session.id"
-        title="Delete session"
-        @click="handleDelete($event, session)"
-      >
-        <span v-if="deletingId === session.id" class="material-symbols-outlined spinning">sync</span>
-        <span v-else class="material-symbols-outlined">delete</span>
-      </button>
+      <div class="session-actions" @click.stop>
+        <button
+          class="action-btn"
+          :disabled="editingId === session.id"
+          title="Rename"
+          @click="startEdit($event, session)"
+        >
+          <span class="material-symbols-outlined">edit</span>
+        </button>
+        <button
+          class="action-btn delete"
+          :disabled="deletingId === session.id"
+          title="Delete session"
+          @click="handleDelete($event, session)"
+        >
+          <span v-if="deletingId === session.id" class="material-symbols-outlined spinning">sync</span>
+          <span v-else class="material-symbols-outlined">delete</span>
+        </button>
+      </div>
     </div>
   </div>
 </template>
@@ -90,6 +164,36 @@ async function handleDelete(event: Event, session: SessionInfo) {
   flex: 1;
   overflow-y: auto;
   padding: 8px;
+}
+
+.upload-section {
+  padding: 8px;
+  margin-bottom: 8px;
+}
+
+.upload-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 16px;
+  background: var(--c-primary);
+  border: none;
+  border-radius: 6px;
+  color: var(--bg-main);
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.upload-btn:hover {
+  opacity: 0.9;
+}
+
+.upload-btn .material-symbols-outlined {
+  font-size: 18px;
 }
 
 .empty-state {
@@ -150,6 +254,17 @@ async function handleDelete(event: Event, session: SessionInfo) {
   margin-bottom: 4px;
 }
 
+.title-edit input {
+  width: 100%;
+  padding: 4px 8px;
+  background: var(--bg-main);
+  border: 1px solid var(--c-primary);
+  border-radius: 4px;
+  color: var(--c-text-main);
+  font-size: 0.9rem;
+  outline: none;
+}
+
 .session-meta {
   font-size: 0.75rem;
   color: var(--c-text-muted);
@@ -168,9 +283,20 @@ async function handleDelete(event: Event, session: SessionInfo) {
   margin-top: 2px;
 }
 
-.delete-btn {
-  width: 28px;
-  height: 28px;
+.session-actions {
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.session-card:hover .session-actions {
+  opacity: 1;
+}
+
+.action-btn {
+  width: 26px;
+  height: 26px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -179,26 +305,26 @@ async function handleDelete(event: Event, session: SessionInfo) {
   color: var(--c-text-muted);
   cursor: pointer;
   border-radius: 4px;
-  opacity: 0;
   transition: all 0.15s ease;
 }
 
-.session-card:hover .delete-btn {
-  opacity: 1;
+.action-btn:hover:not(:disabled) {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
 }
 
-.delete-btn:hover:not(:disabled) {
+.action-btn.delete:hover:not(:disabled) {
   background: rgba(255, 62, 62, 0.2);
   color: var(--c-alert);
 }
 
-.delete-btn:disabled {
+.action-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.delete-btn .material-symbols-outlined {
-  font-size: 18px;
+.action-btn .material-symbols-outlined {
+  font-size: 16px;
 }
 
 .spinning {

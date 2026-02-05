@@ -246,7 +246,8 @@ class HubServer:
                 raise ValueError("query parameter is required and must be a string")
             limit = arguments.get("limit", 10)
             result = await self.search(query, limit)
-            return {"tools": result.tools, "total": result.total}
+            # Return raw tool declarations (Cherry Studio behavior)
+            return result.tools
 
         elif name == "exec":
             code = arguments.get("code")

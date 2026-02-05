@@ -6,7 +6,13 @@
         "/c",
         "npx",
         "@playwright/mcp@latest"
-      ]
+      ],
+      "description": "",
+      "env": {},
+      "transport": "stdio",
+      "enabled": true,
+      "timeout": 30000,
+      "autoStart": false
     }
   }
 }

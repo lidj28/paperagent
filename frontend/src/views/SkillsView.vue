@@ -1,4 +1,9 @@
 <script setup lang="ts">
+/**
+ * Skills View
+ * 展示从 .claude/skills/ 目录加载的技能列表
+ * 当前为只读展示，后端仅支持 GET 操作
+ */
 import { ref, onMounted, computed } from 'vue'
 import HudCard from '@/components/common/HudCard.vue'
 import SkillCard from '@/components/skills/SkillCard.vue'
@@ -35,7 +40,9 @@ async function loadSkills() {
 }
 
 function selectSkill(skill: Skill) {
-  selectedSkill.value = selectedSkill.value?.name === skill.name ? null : skill
+  const skillId = skill.id || skill.name
+  const selectedId = selectedSkill.value?.id || selectedSkill.value?.name
+  selectedSkill.value = selectedId === skillId ? null : skill
 }
 
 onMounted(loadSkills)
@@ -47,7 +54,7 @@ onMounted(loadSkills)
     <div class="view-header">
       <div>
         <h1>SKILLS & AGENTS</h1>
-        <p class="text-muted">Manage agent skills and capability mappings</p>
+        <p class="text-muted">View agent skills and capability mappings</p>
       </div>
       <button class="btn-ghost" @click="loadSkills">
         <span class="material-symbols-outlined">refresh</span>
@@ -116,9 +123,9 @@ onMounted(loadSkills)
         <div class="skills-grid">
           <SkillCard
             v-for="skill in skills"
-            :key="skill.name"
+            :key="skill.id || skill.name"
             :skill="skill"
-            :selected="selectedSkill?.name === skill.name"
+            :selected="(selectedSkill?.id || selectedSkill?.name) === (skill.id || skill.name)"
             @select="selectSkill"
           />
         </div>
@@ -160,6 +167,20 @@ onMounted(loadSkills)
                   {{ tool }}
                 </span>
               </div>
+            </div>
+
+            <div v-if="selectedSkill.references?.length" class="detail-section">
+              <h4>REFERENCES</h4>
+              <div class="ref-list">
+                <span v-for="ref in selectedSkill.references" :key="ref" class="ref-item">
+                  {{ ref }}
+                </span>
+              </div>
+            </div>
+
+            <div v-if="selectedSkill.category" class="detail-section">
+              <h4>CATEGORY</h4>
+              <span class="category-badge">{{ selectedSkill.category }}</span>
             </div>
           </div>
         </div>
@@ -292,7 +313,7 @@ onMounted(loadSkills)
 
 .skills-layout {
   display: grid;
-  grid-template-columns: 1fr 400px;
+  grid-template-columns: 1fr 380px;
   gap: 20px;
 }
 
@@ -363,8 +384,7 @@ onMounted(loadSkills)
   gap: 16px;
 }
 
-.tool-chips,
-.tag-chips {
+.tool-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -378,12 +398,25 @@ onMounted(loadSkills)
   font-family: monospace;
 }
 
-.tag-chip {
-  font-size: 0.7rem;
-  padding: 3px 8px;
-  background: rgba(255, 255, 255, 0.1);
+.ref-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ref-item {
+  font-size: 0.8rem;
   color: var(--c-text-muted);
-  border-radius: 10px;
+  font-family: monospace;
+}
+
+.category-badge {
+  display: inline-block;
+  padding: 4px 10px;
+  background: var(--c-secondary-dim, rgba(0, 255, 150, 0.1));
+  color: var(--c-secondary);
+  font-size: 0.8rem;
+  border-radius: 4px;
 }
 
 .spinning {

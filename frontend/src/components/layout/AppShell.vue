@@ -95,19 +95,30 @@ provide('toggleSidebar', toggleSidebar)
   position: absolute;
   top: 48px;
   left: v-bind('sidebarWidth + "px"');
-  width: 6px;
+  width: 4px;
   height: calc(100vh - 48px);
   cursor: col-resize;
   background: transparent;
   z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
-.sidebar-resizer:hover {
-  background: var(--c-primary);
+.sidebar-resizer::after {
+  content: '';
+  width: 1px;
+  height: 100%;
+  background: var(--c-border, rgba(255, 255, 255, 0.1));
+  transition: background-color 0.15s ease;
 }
 
-.is-resizing .sidebar-resizer {
-  background: var(--c-primary);
+.sidebar-resizer:hover::after {
+  background: var(--c-primary, #00f2ff);
+}
+
+.is-resizing .sidebar-resizer::after {
+  background: var(--c-primary, #00f2ff);
 }
 
 /* Disable ALL transitions during resize for instant response */

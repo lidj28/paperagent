@@ -426,7 +426,7 @@ class MCPServerManager:
 
         return config.disabled_tools.copy()
 
-    async def call_tool(self, tool_name: str, arguments: dict) -> dict:
+    async def call_tool(self, tool_name: str, arguments: dict, call_id: Optional[str] = None) -> dict:
         """直接调用 MCP 工具
 
         Args:
@@ -447,7 +447,7 @@ class MCPServerManager:
             raise ValueError(f"MCP tool not found: {tool_name}")
 
         # 执行工具
-        result = await adapter.execute(**arguments)
+        result = await adapter.execute(_task_id=call_id, **arguments)
         return result.to_dict()
 
     def get_server_logs(

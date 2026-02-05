@@ -90,7 +90,30 @@
       "Bash(npm uninstall:*)",
       "Bash(pushd:*)",
       "Bash(npm run typecheck:*)",
-      "Bash(git status:*)"
+      "Bash(git status:*)",
+      "Bash(Card)",
+      "Bash(Renderer \")",
+      "Bash(npm run type-check:*)",
+      "Bash(npm run:*)",
+      "Bash(d:\\\\\\\\paperagent\\\\\\\\frontend\\\\\\\\node_modules\\\\\\\\.bin\\\\\\\\tsc:*)",
+      "Bash(node_modules.binvue-tsc --noEmit)",
+      "Bash(cmd.exe /c \"cd /d d:\\\\paperagent\\\\frontend && npm run build 2>&1\")",
+      "Bash(cmd /c \"cd /d d:\\\\paperagent\\\\frontend && npx vue-tsc --noEmit\")",
+      "Bash(cmd /c \"cd /d d:\\\\paperagent\\\\frontend && node node_modules\\\\vue-tsc\\\\bin\\\\vue-tsc.js --noEmit 2>&1\")",
+      "Bash(cmd /c \"cd /d d:\\\\paperagent\\\\frontend && node node_modules\\\\vue-tsc\\\\bin\\\\vue-tsc.js --noEmit && echo SUCCESS || echo FAILED\")",
+      "Bash(cmd /c \"cd d:\\\\paperagent\\\\frontend & node node_modules\\\\vue-tsc\\\\bin\\\\vue-tsc.js --noEmit\")",
+      "Bash(for i in 0 1 2 3 4 5 6 7 8 9 10)",
+      "Bash(do git branch:*)",
+      "Bash(do echo:*)",
+      "Bash(cmd /c \"dir /b d:\\\\paperagent\\\\logs 2>nul\")",
+      "Bash(for file in \"src/services/provider_registry.py\" \"src/web/routes/providers.py\" \"tests/test_providers_api.py\" \"docs/ARCHITECTURE_DESIGN.md\" \"docs/CHAT_CLIENT_ENHANCEMENT_PLAN.md\" \"docs/CHERRY_STUDIO_OPTIMIZATION_PLAN.md\" \"docs/DEVELOPMENT_PLAN.md\" \"docs/FRONTEND_DESIGN.md\" \"docs/LLM_PROVIDER_API.md\" \"docs/plans/PDF_CHAT_CLIENT_DESIGN.md\")",
+      "Bash(do test -f \"$file\")",
+      "WebFetch(domain:www.npmjs.com)",
+      "Bash(npm view:*)",
+      "Bash(npx -y @modelcontextprotocol/server-puppeteer --help)",
+      "Bash(.js$ \")",
+      "Bash(git revert:*)",
+      "Bash(git show:*)"
     ]
   }
 }

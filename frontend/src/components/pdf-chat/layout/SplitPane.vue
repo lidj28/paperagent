@@ -14,7 +14,7 @@ const props = withDefaults(defineProps<{
   initialSize: 50,
   minSize: 20,
   maxSize: 80,
-  resizerSize: 4,
+  resizerSize: 1,
   storageKey: '',
   reversed: false
 })
@@ -66,17 +66,17 @@ const containerStyle = computed(() => {
 
 const firstPaneStyle = computed(() => {
   const prop = isHorizontal.value ? 'width' : 'height'
-  return { [prop]: `calc(${panelSize.value}% - ${props.resizerSize / 2}px)` }
+  return { [prop]: `calc(${panelSize.value}% - 2px)` }
 })
 
 const secondPaneStyle = computed(() => {
   const prop = isHorizontal.value ? 'width' : 'height'
-  return { [prop]: `calc(${100 - panelSize.value}% - ${props.resizerSize / 2}px)` }
+  return { [prop]: `calc(${100 - panelSize.value}% - 2px)` }
 })
 
 const resizerStyle = computed(() => ({
-  width: isHorizontal.value ? `${props.resizerSize}px` : '100%',
-  height: isHorizontal.value ? '100%' : `${props.resizerSize}px`,
+  width: isHorizontal.value ? '4px' : '100%',
+  height: isHorizontal.value ? '100%' : '4px',
   cursor: isHorizontal.value ? 'col-resize' : 'row-resize'
 }))
 
@@ -201,16 +201,10 @@ defineExpose({
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: background-color 0.15s ease;
-}
-
-.resizer:hover,
-.is-dragging .resizer {
-  background: var(--c-primary-dim, rgba(0, 242, 255, 0.1));
 }
 
 .resizer-line {
-  background: var(--border-color, rgba(255, 255, 255, 0.1));
+  background: var(--c-border, rgba(255, 255, 255, 0.1));
   transition: background-color 0.15s ease;
 }
 

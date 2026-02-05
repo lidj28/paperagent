@@ -2,6 +2,7 @@
 import { ref, onMounted } from 'vue'
 import HudCard from '@/components/common/HudCard.vue'
 import ProviderList from '@/components/settings/ProviderList.vue'
+import SearchSettings from '@/components/settings/SearchSettings.vue'
 import { useTheme } from '@/composables/useTheme'
 import { getSettings, saveSettings, type Settings } from '@/api/settings'
 import api from '@/api/client'
@@ -9,7 +10,7 @@ import api from '@/api/client'
 const { isDark, toggleTheme } = useTheme()
 
 // Active tab for settings sections
-const activeTab = ref<'providers' | 'general'>('providers')
+const activeTab = ref<'providers' | 'search' | 'general'>('providers')
 
 const loading = ref(true)
 const error = ref<string | null>(null)
@@ -143,6 +144,14 @@ async function exportData() {
       </button>
       <button
         class="tab-btn"
+        :class="{ active: activeTab === 'search' }"
+        @click="activeTab = 'search'"
+      >
+        <span class="material-symbols-outlined">search</span>
+        搜索设置
+      </button>
+      <button
+        class="tab-btn"
         :class="{ active: activeTab === 'general' }"
         @click="activeTab = 'general'"
       >
@@ -160,6 +169,13 @@ async function exportData() {
         </h3>
         <p class="section-desc">配置 AI 模型提供商，支持 OpenAI、Anthropic、Gemini 等多种服务</p>
         <ProviderList />
+      </HudCard>
+    </div>
+
+    <!-- Tab Content: Search Settings -->
+    <div v-else-if="activeTab === 'search'" class="tab-content">
+      <HudCard class="full-width">
+        <SearchSettings />
       </HudCard>
     </div>
 

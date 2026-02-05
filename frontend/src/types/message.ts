@@ -119,7 +119,7 @@ export interface ArtifactBlock extends BaseBlock {
   type: MessageBlockType.ARTIFACT
   artifactId: string
   title: string
-  artifactType: 'html' | 'react' | 'svg' | 'mermaid'
+  artifactType: 'html' | 'react' | 'svg' | 'mermaid' | 'chart' | 'canvas'
   content: string
   version?: number
 }
@@ -262,6 +262,12 @@ export interface ChatSession {
   color?: string
   /** Summary for display */
   summary?: string
+  /** Session tags for categorization */
+  tags?: string[]
+  /** Archived status */
+  archived?: boolean
+  /** Archive timestamp */
+  archivedAt?: string
 }
 
 // ==================== Streaming Block Management ====================
@@ -316,12 +322,42 @@ export interface MessageSearchQuery {
 
 export interface MessageSearchResult {
   message: Message
+  /** Session info for global search */
+  session?: ChatSession
   /** Matched content snippets */
   snippets: string[]
   /** Match score */
   score: number
   /** Highlight positions */
   highlights: Array<{ start: number; end: number }>
+}
+
+/** Global search query across all sessions */
+export interface GlobalSearchQuery {
+  /** Text to search for */
+  text: string
+  /** Filter by session tags */
+  tags?: string[]
+  /** Filter by session type */
+  sessionType?: 'pdf_chat' | 'general_chat'
+  /** Include archived sessions */
+  includeArchived?: boolean
+  /** Filter by date range */
+  dateFrom?: string
+  dateTo?: string
+  /** Max results */
+  limit?: number
+}
+
+/** Session search result for history view */
+export interface SessionSearchResult {
+  session: ChatSession
+  /** Matched messages count */
+  matchCount: number
+  /** Preview snippets from matched messages */
+  previews: string[]
+  /** Match score */
+  score: number
 }
 
 // ==================== Export Types ====================

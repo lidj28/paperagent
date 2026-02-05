@@ -251,7 +251,8 @@ class ToolExecutionEngine implements ToolExecutor {
       const name = toolId.replace('builtin:', '')
       return this.handlers.has(name)
     }
-    if (toolId.startsWith('mcp:')) {
+    // MCP tools use mcp__{server}__{tool} format
+    if (toolId.startsWith('mcp__')) {
       return this.mcpExecutor !== null
     }
     return false
@@ -278,9 +279,17 @@ class ToolExecutionEngine implements ToolExecutor {
         if (!this.mcpExecutor) {
           throw new Error('MCP executor not configured')
         }
-        // Extract server ID from tool ID format "mcp:serverId:toolName"
-        const parts = call.id.split(':')
-        const serverId = parts[1] || ''
+        // Tool name is in mcp__{server}__{tool} format
+        // Parse to extract serverId: mcp__{serverCamel}__{toolCamel}
+        const toolName = call.name
+        let serverId = ''
+        if (toolName.startsWith('mcp__')) {
+          const rest = toolName.substring(5) // Remove "mcp__"
+          const delimIndex = rest.indexOf('__')
+          if (delimIndex > 0) {
+            serverId = rest.substring(0, delimIndex)
+          }
+        }
         result = await this.mcpExecutor(serverId, call.name, call.arguments)
       } else {
         throw new Error(`Unsupported tool type: ${call.type}`)
@@ -642,8 +651,8 @@ export const useToolsStore = defineStore('tools', () => {
     const server = mcpServers.value.get(serverId)
     if (server) {
       for (const tool of server.tools) {
-        const toolId = `mcp:${serverId}:${tool.name}`
-        tools.value.delete(toolId)
+        // Use tool.name directly as ID (mcp__{server}__{tool} format from backend)
+        tools.value.delete(tool.name)
       }
     }
     mcpServers.value.delete(serverId)
@@ -665,9 +674,10 @@ export const useToolsStore = defineStore('tools', () => {
     server.tools = mcpToolList
 
     // Register each tool
+    // Tool names from backend are already in mcp__{server}__{tool} format
     for (const mcpTool of mcpToolList) {
       const tool: Tool = {
-        id: `mcp:${serverId}:${mcpTool.name}`,
+        id: mcpTool.name,  // Use backend's mcp__{server}__{tool} format directly
         name: mcpTool.name,
         description: mcpTool.description || '',
         type: 'mcp',

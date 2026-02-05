@@ -3,9 +3,35 @@
  * Main entry point for AI functionality
  */
 
-export * from './executor'
+// Export from executor (primary source)
+export {
+  loggingMiddleware,
+  abortMiddleware,
+  retryMiddleware,
+  streamLoggingMiddleware,
+  smoothStreamMiddleware,
+} from './executor'
+
+// Export types separately for isolatedModules compatibility
+export type {
+  ChunkType,
+  StreamChunk,
+  AiRequest,
+  AiResponse,
+  AiMessage,
+  ReasoningEffort,
+  ThinkingOptions,
+} from './executor'
+
+// Export adapters
 export * from './adapters'
-export * from './middleware'
+
+// Export middleware (excluding duplicates)
+export type {
+  KnowledgeRetriever,
+  WebSearcher,
+  ToolExecutor,
+} from './middleware'
 
 // Module 0: Core infrastructure
 export * from './errors'
@@ -23,14 +49,6 @@ import {
   smoothStreamMiddleware,
 } from './executor'
 import { createAdapter } from './adapters'
-import type {
-  KnowledgeRetriever,
-  WebSearcher,
-  ToolExecutor,
-} from './middleware'
-
-// Re-export middleware types
-export type { KnowledgeRetriever, WebSearcher, ToolExecutor }
 
 // ==================== Main AI Service ====================
 

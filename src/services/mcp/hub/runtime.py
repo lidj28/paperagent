@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from .types import HubTool, ExecOutput
-from ..cancellation import CancellationToken, CancellationError
+from ..cancellation import CancellationToken, CancellationError, get_task_manager
 
 if TYPE_CHECKING:
     from .bridge import HubToolBridge
@@ -125,9 +125,15 @@ class HubRuntime:
                 is_error=True,
             )
 
+        active_request_ids: set[str] = set()
+
         # 注册取消回调：取消时 kill 子进程
         if cancellation_token:
             def on_cancel():
+                if active_request_ids:
+                    asyncio.create_task(
+                        self._cancel_active_calls(active_request_ids, "Execution cancelled")
+                    )
                 if process and process.returncode is None:
                     logger.info("[Hub Runtime] Killing process due to cancellation")
                     process.kill()
@@ -146,13 +152,22 @@ class HubRuntime:
 
             # 处理 IPC 消息（带取消检查和进度回调）
             result = await asyncio.wait_for(
-                self._handle_messages(process, tools, logs, cancellation_token, on_progress),
+                self._handle_messages(
+                    process,
+                    tools,
+                    logs,
+                    active_request_ids,
+                    cancellation_token,
+                    on_progress,
+                ),
                 timeout=self.EXECUTION_TIMEOUT,
             )
             return result
 
         except CancellationError as e:
             logger.info(f"[Hub Runtime] Execution cancelled: {e}")
+            if active_request_ids:
+                await self._cancel_active_calls(active_request_ids, f"Execution cancelled: {e}")
             if process.returncode is None:
                 process.kill()
                 await process.wait()
@@ -164,6 +179,11 @@ class HubRuntime:
 
         except asyncio.TimeoutError:
             logger.warning(f"[Hub Runtime] Execution timed out after {self.EXECUTION_TIMEOUT}s")
+            if active_request_ids:
+                await self._cancel_active_calls(
+                    active_request_ids,
+                    f"Execution timed out after {self.EXECUTION_TIMEOUT}s",
+                )
             process.kill()
             await process.wait()
             return ExecOutput(
@@ -188,6 +208,7 @@ class HubRuntime:
         process: asyncio.subprocess.Process,
         tools: list[HubTool],
         logs: list[str],
+        active_request_ids: set[str],
         cancellation_token: Optional[CancellationToken] = None,
         on_progress: Optional[ProgressCallback] = None,
     ) -> ExecOutput:
@@ -259,7 +280,7 @@ class HubRuntime:
 
             elif msg_type == "callTool":
                 # 工具调用请求（传入取消令牌）
-                await self._handle_tool_call(process, msg, logs, cancellation_token)
+                await self._handle_tool_call(process, msg, logs, active_request_ids, cancellation_token)
 
             elif msg_type == "result":
                 # 执行成功
@@ -281,6 +302,7 @@ class HubRuntime:
         process: asyncio.subprocess.Process,
         msg: dict,
         logs: list[str],
+        active_request_ids: set[str],
         cancellation_token: Optional[CancellationToken] = None,
     ) -> None:
         """处理工具调用请求
@@ -296,6 +318,8 @@ class HubRuntime:
         params = msg.get("params", {})
 
         logger.debug(f"[Hub Runtime] Tool call: {function_name}({params})")
+        if request_id:
+            active_request_ids.add(request_id)
 
         # 检查是否已取消
         if cancellation_token and cancellation_token.is_cancelled:
@@ -307,7 +331,7 @@ class HubRuntime:
         else:
             try:
                 # 通过 bridge 调用实际的 MCP 工具
-                result = await self._bridge.call_tool(function_name, params)
+                result = await self._bridge.call_tool(function_name, params, call_id=request_id)
 
                 # 发送结果回 Worker
                 response = {
@@ -338,6 +362,14 @@ class HubRuntime:
         response_line = json.dumps(response) + "\n"
         process.stdin.write(response_line.encode("utf-8"))
         await process.stdin.drain()
+        if request_id:
+            active_request_ids.discard(request_id)
+
+    async def _cancel_active_calls(self, active_request_ids: set[str], reason: str) -> None:
+        """取消所有活跃的工具调用"""
+        task_manager = get_task_manager()
+        for request_id in list(active_request_ids):
+            task_manager.cancel_task(request_id, reason)
 
 
 __all__ = ["HubRuntime", "ProgressEvent", "ProgressCallback"]

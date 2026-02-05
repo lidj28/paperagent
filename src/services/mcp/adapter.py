@@ -117,7 +117,7 @@ class MCPToolAdapter(Tool):
         """原始工具名称"""
         return self._original_name
 
-    async def execute(self, **kwargs) -> ToolResult:
+    async def execute(self, *, _task_id: Optional[str] = None, **kwargs) -> ToolResult:
         """执行 MCP 工具调用
 
         支持取消和遥测追踪。
@@ -130,6 +130,7 @@ class MCPToolAdapter(Tool):
             tool_name=self._original_name,
             server_name=self._server_name,
             arguments=kwargs,
+            task_id=_task_id,
         )
         task.start()
 

@@ -1,18 +1,13 @@
 <script setup lang="ts">
 /**
  * Thinking Button Component
- * Dropdown selector for reasoning intensity (Cherry-Studio style)
- *
- * Intensity levels:
- * - default: Model decides (auto)
- * - off: Disabled
- * - low: Light thinking (浮想)
- * - medium: Moderate thinking (斟酌)
- * - high: Deep thinking (沉思)
- * - very_high: Maximum thinking (穷究)
+ * Compact icon button with dropdown for reasoning intensity
  */
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, inject } from 'vue'
+import type { Ref } from 'vue'
 import type { ReasoningEffort } from '@/services/ai'
+
+const MENU_ID = 'thinking'
 
 const props = defineProps<{
   effort?: ReasoningEffort
@@ -23,53 +18,27 @@ const emit = defineEmits<{
   'update:effort': [value: ReasoningEffort]
 }>()
 
-const showDropdown = ref(false)
-const wrapperRef = ref<HTMLElement | null>(null)
+// Inject shared menu state
+const activeMenu = inject<Ref<string | null>>('activeMenu', ref(null))
+const setActiveMenu = inject<(id: string | null) => void>('setActiveMenu', () => {})
+
+const showDropdown = computed({
+  get: () => activeMenu.value === MENU_ID,
+  set: (val: boolean) => setActiveMenu(val ? MENU_ID : null)
+})
 
 interface IntensityOption {
   value: ReasoningEffort
   label: string
-  labelEn: string
-  description: string
   icon: string
 }
 
 const intensityOptions: IntensityOption[] = [
-  {
-    value: 'off',
-    label: '关闭',
-    labelEn: 'Off',
-    description: '不使用深度推理',
-    icon: 'remove_circle',
-  },
-  {
-    value: 'low',
-    label: '浮想',
-    labelEn: 'Low',
-    description: '轻度思考，快速响应',
-    icon: 'lightbulb',
-  },
-  {
-    value: 'medium',
-    label: '斟酌',
-    labelEn: 'Medium',
-    description: '适度推理，平衡速度与深度',
-    icon: 'psychology',
-  },
-  {
-    value: 'high',
-    label: '沉思',
-    labelEn: 'High',
-    description: '深度分析，适合复杂问题',
-    icon: 'neurology',
-  },
-  {
-    value: 'very_high',
-    label: '穷究',
-    labelEn: 'Very High',
-    description: '最深度推理，追根溯源',
-    icon: 'hub',
-  },
+  { value: 'off', label: '关闭', icon: 'remove_circle' },
+  { value: 'low', label: '浮想', icon: 'lightbulb' },
+  { value: 'medium', label: '斟酌', icon: 'psychology' },
+  { value: 'high', label: '沉思', icon: 'neurology' },
+  { value: 'very_high', label: '穷究', icon: 'hub' },
 ]
 
 const currentOption = computed(() => {
@@ -87,72 +56,38 @@ function toggleDropdown() {
   if (props.disabled) return
   showDropdown.value = !showDropdown.value
 }
-
-// Close dropdown when clicking outside
-function handleClickOutside(event: MouseEvent) {
-  if (wrapperRef.value && !wrapperRef.value.contains(event.target as Node)) {
-    showDropdown.value = false
-  }
-}
-
-onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
-})
 </script>
 
 <template>
-  <div
-    ref="wrapperRef"
-    class="thinking-button-wrapper"
-  >
+  <div class="thinking-btn-wrapper">
     <button
-      class="thinking-button"
-      :class="{ active: isActive, disabled, open: showDropdown }"
+      class="tool-btn"
+      :class="{ active: isActive }"
       :disabled="disabled"
+      :title="`思考强度: ${currentOption.label}`"
       @click="toggleDropdown"
     >
-      <span class="material-symbols-outlined icon">{{ currentOption.icon }}</span>
-      <span class="label">{{ currentOption.label }}</span>
-      <span v-if="isActive" class="status-indicator">
-        <span class="pulse-ring"></span>
-        <span class="pulse-core"></span>
-      </span>
-      <span class="material-symbols-outlined dropdown-icon">
-        {{ showDropdown ? 'expand_less' : 'expand_more' }}
-      </span>
+      <span class="material-symbols-outlined">{{ currentOption.icon }}</span>
     </button>
 
     <!-- Dropdown Menu -->
-    <Transition name="dropdown">
+    <Transition name="fade-slide">
       <div v-if="showDropdown" class="dropdown-menu">
-        <div class="dropdown-header">
+        <div class="menu-header">
           <span class="material-symbols-outlined">psychology</span>
-          思考强度
+          <span>思考强度</span>
         </div>
-        <div class="dropdown-options">
+        <div class="menu-options">
           <button
             v-for="option in intensityOptions"
             :key="option.value"
-            class="dropdown-option"
+            class="menu-option"
             :class="{ selected: option.value === effort }"
             @click="selectOption(option)"
           >
             <span class="material-symbols-outlined option-icon">{{ option.icon }}</span>
-            <div class="option-content">
-              <div class="option-label">
-                {{ option.label }}
-                <span class="option-label-en">{{ option.labelEn }}</span>
-              </div>
-              <div class="option-desc">{{ option.description }}</div>
-            </div>
-            <span
-              v-if="option.value === effort"
-              class="material-symbols-outlined check-icon"
-            >check</span>
+            <span class="option-label">{{ option.label }}</span>
+            <span v-if="option.value === effort" class="material-symbols-outlined check">check</span>
           </button>
         </div>
       </div>
@@ -161,207 +96,132 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.thinking-button-wrapper {
+.thinking-btn-wrapper {
   position: relative;
 }
 
-.thinking-button {
+.tool-btn {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 6px;
   background: transparent;
-  border: 1px solid var(--c-border);
-  border-radius: 16px;
-  color: var(--c-text-muted);
-  font-size: 0.8rem;
+  color: var(--c-text-secondary);
   cursor: pointer;
   transition: all 0.2s ease;
-  white-space: nowrap;
 }
 
-.thinking-button:hover:not(.disabled) {
-  background: rgba(168, 85, 247, 0.1);
-  border-color: #a855f7;
-  color: #a855f7;
+.tool-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--c-text);
 }
 
-.thinking-button.active {
-  background: rgba(168, 85, 247, 0.15);
-  border-color: #a855f7;
-  color: #a855f7;
-}
-
-.thinking-button.open {
-  border-color: #a855f7;
-}
-
-.thinking-button.disabled {
-  opacity: 0.5;
+.tool-btn:disabled {
+  opacity: 0.4;
   cursor: not-allowed;
 }
 
-.icon {
-  font-size: 16px;
+.tool-btn.active {
+  color: #a855f7;
+  background: rgba(168, 85, 247, 0.15);
 }
 
-.label {
-  font-weight: 500;
-}
-
-.dropdown-icon {
-  font-size: 16px;
-  margin-left: 2px;
-  opacity: 0.7;
-}
-
-/* Status indicator */
-.status-indicator {
-  position: relative;
-  width: 10px;
-  height: 10px;
-}
-
-.pulse-core {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: 6px;
-  height: 6px;
-  background: #a855f7;
-  border-radius: 50%;
-}
-
-.pulse-ring {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: 10px;
-  height: 10px;
-  border: 2px solid #a855f7;
-  border-radius: 50%;
-  animation: pulseRing 1.5s ease-out infinite;
-}
-
-@keyframes pulseRing {
-  0% {
-    transform: translate(-50%, -50%) scale(0.8);
-    opacity: 1;
-  }
-  100% {
-    transform: translate(-50%, -50%) scale(1.5);
-    opacity: 0;
-  }
+.tool-btn .material-symbols-outlined {
+  font-size: 20px;
 }
 
 /* Dropdown Menu */
 .dropdown-menu {
   position: absolute;
   bottom: 100%;
-  left: 0;
+  left: 50%;
+  transform: translateX(-50%);
   margin-bottom: 8px;
+  min-width: 140px;
   background: var(--bg-card);
   border: 1px solid var(--c-border);
-  border-radius: 12px;
+  border-radius: 10px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
-  min-width: 240px;
   overflow: hidden;
   z-index: 100;
 }
 
-.dropdown-header {
+.menu-header {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 12px 14px;
-  font-size: 0.85rem;
+  padding: 10px 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--c-text-main);
   border-bottom: 1px solid var(--c-border);
+  background: var(--bg-panel);
 }
 
-.dropdown-header .material-symbols-outlined {
+.menu-header .material-symbols-outlined {
   font-size: 18px;
   color: #a855f7;
 }
 
-.dropdown-options {
+.menu-options {
   padding: 6px;
 }
 
-.dropdown-option {
+.menu-option {
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 10px 12px;
+  padding: 8px 10px;
   background: transparent;
   border: none;
-  border-radius: 8px;
+  border-radius: 6px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background 0.15s ease;
   text-align: left;
 }
 
-.dropdown-option:hover {
-  background: rgba(168, 85, 247, 0.1);
+.menu-option:hover {
+  background: var(--bg-panel-hover);
 }
 
-.dropdown-option.selected {
+.menu-option.selected {
   background: rgba(168, 85, 247, 0.15);
 }
 
 .option-icon {
-  font-size: 20px;
+  font-size: 18px;
   color: var(--c-text-muted);
 }
 
-.dropdown-option.selected .option-icon {
+.menu-option.selected .option-icon {
   color: #a855f7;
-}
-
-.option-content {
-  flex: 1;
-  min-width: 0;
 }
 
 .option-label {
-  font-size: 0.85rem;
+  flex: 1;
+  font-size: 13px;
   font-weight: 500;
   color: var(--c-text-main);
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 
-.option-label-en {
-  font-size: 0.7rem;
-  color: var(--c-text-muted);
-  font-weight: 400;
-}
-
-.option-desc {
-  font-size: 0.72rem;
-  color: var(--c-text-muted);
-  margin-top: 2px;
-}
-
-.check-icon {
-  font-size: 18px;
+.check {
+  font-size: 16px;
   color: #a855f7;
 }
 
-/* Dropdown animation */
-.dropdown-enter-active,
-.dropdown-leave-active {
+/* Transitions */
+.fade-slide-enter-active,
+.fade-slide-leave-active {
   transition: all 0.2s ease;
 }
 
-.dropdown-enter-from,
-.dropdown-leave-to {
+.fade-slide-enter-from,
+.fade-slide-leave-to {
   opacity: 0;
-  transform: translateY(8px);
+  transform: translateX(-50%) translateY(8px);
 }
 </style>

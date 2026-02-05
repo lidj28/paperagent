@@ -124,6 +124,44 @@ class PDFChatService:
         self._session_indexes: dict[str, VectorIndex] = {}
         self._session_chunks: dict[str, list[dict]] = {}
 
+    def _strip_tool_result_leaks(
+        self,
+        text: str,
+        tool_results: list[tuple[str, str]],
+    ) -> str:
+        """移除 LLM 输出中泄漏的工具结果（JSON/工具回显）"""
+        if not text or not tool_results:
+            return text
+
+        cleaned = text
+
+        # 移除意外输出的 XML 工具结果块
+        cleaned = re.sub(r"<tool_use_result>.*?</tool_use_result>", "", cleaned, flags=re.S | re.I)
+        cleaned = re.sub(r"<tool_use>.*?</tool_use>", "", cleaned, flags=re.S | re.I)
+
+        for tool_name, result_str in tool_results:
+            if not result_str:
+                continue
+            compact = result_str.strip()
+            if len(compact) < 60 and not (compact.startswith("{") or compact.startswith("[")):
+                continue
+
+            # 先移除带工具名前缀的回显
+            cleaned = cleaned.replace(f"{tool_name} {result_str}", "")
+            # 再移除纯结果回显
+            cleaned = cleaned.replace(result_str, "")
+
+        # 处理 "exec { ... }" / "search { ... }" 嵌在同一行的回显
+        cleaned = re.sub(
+            r"(?:^|\s)(exec|search)\s+\{[^\n]*\}\s*",
+            " ",
+            cleaned,
+            flags=re.I,
+        )
+
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned.strip()
+
     async def create_session(
         self,
         pdf_content: bytes,
@@ -282,7 +320,13 @@ class PDFChatService:
                 effective_system_prompt = f"{hub_system_prompt}\n\n---\n\n{system_prompt}"
             else:
                 effective_system_prompt = hub_system_prompt
-        prompt = self._build_prompt(message, context, history, selection, intent, effective_system_prompt)
+        prompt = self._build_prompt(
+            message, context, history, selection, intent, effective_system_prompt
+        )
+        system_prompt_text = (effective_system_prompt or "").strip()
+        user_prompt = prompt
+        if system_prompt_text and prompt.startswith(system_prompt_text):
+            user_prompt = prompt[len(system_prompt_text):].lstrip()
 
         # 调试：打印 provider 配置
         import logging
@@ -303,6 +347,8 @@ class PDFChatService:
             api_key,
             mcp_tools,
             mcp_mode,
+            system_prompt=system_prompt_text,
+            user_prompt=user_prompt,
         ):
             if event["type"] == "chunk":
                 assistant_content += event["content"]
@@ -939,6 +985,8 @@ class PDFChatService:
         api_key: Optional[str] = None,
         mcp_tools: list[dict] = None,
         mcp_mode: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        user_prompt: Optional[str] = None,
     ) -> AsyncGenerator[dict, None]:
         """生成 LLM 响应（支持工具调用）
 
@@ -1007,6 +1055,8 @@ class PDFChatService:
             # 使用 LLM 适配器进行带工具的生成
             async for event in self._generate_with_adapter_tools(
                 prompt=prompt,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
                 provider_id=provider_id,
                 model_id=model_id,
                 provider_type=provider_type,
@@ -1065,6 +1115,8 @@ class PDFChatService:
         mcp_tools: list[dict],
         mcp_mode: Optional[str] = None,
         max_tool_rounds: int = 5,
+        system_prompt: Optional[str] = None,
+        user_prompt: Optional[str] = None,
     ) -> AsyncGenerator[dict, None]:
         """使用 LLM 适配器进行带工具的生成
 
@@ -1141,9 +1193,13 @@ class PDFChatService:
             )
 
             # 构建初始消息
-            messages = [Message(role=MessageRole.USER, content=prompt)]
+            messages = []
+            if system_prompt:
+                messages.append(Message(role=MessageRole.SYSTEM, content=system_prompt))
+            messages.append(Message(role=MessageRole.USER, content=user_prompt or prompt))
 
             # 工具调用循环
+            tool_results_history: list[tuple[str, str]] = []
             for round_num in range(max_tool_rounds):
                 logger.info(f"[PDF Chat] 工具调用轮次 {round_num + 1}/{max_tool_rounds}")
 
@@ -1196,6 +1252,9 @@ class PDFChatService:
                             logger.error(f"[PDF Chat] 工具执行失败: {tc.name}: {e}")
                             result_str = f"Error: {str(e)}"
 
+                        # 记录工具结果，防止最终回答泄漏原始 JSON
+                        tool_results_history.append((tc.name, result_str))
+
                         # 发送工具结果事件
                         yield {
                             "type": "tool_result",
@@ -1211,8 +1270,6 @@ class PDFChatService:
 
                     # 添加助手消息（包含工具调用）
                     assistant_content = []
-                    if response.text:
-                        assistant_content.append(MessageContent(type="text", text=response.text))
                     for tc in response.tool_calls:
                         assistant_content.append(MessageContent(
                             type="tool_use",
@@ -1243,8 +1300,9 @@ class PDFChatService:
                 else:
                     # 没有工具调用，输出最终响应
                     if response.text:
+                        cleaned_text = self._strip_tool_result_leaks(response.text, tool_results_history)
                         # 模拟流式输出
-                        sentences = re.split(r'([。！？\.\!\?])', response.text)
+                        sentences = re.split(r'([。！？\.\!\?])', cleaned_text)
                         buffer = ""
                         for part in sentences:
                             buffer += part
@@ -1367,28 +1425,30 @@ class PDFChatService:
 
         mcp_manager = get_mcp_manager()
 
+        tool_results_history: list[tuple[str, str]] = []
         for round_num in range(max_tool_rounds):
             logger.info(f"[PDF Chat] Prompt Tool Use 轮次 {round_num + 1}/{max_tool_rounds}")
 
             # 创建流式提取器
             extractor = StreamingTagExtractor()
-            full_response = ""
+            round_text = ""
+            had_tool_calls = False
 
             # 生成响应
             async for chunk in self._generate_response(
                 enhanced_prompt, provider_id, model_id, provider_type, api_host, api_key
             ):
-                full_response += chunk
                 extractor.feed(chunk)
 
-                # 输出非工具调用的文本
+                # 输出非工具调用的文本（先缓冲，避免与工具结果后文本重复）
                 clean_text = extractor.get_clean_text()
                 if clean_text:
-                    yield {"type": "chunk", "content": clean_text}
+                    round_text += clean_text
 
                 # 检查并处理完成的工具调用
                 for call in extractor.get_completed_calls():
                     logger.info(f"[PDF Chat] 检测到 XML 工具调用: {call.name}")
+                    had_tool_calls = True
 
                     yield {
                         "type": "tool_call",
@@ -1408,6 +1468,7 @@ class PDFChatService:
                             result = await mcp_manager.call_tool(call.name, call.arguments)
                             result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
 
+                        tool_results_history.append((call.name, result_str))
                         tool_result_xml = format_tool_result(call.name, result_str)
                         yield {
                             "type": "tool_result",
@@ -1430,15 +1491,18 @@ class PDFChatService:
             # Flush 剩余文本
             remaining = extractor.flush()
             if remaining:
-                yield {"type": "chunk", "content": remaining}
+                round_text += remaining
 
-            # 如果本轮没有工具调用，结束
-            if not extractor.has_pending_calls and round_num > 0:
+            # 如果本轮没有工具调用，直接返回文本
+            if not had_tool_calls:
+                if round_text:
+                    cleaned_text = self._strip_tool_result_leaks(round_text, tool_results_history)
+                    if cleaned_text:
+                        yield {"type": "chunk", "content": cleaned_text}
                 break
 
-            # 检查是否还有未处理的工具调用
-            pending = extractor.get_completed_calls()
-            if not pending:
+            # 多次工具调用的情况，继续下一轮
+            if round_num >= max_tool_rounds - 1:
                 break
 
         logger.info(f"[PDF Chat] Prompt Tool Use 完成")

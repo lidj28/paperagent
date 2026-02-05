@@ -107,7 +107,10 @@ class OpenAIResponsesAdapter(LLMAdapter):
     def _convert_messages(self, messages: list[Message]) -> list[dict]:
         """转换消息格式为 Responses API 格式
 
-        Responses API 使用 input 数组，每个元素有 role 和 content。
+        Responses API 使用 input 数组，支持的元素类型：
+        - {"role": "user/system/developer", "content": "..."}  用户/系统消息
+        - {"type": "function_call", "call_id": "...", "name": "...", "arguments": "..."}  助手的工具调用
+        - {"type": "function_call_output", "call_id": "...", "output": "..."}  工具结果
         """
         result = []
         for msg in messages:
@@ -131,8 +134,20 @@ class OpenAIResponsesAdapter(LLMAdapter):
                         "type": "input_image",
                         "image_url": c.image_url
                     })
+                elif c.type == "tool_use":
+                    # 助手的工具调用 → Response API function_call 格式
+                    args = c.tool_input or {}
+                    if isinstance(args, dict):
+                        args = json.dumps(args, ensure_ascii=False)
+                    result.append({
+                        "type": "function_call",
+                        "call_id": c.tool_call_id or "",
+                        "name": c.tool_name or "",
+                        "arguments": args,
+                    })
+                    continue
                 elif c.type == "tool_result":
-                    # 工具结果
+                    # 工具结果 → Response API function_call_output 格式
                     result.append({
                         "type": "function_call_output",
                         "call_id": c.tool_call_id,
@@ -149,18 +164,30 @@ class OpenAIResponsesAdapter(LLMAdapter):
         return result
 
     def _convert_tools(self, tools: Optional[list[ToolDefinition]]) -> Optional[list[dict]]:
-        """转换工具定义"""
+        """转换工具定义为 OpenAI Responses API 格式
+
+        Response API 的工具格式与 Chat API 略有不同：
+        - 使用 name 而非 function.name
+        - parameters 需要确保有 type: object
+        - 不设置 strict: true（MCP 工具的 schema 通常不符合严格模式要求）
+        """
         if not tools:
             return None
-        return [
-            {
+
+        result = []
+        for t in tools:
+            # 确保 parameters 有正确的格式
+            params = t.parameters if t.parameters else {}
+            if "type" not in params:
+                params = {"type": "object", **params}
+
+            result.append({
                 "type": "function",
                 "name": t.name,
                 "description": t.description,
-                "parameters": t.parameters,
-            }
-            for t in tools
-        ]
+                "parameters": params,
+            })
+        return result
 
     def _parse_tool_calls(self, output: list[dict]) -> list[ToolCall]:
         """从 output 中解析工具调用"""
@@ -286,25 +313,54 @@ class OpenAIResponsesAdapter(LLMAdapter):
 
         payload.update(request.extra)
 
+        tools_in_payload = payload.get("tools")
+        logger.info(
+            f"[OpenAI Responses] Sending request: model={model}, "
+            f"tools_count={len(request.tools) if request.tools else 0}, "
+            f"tools_in_payload={len(tools_in_payload) if tools_in_payload else 0}, "
+            f"tool_choice={request.tool_choice}"
+        )
+        if tools_in_payload:
+            logger.info(
+                f"[OpenAI Responses] Tool names: {[t.get('name') for t in tools_in_payload[:5]]}"
+            )
+
         try:
             response = await client.post("/responses", json=payload)
             if response.status_code != 200:
+                logger.error(
+                    f"[OpenAI Responses] API error: status={response.status_code}, "
+                    f"body={response.text[:500]}"
+                )
                 self._handle_error_response(response)
 
             data = response.json()
             output = data.get("output", [])
             usage_data = data.get("usage", {})
 
-            # 提取文本
+            logger.info(
+                f"[OpenAI Responses] Response: status={data.get('status')}, "
+                f"output_count={len(output)}"
+            )
+
+            # 提取文本和工具调用
             text_parts = []
-            tool_calls = []
+            function_calls = []
             for item in output:
                 if item.get("type") == "message":
                     for content in item.get("content", []):
                         if content.get("type") == "output_text":
                             text_parts.append(content.get("text", ""))
                 elif item.get("type") == "function_call":
-                    tool_calls = self._parse_tool_calls([item])
+                    function_calls.append(item)
+
+            # 解析所有工具调用
+            tool_calls = self._parse_tool_calls(function_calls) if function_calls else []
+
+            logger.info(
+                f"[OpenAI Responses] Parsed: text_length={len(''.join(text_parts))}, "
+                f"tool_calls_count={len(tool_calls)}"
+            )
 
             return CompletionResponse(
                 text="".join(text_parts),

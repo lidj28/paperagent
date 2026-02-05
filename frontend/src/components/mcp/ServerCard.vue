@@ -8,6 +8,8 @@ import type { MCPServer } from '@/api/mcp'
 
 const props = defineProps<{
   server: MCPServer
+  selected?: boolean
+  selectable?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -17,6 +19,7 @@ const emit = defineEmits<{
   edit: [server: MCPServer]
   delete: [name: string]
   viewLogs: [server: MCPServer]
+  toggleSelect: [name: string]
 }>()
 
 const showDetails = ref(false)
@@ -55,17 +58,27 @@ const serverLogo = computed(() => {
 // Capabilities summary
 const capabilities = computed(() => {
   const caps = []
-  if (props.server.tools?.length) caps.push({ icon: 'build', label: `${props.server.tools.length} Tools` })
+  const toolsCount = props.server.tools?.length || props.server.tools_count || 0
+  if (toolsCount > 0) caps.push({ icon: 'build', label: `${toolsCount} Tools` })
   if ((props.server as any).resources?.length) caps.push({ icon: 'folder', label: `${(props.server as any).resources.length} Resources` })
   if ((props.server as any).prompts?.length) caps.push({ icon: 'chat', label: `${(props.server as any).prompts.length} Prompts` })
+  if (props.server.auto_start) caps.push({ icon: 'play_circle', label: 'Auto-start' })
+  const envVarCount = Object.keys(props.server.env || {}).length
+  if (envVarCount > 0) caps.push({ icon: 'key', label: `${envVarCount} Env` })
   return caps
 })
 </script>
 
 <template>
-  <div class="server-card" :class="[getStatusClass(), { expanded: showDetails }]">
+  <div class="server-card" :class="[getStatusClass(), { expanded: showDetails, selected: selected }]">
     <!-- Card Header -->
     <div class="card-header">
+      <!-- Selection Checkbox -->
+      <div v-if="selectable" class="selection-checkbox" @click.stop="emit('toggleSelect', server.name)">
+        <span class="material-symbols-outlined">
+          {{ selected ? 'check_box' : 'check_box_outline_blank' }}
+        </span>
+      </div>
       <div class="server-identity">
         <!-- Logo/Icon -->
         <div class="server-logo" :class="getStatusClass()">
@@ -124,14 +137,22 @@ const capabilities = computed(() => {
     <!-- Expanded Details -->
     <div v-if="showDetails" class="details-section">
       <div class="meta-grid">
-        <div class="meta-item">
-          <span class="meta-label">COMMAND</span>
-          <code class="meta-value">{{ server.command }}</code>
-        </div>
-        <div v-if="server.args?.length" class="meta-item full-width">
-          <span class="meta-label">ARGUMENTS</span>
-          <code class="meta-value">{{ server.args.join(' ') }}</code>
-        </div>
+        <template v-if="server.transport === 'stdio'">
+          <div class="meta-item">
+            <span class="meta-label">COMMAND</span>
+            <code class="meta-value">{{ server.command }}</code>
+          </div>
+          <div v-if="server.args?.length" class="meta-item full-width">
+            <span class="meta-label">ARGUMENTS</span>
+            <code class="meta-value">{{ server.args.join(' ') }}</code>
+          </div>
+        </template>
+        <template v-else>
+          <div class="meta-item full-width">
+            <span class="meta-label">URL</span>
+            <code class="meta-value">{{ server.url }}</code>
+          </div>
+        </template>
         <div class="meta-item">
           <span class="meta-label">TIMEOUT</span>
           <span class="meta-value">{{ server.timeout }}s</span>
@@ -218,6 +239,37 @@ const capabilities = computed(() => {
 
 .server-card.disabled {
   opacity: 0.6;
+}
+
+.server-card.selected {
+  border-color: var(--c-primary);
+  background: rgba(0, 212, 255, 0.05);
+}
+
+/* Selection Checkbox */
+.selection-checkbox {
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--c-text-muted);
+  transition: all 0.2s ease;
+  margin-right: 8px;
+  flex-shrink: 0;
+}
+
+.selection-checkbox:hover {
+  color: var(--c-primary);
+}
+
+.server-card.selected .selection-checkbox {
+  color: var(--c-primary);
+}
+
+.selection-checkbox .material-symbols-outlined {
+  font-size: 24px;
 }
 
 /* Header */

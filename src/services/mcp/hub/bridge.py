@@ -50,12 +50,13 @@ class HubToolBridge:
         """清空工具映射"""
         self._tool_map.clear()
 
-    async def call_tool(self, function_name: str, params: dict) -> Any:
+    async def call_tool(self, function_name: str, params: dict, call_id: Optional[str] = None) -> Any:
         """调用 MCP 工具
 
         Args:
             function_name: JavaScript 函数名（如 playwright_browserSnapshot）
             params: 调用参数
+            call_id: 可选的调用 ID（用于取消）
 
         Returns:
             工具执行结果
@@ -68,7 +69,11 @@ class HubToolBridge:
         # 查找映射
         mapping = self._tool_map.get(function_name)
         if not mapping:
-            raise ValueError(f"Unknown tool function: {function_name}")
+            logger.warning(f"[Hub Bridge] Tool not found, refreshing map: {function_name}")
+            await self._refresh_tool_map()
+            mapping = self._tool_map.get(function_name)
+            if not mapping:
+                raise ValueError(f"Unknown tool function: {function_name}")
 
         server_name, tool_name = mapping
 
@@ -96,7 +101,7 @@ class HubToolBridge:
 
         # 调用实际的 MCP 工具
         try:
-            result = await self._manager.call_tool(mcp_tool_name, params)
+            result = await self._manager.call_tool(mcp_tool_name, params, call_id=call_id)
             logger.debug(f"[Hub Bridge] Tool result: {str(result)[:200]}...")
             return result
         except Exception as e:
@@ -113,6 +118,19 @@ class HubToolBridge:
             (server_name, tool_name) 或 None
         """
         return self._tool_map.get(function_name)
+
+    async def _refresh_tool_map(self) -> None:
+        """刷新工具映射（用于处理工具变更）"""
+        try:
+            from .generator import generate_tool_function
+
+            tools = await self._manager.get_all_active_tools()
+            existing_names: set[str] = set()
+            hub_tools = [generate_tool_function(tool, existing_names) for tool in tools]
+            self.sync_tool_map(hub_tools)
+            logger.debug(f"[Hub Bridge] Refreshed tool map: {len(hub_tools)} tools")
+        except Exception as e:
+            logger.error(f"[Hub Bridge] Failed to refresh tool map: {e}")
 
 
 __all__ = ["HubToolBridge"]

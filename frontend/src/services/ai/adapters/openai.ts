@@ -13,7 +13,7 @@ import {
   type AiMessage,
   type StreamChunk,
 } from '../executor'
-import { getOpenAIReasoningParams, isReasoningModel } from '../reasoning'
+import { getOpenAIReasoningParams } from '../reasoning'
 
 // ==================== OpenAI Types ====================
 
@@ -290,14 +290,14 @@ export class OpenAIAdapter extends AiExecutor {
       content: choice.message.content || '',
       blocks: choice.message.content
         ? [
-            {
-              id: crypto.randomUUID(),
-              type: MessageBlockType.TEXT,
-              content: choice.message.content,
-              status: 'complete' as const,
-              createdAt: Date.now(),
-            },
-          ]
+          {
+            id: crypto.randomUUID(),
+            type: MessageBlockType.TEXT,
+            content: choice.message.content,
+            status: 'complete' as const,
+            createdAt: Date.now(),
+          },
+        ]
         : [],
       toolCalls: choice.message.tool_calls?.map((tc) => ({
         id: tc.id,
@@ -309,10 +309,10 @@ export class OpenAIAdapter extends AiExecutor {
       })),
       usage: data.usage
         ? {
-            promptTokens: data.usage.prompt_tokens,
-            completionTokens: data.usage.completion_tokens,
-            totalTokens: data.usage.total_tokens,
-          }
+          promptTokens: data.usage.prompt_tokens,
+          completionTokens: data.usage.completion_tokens,
+          totalTokens: data.usage.total_tokens,
+        }
         : undefined,
       finishReason: choice.finish_reason as AiResponse['finishReason'],
     }
@@ -394,6 +394,8 @@ export class OpenAIAdapter extends AiExecutor {
 
     // Track thinking/reasoning content
     let thinkingContent = ''
+    let thinkingStartTime: number | null = null
+    let thinkingEmitted = false
 
     try {
       while (true) {
@@ -421,8 +423,15 @@ export class OpenAIAdapter extends AiExecutor {
             // Handle reasoning/thinking content (DeepSeek, OpenRouter, Qwen, etc.)
             const reasoningText = choice.delta.reasoning_content || choice.delta.reasoning
             if (reasoningText) {
+              // Emit thinking_start on first thinking chunk
+              if (!thinkingEmitted) {
+                thinkingEmitted = true
+                thinkingStartTime = Date.now()
+                onChunk({ type: 'thinking', content: '', thinkingStatus: 'start' })
+              }
               thinkingContent += reasoningText
-              onChunk({ type: 'thinking', content: reasoningText })
+              const elapsedMs = thinkingStartTime ? Date.now() - thinkingStartTime : 0
+              onChunk({ type: 'thinking', content: reasoningText, thinkingMillsec: elapsedMs, thinkingStatus: 'streaming' })
             }
 
             // Handle content delta
@@ -450,6 +459,11 @@ export class OpenAIAdapter extends AiExecutor {
             // Handle finish reason
             if (choice.finish_reason) {
               finishReason = choice.finish_reason
+              // Emit thinking_complete if we had thinking content
+              if (thinkingEmitted && thinkingStartTime) {
+                const totalMs = Date.now() - thinkingStartTime
+                onChunk({ type: 'thinking', content: '', thinkingMillsec: totalMs, thinkingStatus: 'complete' })
+              }
             }
 
             // Handle usage (some providers send it in stream)
@@ -495,21 +509,35 @@ export class OpenAIAdapter extends AiExecutor {
     // Send done chunk
     onChunk({ type: 'done', done: true, usage })
 
+    // Build blocks array with thinking + text
+    const blocks: AiResponse['blocks'] = []
+
+    if (thinkingContent) {
+      blocks.push({
+        id: crypto.randomUUID(),
+        type: MessageBlockType.THINKING,
+        content: thinkingContent,
+        status: 'complete' as const,
+        createdAt: Date.now(),
+        duration: thinkingStartTime ? Date.now() - thinkingStartTime : undefined,
+      })
+    }
+
+    if (fullContent) {
+      blocks.push({
+        id: crypto.randomUUID(),
+        type: MessageBlockType.TEXT,
+        content: fullContent,
+        status: 'complete' as const,
+        createdAt: Date.now(),
+      })
+    }
+
     return {
       id: responseId,
       model: responseModel,
       content: fullContent,
-      blocks: fullContent
-        ? [
-            {
-              id: crypto.randomUUID(),
-              type: MessageBlockType.TEXT,
-              content: fullContent,
-              status: 'complete' as const,
-              createdAt: Date.now(),
-            },
-          ]
-        : [],
+      blocks,
       toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
       usage,
       finishReason: finishReason as AiResponse['finishReason'],

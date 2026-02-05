@@ -366,6 +366,7 @@ function handlePromptTemplateUse(prompt: string) {
             <!-- Prompts Panel -->
             <PromptTemplatePanel
               v-else-if="layout.sidePanel === 'prompts'"
+              :session-id="currentSession?.id"
               @use="handlePromptTemplateUse"
             />
           </PanelContainer>

@@ -10,6 +10,7 @@ import { useAttachments } from '@/composables/useAttachments'
 import { usePdfChatSystemPrompt } from '@/composables/usePdfChatSystemPrompt'
 import { useProvidersStore } from '@/stores/providers'
 import { useMessagesStore } from '@/stores/messages'
+import { useSettingsStore } from '@/stores/settings'
 import {
   getSessionText,
   getThreads,
@@ -51,6 +52,7 @@ const threadsLoading = ref(false)
 
 const providersStore = useProvidersStore()
 const messagesStore = useMessagesStore()
+const settingsStore = useSettingsStore()
 const { systemPrompt } = usePdfChatSystemPrompt(toRef(props, 'sessionId'))
 
 // Chat state (streaming + error)
@@ -159,8 +161,14 @@ function onThreadCreated(thread: ThreadInfo) {
 // Tool states for InputbarTools
 const webSearchEnabled = ref(false)
 const knowledgeEnabled = ref(false)
-const mcpMode = ref<'off' | 'auto' | 'manual'>('off')
-const selectedMcpServers = ref<string[]>([])
+const mcpMode = computed({
+  get: () => settingsStore.mcpSettings.mode,
+  set: (v) => settingsStore.setMcpMode(v),
+})
+const selectedMcpServers = computed({
+  get: () => settingsStore.mcpSettings.selectedServers,
+  set: (v) => settingsStore.setSelectedMcpServers(v),
+})
 const thinkingEffort = ref<ReasoningEffort>('off')
 const selectedKnowledgeBases = ref<string[]>([])
 
@@ -323,7 +331,7 @@ async function handleSend() {
   })
 
   // Start streaming response
-  const assistantMsgId = crypto.randomUUID()
+  let assistantMsgId = crypto.randomUUID()
   messagesStore.addMessage({
     id: assistantMsgId,
     sessionId: props.sessionId,
@@ -418,7 +426,12 @@ async function handleSend() {
             }
           }
           break
-        case 'done':
+        case 'done': {
+          const newMessageId = event.message_id
+          if (newMessageId && newMessageId !== assistantMsgId) {
+            messagesStore.replaceMessageId(assistantMsgId, newMessageId)
+            assistantMsgId = newMessageId
+          }
           messagesStore.finishStreaming(assistantMsgId)
           // Save blocks to backend
           {
@@ -439,6 +452,7 @@ async function handleSend() {
             }
           }
           break
+        }
         case 'error':
           state.value.error = event.content || 'Stream error'
           messagesStore.setMessageStatus(assistantMsgId, 'error')
@@ -628,8 +642,11 @@ async function confirmClearMessages() {
 }
 
 // Regenerate response from a specific assistant message (only replaces that message)
-async function handleRegenerate(assistantMsgId: string) {
+async function handleRegenerate(originalAssistantMsgId: string) {
   if (state.value.isStreaming || !currentThreadId.value) return
+
+  // Use let so we can update the ID after backend creates new message
+  let assistantMsgId = originalAssistantMsgId
 
   // Find the assistant message
   const assistantMsg = messages.value.find((m) => m.id === assistantMsgId)
@@ -663,25 +680,33 @@ async function handleRegenerate(assistantMsgId: string) {
     status: 'streaming',
   })
 
-  // Update thread message count (we deleted one, will add one back)
-  const thread = threads.value.find(t => t.id === currentThreadId.value)
-
   // Stream new response into the existing message slot
   state.value.isStreaming = true
-  abortControllerRef.value = new AbortController()
+  abortController.value = new AbortController()
 
   try {
-    const providerConfig = getProviderConfig()
+    // Get provider configuration for tool calling
+    const currentProvider = providersStore.currentProvider
+    const currentModel = providersStore.currentModel
+    const resolvedProviderType = currentModel?.endpointType === 'openai-response'
+      ? 'openai-response'
+      : currentProvider?.type
+    const providerConfig = currentProvider ? {
+      providerType: resolvedProviderType,
+      apiHost: currentProvider.apiHost,
+      apiKey: currentProvider.apiKey,
+      modelId: currentModel?.id,
+    } : undefined
     const generator = streamChat(
       props.sessionId,
       userMsg.content,
       undefined, // selection
       currentThreadId.value,
-      abortControllerRef.value.signal,
+      abortController.value.signal,
       mcpMode.value,
       mcpMode.value === 'manual' ? selectedMcpServers.value : undefined,
       providerConfig,
-      systemPromptOverride.value || undefined,
+      systemPrompt.value || undefined,
     )
 
     for await (const event of generator) {
@@ -719,7 +744,14 @@ async function handleRegenerate(assistantMsgId: string) {
           }
         }
       } else if (event.type === 'done') {
-        messagesStore.setMessageStatus(assistantMsgId, 'complete')
+        // Backend created a new message, sync the ID
+        const newMessageId = event.message_id
+        if (newMessageId && newMessageId !== assistantMsgId) {
+          messagesStore.replaceMessageId(assistantMsgId, newMessageId)
+          // Update local reference for block saving
+          assistantMsgId = newMessageId
+        }
+        messagesStore.finishStreaming(assistantMsgId)
         // Save blocks to backend
         const finalMsg = messagesStore.getMessage(assistantMsgId)
         if (finalMsg && finalMsg.blocks.length > 0) {
@@ -753,7 +785,7 @@ async function handleRegenerate(assistantMsgId: string) {
     }
   } finally {
     state.value.isStreaming = false
-    abortControllerRef.value = null
+    abortController.value = null
   }
 }
 
@@ -917,10 +949,17 @@ async function handleDeleteMessage(messageId: string) {
           <!-- Message content: use BlockRenderer for blocks, fallback to MarkdownRenderer -->
           <div v-else class="message-content" :class="{ 'markdown-body': msg.role === 'assistant' }">
             <template v-if="msg.role === 'assistant' && hasBlocks(msg)">
+              <!-- Render tool call blocks -->
               <BlockRenderer
                 v-for="block in msg.blocks"
                 :key="block.id"
                 :block="block"
+                :is-streaming="msg.status === 'streaming'"
+              />
+              <!-- Also render text content if present -->
+              <MarkdownRenderer
+                v-if="msg.content"
+                :content="msg.content"
                 :is-streaming="msg.status === 'streaming'"
               />
             </template>

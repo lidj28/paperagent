@@ -31,6 +31,7 @@ You CANNOT call them directly as tool calls. They are async functions available 
 4. Use the exact function names and parameter shapes returned by `search`.
 5. You CANNOT call `search` or `exec` from inside `exec` code—use them only as direct tool calls.
 6. `console.log` output is NOT the result. Logs are separate; the final answer must come from `return`.
+7. Do NOT include raw tool outputs (JSON/code) in your final answer unless the user explicitly asks; summarize in natural language.
 
 ### Workflow
 

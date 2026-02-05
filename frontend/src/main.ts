@@ -6,6 +6,7 @@ import router from './router'
 import './assets/styles/variables.css'
 import './assets/styles/base.css'
 import './assets/styles/components.css'
+import './assets/syntax-themes.css'
 
 // KaTeX CSS for math rendering - REQUIRED for subscripts, superscripts, fractions, etc.
 import 'katex/dist/katex.min.css'

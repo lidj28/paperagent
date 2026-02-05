@@ -234,6 +234,21 @@ export const useMessagesStore = defineStore('messages', () => {
     }
   }
 
+  /**
+   * Replace a message's ID (for regenerate scenarios where backend creates a new message)
+   */
+  function replaceMessageId(oldId: string, newId: string): void {
+    const message = messages.value.get(oldId)
+    if (message && oldId !== newId) {
+      // Update message ID
+      message.id = newId
+      // Move to new key in map
+      messages.value.delete(oldId)
+      messages.value.set(newId, message)
+      persist()
+    }
+  }
+
   function clearSessionMessages(sessionId: string): void {
     const toDelete: string[] = []
     for (const [id, msg] of messages.value) {
@@ -933,6 +948,7 @@ export const useMessagesStore = defineStore('messages', () => {
     setMessageStatus,
     addBlockToMessage,
     deleteMessage,
+    replaceMessageId,
     clearSessionMessages,
 
     // Session operations

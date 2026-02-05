@@ -136,6 +136,17 @@ function handleSessionDeleted(sessionId: string) {
     router.push('/pdf-reader')
   }
 }
+
+function handleSessionRenamed(sessionId: string, newTitle: string) {
+  const session = sessions.value.find(s => s.id === sessionId)
+  if (session) {
+    session.title = newTitle
+  }
+  // Also update current session if it's the renamed one
+  if (currentSession.value?.id === sessionId) {
+    currentSession.value.title = newTitle
+  }
+}
 </script>
 
 <template>
@@ -237,6 +248,8 @@ function handleSessionDeleted(sessionId: string) {
           :current-session-id="currentSessionId"
           @select="selectSession"
           @deleted="handleSessionDeleted"
+          @renamed="handleSessionRenamed"
+          @upload-requested="triggerUpload"
         />
 
         <!-- Chat Panel -->

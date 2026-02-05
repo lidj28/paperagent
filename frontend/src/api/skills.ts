@@ -3,6 +3,7 @@ import api from './client'
 // ==================== Types ====================
 
 export interface Skill {
+  id?: string
   name: string
   description: string
   allowedTools: string[]
@@ -12,6 +13,18 @@ export interface Skill {
   references?: string[]
   scripts?: string[]
   enabled?: boolean
+  // Extended fields for UI compatibility
+  avatar?: string
+  emoji?: string
+  color?: string
+  category?: string
+  tags?: string[]
+  isSystem?: boolean
+  usageCount?: number
+  webSearchEnabled?: boolean
+  knowledgeBaseIds?: string[]
+  toolIds?: string[]
+  updatedAt?: string
 }
 
 export interface AgentSkillMapping {
@@ -104,47 +117,65 @@ export function getAgentSkillMappings(): AgentSkillMapping[] {
 function getStaticSkills(): Skill[] {
   return [
     {
+      id: 'literature-review',
       name: 'literature-review',
       description: 'Conduct comprehensive, systematic literature reviews using multiple academic databases (PubMed, arXiv, bioRxiv, Semantic Scholar). Creates professionally formatted markdown documents and PDFs with verified citations.',
       allowedTools: ['Read', 'Write', 'Edit', 'Bash'],
       license: 'MIT',
       author: 'K-Dense Inc.',
       references: ['PRISMA guidelines', 'Cochrane Handbook'],
+      category: 'research',
+      isSystem: true,
     },
     {
+      id: 'peer-review',
       name: 'peer-review',
       description: 'Structured manuscript/grant review with checklist-based evaluation. Methodology assessment, statistical validity, reporting standards compliance (CONSORT/STROBE), and constructive feedback.',
       allowedTools: ['Read', 'Write', 'Edit'],
       license: 'Apache-2.0',
       author: 'K-Dense Inc.',
+      category: 'research',
+      isSystem: true,
     },
     {
+      id: 'scholar-evaluation',
       name: 'scholar-evaluation',
       description: 'Systematically evaluate scholarly work using the ScholarEval framework, providing structured assessment across research quality dimensions with quantitative scoring and actionable feedback.',
       allowedTools: ['Read', 'Write', 'Edit'],
       license: 'MIT',
       author: 'K-Dense Inc.',
+      category: 'analysis',
+      isSystem: true,
     },
     {
+      id: 'statistical-analysis',
       name: 'statistical-analysis',
       description: 'Guided statistical analysis with test selection and reporting. Help choosing appropriate tests, assumption checking, power analysis, and APA-formatted results.',
       allowedTools: ['Read', 'Write', 'Edit', 'Bash'],
       license: 'MIT',
       author: 'K-Dense Inc.',
+      category: 'analysis',
+      isSystem: true,
     },
     {
+      id: 'scientific-writing',
       name: 'scientific-writing',
       description: 'Write scientific manuscripts in full paragraphs. IMRAD structure, citations (APA/AMA/Vancouver), figures/tables, reporting guidelines (CONSORT/STROBE/PRISMA) for research papers and journal submissions.',
       allowedTools: ['Read', 'Write', 'Edit'],
       license: 'MIT',
       author: 'K-Dense Inc.',
+      category: 'writing',
+      isSystem: true,
     },
     {
+      id: 'transformers',
       name: 'transformers',
       description: 'Work with pre-trained transformer models for NLP, computer vision, audio, or multimodal tasks. Text generation, classification, QA, translation, summarization, image classification, and fine-tuning.',
       allowedTools: ['Read', 'Write', 'Edit', 'Bash'],
       license: 'Apache-2.0',
       author: 'K-Dense Inc.',
+      category: 'coding',
+      isSystem: true,
     },
   ]
 }

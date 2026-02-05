@@ -68,11 +68,22 @@ interface GeminiStreamChunk {
       parts?: GeminiPart[]
     }
     finishReason?: string
+    // Thinking content from Gemini thinking models
+    groundingMetadata?: {
+      thoughtProcess?: string
+    }
+  }>
+  // Thinking content (alternative location in some API versions)
+  modelIntermediateResponses?: Array<{
+    content?: {
+      parts?: Array<{ thought?: string; text?: string }>
+    }
   }>
   usageMetadata?: {
     promptTokenCount: number
     candidatesTokenCount: number
     totalTokenCount: number
+    thoughtsTokenCount?: number
   }
 }
 
@@ -254,24 +265,24 @@ export class GeminiAdapter extends AiExecutor {
       content: textContent,
       blocks: textContent
         ? [{
-            id: crypto.randomUUID(),
-            type: MessageBlockType.TEXT,
-            content: textContent,
-            status: 'complete' as const,
-            createdAt: Date.now(),
-          }]
+          id: crypto.randomUUID(),
+          type: MessageBlockType.TEXT,
+          content: textContent,
+          status: 'complete' as const,
+          createdAt: Date.now(),
+        }]
         : [],
       toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
       usage: data.usageMetadata
         ? {
-            promptTokens: data.usageMetadata.promptTokenCount,
-            completionTokens: data.usageMetadata.candidatesTokenCount,
-            totalTokens: data.usageMetadata.totalTokenCount,
-          }
+          promptTokens: data.usageMetadata.promptTokenCount,
+          completionTokens: data.usageMetadata.candidatesTokenCount,
+          totalTokens: data.usageMetadata.totalTokenCount,
+        }
         : undefined,
       finishReason: candidate.finishReason === 'STOP' ? 'stop'
         : functionCalls.length > 0 ? 'tool_calls'
-        : 'stop',
+          : 'stop',
     }
   }
 
@@ -317,6 +328,9 @@ export class GeminiAdapter extends AiExecutor {
     const decoder = new TextDecoder()
     let buffer = ''
     let fullContent = ''
+    let thinkingContent = ''
+    let thinkingStartTime: number | null = null
+    let thinkingEmitted = false
     let finishReason: string | null = null
     let usage: AiResponse['usage'] | undefined
     const allFunctionCalls: Array<{ name: string; args: Record<string, unknown> }> = []
@@ -338,6 +352,23 @@ export class GeminiAdapter extends AiExecutor {
           try {
             const chunk: GeminiStreamChunk = JSON.parse(data)
 
+            // Handle thinking content from Gemini thinking models
+            const thoughtContent =
+              chunk.candidates?.[0]?.groundingMetadata?.thoughtProcess ||
+              chunk.modelIntermediateResponses?.[0]?.content?.parts?.[0]?.thought
+
+            if (thoughtContent) {
+              // Emit thinking_start on first thinking chunk
+              if (!thinkingEmitted) {
+                thinkingEmitted = true
+                thinkingStartTime = Date.now()
+                onChunk({ type: 'thinking', content: '', thinkingStatus: 'start' })
+              }
+              thinkingContent += thoughtContent
+              const elapsedMs = thinkingStartTime ? Date.now() - thinkingStartTime : 0
+              onChunk({ type: 'thinking', content: thoughtContent, thinkingMillsec: elapsedMs, thinkingStatus: 'streaming' })
+            }
+
             if (chunk.candidates?.[0]?.content?.parts) {
               for (const part of chunk.candidates[0].content.parts) {
                 if ('text' in part) {
@@ -355,6 +386,11 @@ export class GeminiAdapter extends AiExecutor {
 
             if (chunk.candidates?.[0]?.finishReason) {
               finishReason = chunk.candidates[0].finishReason
+              // Emit thinking_complete if we had thinking content
+              if (thinkingEmitted && thinkingStartTime) {
+                const totalMs = Date.now() - thinkingStartTime
+                onChunk({ type: 'thinking', content: '', thinkingMillsec: totalMs, thinkingStatus: 'complete' })
+              }
             }
 
             if (chunk.usageMetadata) {
@@ -400,24 +436,40 @@ export class GeminiAdapter extends AiExecutor {
     // Send done chunk
     onChunk({ type: 'done', done: true, usage })
 
+    // Build blocks array with thinking + text
+    const blocks: AiResponse['blocks'] = []
+
+    if (thinkingContent) {
+      blocks.push({
+        id: crypto.randomUUID(),
+        type: MessageBlockType.THINKING,
+        content: thinkingContent,
+        status: 'complete' as const,
+        createdAt: Date.now(),
+        duration: thinkingStartTime ? Date.now() - thinkingStartTime : undefined,
+      })
+    }
+
+    if (fullContent) {
+      blocks.push({
+        id: crypto.randomUUID(),
+        type: MessageBlockType.TEXT,
+        content: fullContent,
+        status: 'complete' as const,
+        createdAt: Date.now(),
+      })
+    }
+
     return {
       id: crypto.randomUUID(),
       model: this.model.id,
       content: fullContent,
-      blocks: fullContent
-        ? [{
-            id: crypto.randomUUID(),
-            type: MessageBlockType.TEXT,
-            content: fullContent,
-            status: 'complete' as const,
-            createdAt: Date.now(),
-          }]
-        : [],
+      blocks,
       toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
       usage,
       finishReason: finishReason === 'STOP' ? 'stop'
         : toolCalls.length > 0 ? 'tool_calls'
-        : 'stop',
+          : 'stop',
     }
   }
 }

@@ -127,6 +127,7 @@ class OpenAIChatAdapter(LLMAdapter):
 
             # 复杂内容
             content_parts = []
+            tool_calls = []
             for c in msg.content:
                 if c.type == "text":
                     content_parts.append({"type": "text", "text": c.text or ""})
@@ -134,6 +135,19 @@ class OpenAIChatAdapter(LLMAdapter):
                     content_parts.append({
                         "type": "image_url",
                         "image_url": {"url": c.image_url}
+                    })
+                elif c.type == "tool_use":
+                    try:
+                        args = json.dumps(c.tool_input or {}, ensure_ascii=False)
+                    except (TypeError, ValueError):
+                        args = "{}"
+                    tool_calls.append({
+                        "id": c.tool_call_id or "",
+                        "type": "function",
+                        "function": {
+                            "name": c.tool_name or "",
+                            "arguments": args,
+                        },
                     })
                 elif c.type == "tool_result":
                     # 工具结果作为单独消息
@@ -144,11 +158,18 @@ class OpenAIChatAdapter(LLMAdapter):
                     })
                     continue
 
-            if content_parts:
+            if content_parts or tool_calls:
                 if len(content_parts) == 1 and content_parts[0]["type"] == "text":
-                    result.append({"role": role, "content": content_parts[0]["text"]})
+                    message: dict = {"role": role, "content": content_parts[0]["text"]}
+                elif content_parts:
+                    message = {"role": role, "content": content_parts}
                 else:
-                    result.append({"role": role, "content": content_parts})
+                    message = {"role": role, "content": ""}
+
+                if tool_calls:
+                    message["tool_calls"] = tool_calls
+
+                result.append(message)
 
         return result
 
@@ -191,8 +212,18 @@ class OpenAIChatAdapter(LLMAdapter):
         try:
             error_data = response.json()
             error_msg = error_data.get("error", {}).get("message", response.text)
+            error_code = error_data.get("error", {}).get("code", "")
+            error_type = error_data.get("error", {}).get("type", "")
         except Exception:
             error_msg = response.text
+            error_code = ""
+            error_type = ""
+
+        # 详细日志
+        logger.error(
+            f"[OpenAI Chat] API Error: status={status}, code={error_code}, "
+            f"type={error_type}, message={error_msg[:500]}"
+        )
 
         if status == 401:
             raise AuthenticationError(
@@ -301,6 +332,12 @@ class OpenAIChatAdapter(LLMAdapter):
         # 添加额外参数
         payload.update(request.extra)
 
+        logger.info(
+            f"[OpenAI Chat] Sending request: model={model}, "
+            f"tools_count={len(request.tools) if request.tools else 0}, "
+            f"tool_choice={request.tool_choice}"
+        )
+
         try:
             response = await client.post("/chat/completions", json=payload)
             if response.status_code != 200:
@@ -310,6 +347,12 @@ class OpenAIChatAdapter(LLMAdapter):
             choice = data.get("choices", [{}])[0]
             message = choice.get("message", {})
             usage_data = data.get("usage", {})
+
+            logger.info(
+                f"[OpenAI Chat] Response: finish_reason={choice.get('finish_reason')}, "
+                f"has_tool_calls={bool(message.get('tool_calls'))}, "
+                f"content_preview={str(message.get('content', ''))[:100]}"
+            )
 
             # 解析工具调用
             tool_calls = []
@@ -343,8 +386,13 @@ class OpenAIChatAdapter(LLMAdapter):
             "model": model,
             "messages": self._convert_messages(request.messages),
             "stream": True,
-            "stream_options": {"include_usage": True},
         }
+
+        # 只有 OpenAI 官方 API 才添加 stream_options
+        # 很多兼容 API 不支持这个参数
+        is_official_openai = self.base_url.startswith("https://api.openai.com")
+        if is_official_openai:
+            payload["stream_options"] = {"include_usage": True}
 
         if request.max_tokens:
             payload["max_tokens"] = request.max_tokens
@@ -356,6 +404,16 @@ class OpenAIChatAdapter(LLMAdapter):
                 payload["tool_choice"] = request.tool_choice
 
         payload.update(request.extra)
+
+        # 详细日志记录请求内容
+        import json as json_module
+        logger.info(
+            f"[OpenAI Chat Stream] Request to {self.base_url}/chat/completions:\n"
+            f"  model={model}, tools_count={len(request.tools) if request.tools else 0}\n"
+            f"  payload_keys={list(payload.keys())}"
+        )
+        if request.tools and len(request.tools) > 0:
+            logger.debug(f"[OpenAI Chat Stream] First tool: {json_module.dumps(payload.get('tools', [{}])[0], ensure_ascii=False)[:500]}")
 
         try:
             async with client.stream(
