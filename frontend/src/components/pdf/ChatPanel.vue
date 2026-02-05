@@ -32,7 +32,8 @@ import MessageEditor from '@/components/chat/message/MessageEditor.vue'
 import InputbarTools from '@/components/chat/InputbarTools.vue'
 import ExportDialog from '@/components/chat/ExportDialog.vue'
 import ThreadList from '@/components/pdf-chat/chat/ThreadList.vue'
-import type { Message } from '@/types/message'
+import type { Message, ToolCallBlock } from '@/types/message'
+import { MessageBlockType } from '@/types/message'
 
 const props = defineProps<{
   sessionId: string
@@ -395,32 +396,47 @@ async function handleSend() {
           }
           break
         case 'tool_call':
-          // Add tool call as a proper block
+          // Add tool call as a proper block with call_id for precise matching
           if (event.tool) {
-            const blockId = `block_${crypto.randomUUID()}`
+            const blockId = event.call_id || `block_${crypto.randomUUID()}`
             messagesStore.addBlockToMessage(assistantMsgId, {
               id: blockId,
-              type: 'tool_call',
+              type: MessageBlockType.TOOL_CALL,
               toolName: event.tool,
               toolId: blockId,
+              toolCallId: blockId,  // Use blockId (which is event.call_id or fallback)
               arguments: event.args || {},
               status: 'running',
-            })
+            } as ToolCallBlock)
           }
           break
         case 'tool_result':
-          // Update tool call block with result - find the last RUNNING tool call block
+          // Update tool call block with result using call_id for precise matching
           {
             const currentMsg = messagesStore.getMessage(assistantMsgId)
-            if (currentMsg) {
+            if (currentMsg && event.call_id) {
+              // Find block by call_id for precise matching
+              const matchingBlock = currentMsg.blocks.find(
+                b => b.type === MessageBlockType.TOOL_CALL && ((b as ToolCallBlock).toolCallId === event.call_id || b.id === event.call_id)
+              ) as ToolCallBlock | undefined
+              if (matchingBlock) {
+                messagesStore.applyBlockOperation({
+                  type: 'update',
+                  blockId: matchingBlock.id,
+                  updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
+                })
+              }
+            } else if (currentMsg) {
+              // Fallback: find the last running tool call block (legacy behavior)
+              console.warn('[ChatPanel] tool_result event missing call_id, using fallback matching. This may cause issues with concurrent tool calls.')
               const lastRunningToolBlock = [...currentMsg.blocks].reverse().find(
-                b => b.type === 'tool_call' && b.status === 'running'
-              )
+                b => b.type === MessageBlockType.TOOL_CALL && b.status === 'running'
+              ) as ToolCallBlock | undefined
               if (lastRunningToolBlock) {
                 messagesStore.applyBlockOperation({
                   type: 'update',
                   blockId: lastRunningToolBlock.id,
-                  updates: { result: event.result, status: 'complete' as const },
+                  updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
                 })
               }
             }
@@ -437,15 +453,19 @@ async function handleSend() {
           {
             const finalMsg = messagesStore.getMessage(assistantMsgId)
             if (finalMsg && finalMsg.blocks.length > 0) {
-              const blocksToSave = finalMsg.blocks.map(b => ({
-                id: b.id,
-                type: b.type,
-                toolName: b.toolName,
-                toolId: b.toolId,
-                arguments: b.arguments ?? (b as any).args,
-                result: b.result,
-                status: b.status,
-              }))
+              const blocksToSave = finalMsg.blocks.map(b => {
+                const block = b as ToolCallBlock
+                return {
+                  id: b.id,
+                  type: b.type,
+                  toolName: block.toolName,
+                  toolId: block.toolId,
+                  toolCallId: block.toolCallId,
+                  arguments: block.arguments ?? (b as any).args,
+                  result: block.result,
+                  status: b.status,
+                }
+              })
               updateMessageBlocks(assistantMsgId, blocksToSave).catch(e => {
                 console.error('Failed to save message blocks:', e)
               })
@@ -718,28 +738,43 @@ async function handleRegenerate(originalAssistantMsgId: string) {
           })
         }
       } else if (event.type === 'tool_call' && event.tool) {
-        // Add tool call block
-        const blockId = `block_${crypto.randomUUID()}`
+        // Add tool call block with call_id for precise matching
+        const blockId = event.call_id || `block_${crypto.randomUUID()}`
         messagesStore.addBlockToMessage(assistantMsgId, {
           id: blockId,
-          type: 'tool_call',
+          type: MessageBlockType.TOOL_CALL,
           toolName: event.tool,
           toolId: blockId,
+          toolCallId: blockId,  // Use blockId (which is event.call_id or fallback)
           arguments: event.args || {},
           status: 'running',
-        })
+        } as ToolCallBlock)
       } else if (event.type === 'tool_result') {
-        // Update tool call block with result - find the last RUNNING tool call block
+        // Update tool call block with result using call_id for precise matching
         const currentMsg = messagesStore.getMessage(assistantMsgId)
-        if (currentMsg) {
+        if (currentMsg && event.call_id) {
+          // Find block by call_id for precise matching
+          const matchingBlock = currentMsg.blocks.find(
+            b => b.type === MessageBlockType.TOOL_CALL && ((b as ToolCallBlock).toolCallId === event.call_id || b.id === event.call_id)
+          ) as ToolCallBlock | undefined
+          if (matchingBlock) {
+            messagesStore.applyBlockOperation({
+              type: 'update',
+              blockId: matchingBlock.id,
+              updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
+            })
+          }
+        } else if (currentMsg) {
+          // Fallback: find the last running tool call block (legacy behavior)
+          console.warn('[ChatPanel] tool_result event missing call_id, using fallback matching. This may cause issues with concurrent tool calls.')
           const lastRunningToolBlock = [...currentMsg.blocks].reverse().find(
-            b => b.type === 'tool_call' && b.status === 'running'
-          )
+            b => b.type === MessageBlockType.TOOL_CALL && b.status === 'running'
+          ) as ToolCallBlock | undefined
           if (lastRunningToolBlock) {
             messagesStore.applyBlockOperation({
               type: 'update',
               blockId: lastRunningToolBlock.id,
-              updates: { result: event.result, status: 'complete' as const },
+              updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
             })
           }
         }
@@ -755,15 +790,19 @@ async function handleRegenerate(originalAssistantMsgId: string) {
         // Save blocks to backend
         const finalMsg = messagesStore.getMessage(assistantMsgId)
         if (finalMsg && finalMsg.blocks.length > 0) {
-          const blocksToSave = finalMsg.blocks.map(b => ({
-            id: b.id,
-            type: b.type,
-            toolName: b.toolName,
-            toolId: b.toolId,
-            arguments: b.arguments ?? (b as any).args,
-            result: b.result,
-            status: b.status,
-          }))
+          const blocksToSave = finalMsg.blocks.map(b => {
+            const block = b as ToolCallBlock
+            return {
+              id: b.id,
+              type: b.type,
+              toolName: block.toolName,
+              toolId: block.toolId,
+              toolCallId: block.toolCallId,
+              arguments: block.arguments ?? (b as any).args,
+              result: block.result,
+              status: b.status,
+            }
+          })
           updateMessageBlocks(assistantMsgId, blocksToSave).catch(e => {
             console.error('Failed to save message blocks:', e)
           })

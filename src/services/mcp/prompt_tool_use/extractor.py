@@ -38,6 +38,10 @@ class StreamingTagExtractor:
 
             # Get text outside of tool_use tags
             clean_text = extractor.get_clean_text()
+
+    When suppress_after_tool is True (default), text output is suppressed after
+    the first tool call is detected. This prevents hallucinated/leaked tool JSON
+    from reaching the user, aligned with Cherry Studio's ToolUseExtractionMiddleware.
     """
 
     # Buffer for accumulating text
@@ -57,6 +61,12 @@ class StreamingTagExtractor:
 
     # Callback for when a tool call is detected
     on_tool_detected: Optional[Callable[[ToolUseCall], None]] = None
+
+    # Cherry alignment: suppress text after first tool call detected
+    suppress_after_tool: bool = True
+
+    # Track whether any tool call has been detected
+    _tool_detected: bool = False
 
     def feed(self, text: str) -> None:
         """Feed new text chunk to the extractor
@@ -106,6 +116,7 @@ class StreamingTagExtractor:
                     call = parse_single_tool_use(tag_text)
                     if call:
                         self.completed_calls.append(call)
+                        self._tool_detected = True  # Mark that we've seen a tool call
                         if self.on_tool_detected:
                             self.on_tool_detected(call)
                     else:
@@ -133,9 +144,19 @@ class StreamingTagExtractor:
     def get_clean_text(self) -> str:
         """Get text that's not part of tool_use tags
 
+        When suppress_after_tool is True and a tool call has been detected,
+        returns empty string to prevent hallucinated text from reaching the user.
+
         Returns:
-            Clean text without tool_use tags
+            Clean text without tool_use tags (or empty if suppressed)
         """
+        if self.suppress_after_tool and self._tool_detected:
+            # Suppress post-tool text (Cherry alignment)
+            suppressed = self.clean_text
+            if suppressed.strip():
+                logger.debug(f"[StreamingTagExtractor] Suppressed post-tool text: {suppressed[:100]}...")
+            self.clean_text = ""
+            return ""
         text = self.clean_text
         self.clean_text = ""
         return text
@@ -154,9 +175,10 @@ class StreamingTagExtractor:
         """Flush the extractor and return any remaining clean text
 
         Call this when the stream ends to get any remaining text.
+        Respects suppress_after_tool setting.
 
         Returns:
-            Remaining clean text
+            Remaining clean text (or empty if suppressed)
         """
         if self.state == TagExtractionState.IN_TAG:
             # Incomplete tag at end of stream - treat as clean text
@@ -178,6 +200,7 @@ class StreamingTagExtractor:
         self.completed_calls = []
         self.clean_text = ""
         self._tag_start = -1
+        self._tool_detected = False
 
     @property
     def is_in_tag(self) -> bool:
@@ -188,6 +211,11 @@ class StreamingTagExtractor:
     def has_pending_calls(self) -> bool:
         """Check if there are pending completed calls"""
         return len(self.completed_calls) > 0
+
+    @property
+    def has_tool_detected(self) -> bool:
+        """Check if any tool call has been detected during this stream"""
+        return self._tool_detected
 
 
 def create_streaming_handler(

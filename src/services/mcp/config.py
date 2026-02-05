@@ -344,3 +344,99 @@ def reload_mcp_settings() -> MCPSettings:
     global _mcp_settings
     _mcp_settings = MCPSettings.load()
     return _mcp_settings
+
+
+# =============================================================================
+# Tool Call Configuration (Cherry Studio Alignment)
+# =============================================================================
+
+
+@dataclass
+class ToolCallConfig:
+    """Unified tool call configuration
+
+    Centralizes all tool-related settings into a single config object,
+    aligned with Cherry Studio's plugin-style configuration.
+
+    Usage:
+        config = ToolCallConfig(mode='auto', debug_show_raw_output=True)
+        pipeline = create_pipeline(
+            mcp_manager,
+            max_depth=config.max_recursion_depth,
+            concurrent_limit=config.concurrent_limit,
+        )
+    """
+
+    # MCP mode: off, auto, manual
+    mode: str = "off"  # "off" | "auto" | "manual"
+
+    # Selected servers for manual mode
+    selected_servers: list[str] = field(default_factory=list)
+
+    # Tool execution limits
+    max_recursion_depth: int = 20
+    concurrent_limit: int = 5
+
+    # Debug settings
+    debug_show_raw_output: bool = False
+
+    # Stream parsing settings (Cherry alignment)
+    suppress_post_tool_text: bool = True
+
+    # Custom system prompt override (optional)
+    custom_system_prompt: Optional[str] = None
+
+    # Whether to include tool usage examples in system prompt
+    include_tool_examples: bool = True
+
+    @classmethod
+    def from_request(cls, **kwargs) -> "ToolCallConfig":
+        """Create config from API request parameters
+
+        Args:
+            **kwargs: Configuration parameters from API request
+
+        Returns:
+            New ToolCallConfig instance with provided overrides
+        """
+        valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
+        filtered = {k: v for k, v in kwargs.items() if k in valid_fields and v is not None}
+        return cls(**filtered)
+
+    @classmethod
+    def default(cls) -> "ToolCallConfig":
+        """Create default configuration"""
+        return cls()
+
+    @classmethod
+    def auto_mode(cls, **overrides) -> "ToolCallConfig":
+        """Create configuration for auto mode"""
+        return cls(mode="auto", **overrides)
+
+    @classmethod
+    def manual_mode(cls, servers: list[str], **overrides) -> "ToolCallConfig":
+        """Create configuration for manual mode"""
+        return cls(mode="manual", selected_servers=servers, **overrides)
+
+    def to_dict(self) -> dict:
+        """Convert to dictionary for serialization"""
+        return {
+            "mode": self.mode,
+            "selectedServers": self.selected_servers,
+            "maxRecursionDepth": self.max_recursion_depth,
+            "concurrentLimit": self.concurrent_limit,
+            "debugShowRawOutput": self.debug_show_raw_output,
+            "suppressPostToolText": self.suppress_post_tool_text,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ToolCallConfig":
+        """Create from dictionary"""
+        return cls(
+            mode=data.get("mode", "off"),
+            selected_servers=data.get("selectedServers", []),
+            max_recursion_depth=data.get("maxRecursionDepth", 20),
+            concurrent_limit=data.get("concurrentLimit", 5),
+            debug_show_raw_output=data.get("debugShowRawOutput", False),
+            suppress_post_tool_text=data.get("suppressPostToolText", True),
+        )

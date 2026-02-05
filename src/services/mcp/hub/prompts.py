@@ -174,4 +174,57 @@ def get_hub_system_prompt(tools: list[HubTool] | None = None) -> str:
 __all__ = [
     "HUB_SYSTEM_PROMPT_BASE",
     "get_hub_system_prompt",
+    "PROMPT_TEMPLATES",
 ]
+
+
+# =============================================================================
+# Centralized Prompt Templates Registry (Cherry Studio Alignment)
+# =============================================================================
+
+# All tool-related prompt templates in one place for configurability.
+# Individual modules still export their own constants for backward compat.
+PROMPT_TEMPLATES = {
+    # Hub (Auto mode) system prompt
+    "hub_system_prompt": HUB_SYSTEM_PROMPT_BASE,
+
+    # XML (Prompt Tool Use) system prompt - imported from formatter at runtime
+    # to avoid circular imports
+    "xml_tool_use_prompt": None,  # Populated by get_prompt_template()
+
+    # Response rules shared across modes
+    "response_rules": (
+        "## Response rules\n\n"
+        "Respond in the language of the user's query, unless the user instructions specify additional requirements for "
+        "the language to be used.\n"
+        "Never include tool_use/tool_use_result tags or raw tool outputs (e.g., JSON/code) in your final response unless "
+        "the user explicitly asks for them. Use tool results internally and answer concisely in natural language.\n"
+    ),
+
+    # Debug mode prompt appendix
+    "debug_mode": (
+        "\n\n## Debug Mode\n"
+        "Debug mode is enabled. You MAY include raw tool outputs and JSON in your response "
+        "for diagnostic purposes.\n"
+    ),
+}
+
+
+def get_prompt_template(name: str) -> str:
+    """Get a prompt template by name
+
+    Args:
+        name: Template name (e.g., 'hub_system_prompt', 'xml_tool_use_prompt')
+
+    Returns:
+        Template string, or empty string if not found
+    """
+    # Lazy load XML template to avoid circular imports
+    if name == "xml_tool_use_prompt" and PROMPT_TEMPLATES.get(name) is None:
+        try:
+            from src.services.mcp.prompt_tool_use.formatter import DEFAULT_SYSTEM_PROMPT
+            PROMPT_TEMPLATES["xml_tool_use_prompt"] = DEFAULT_SYSTEM_PROMPT
+        except ImportError:
+            return ""
+
+    return PROMPT_TEMPLATES.get(name, "")

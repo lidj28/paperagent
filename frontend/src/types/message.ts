@@ -39,7 +39,7 @@ export enum MessageBlockType {
 export interface BaseBlock {
   id: string
   type: MessageBlockType
-  status: 'streaming' | 'complete' | 'error'
+  status: 'streaming' | 'complete' | 'error' | 'running'
   createdAt: number
 }
 
@@ -68,9 +68,13 @@ export interface ToolCallBlock extends BaseBlock {
   type: MessageBlockType.TOOL_CALL
   toolName: string
   toolId: string
+  /** Unique call ID for matching to tool results (required for Cherry alignment) */
+  toolCallId: string
   arguments: Record<string, unknown>
   /** Approval status */
   approval?: 'pending' | 'approved' | 'rejected'
+  /** Tool execution result */
+  result?: string | Record<string, unknown>
 }
 
 export interface ToolResultBlock extends BaseBlock {
@@ -497,13 +501,15 @@ export function createCodeBlock(
 export function createToolCallBlock(
   toolName: string,
   toolId: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  toolCallId?: string
 ): ToolCallBlock {
   return {
     id: crypto.randomUUID(),
     type: MessageBlockType.TOOL_CALL,
     toolName,
     toolId,
+    toolCallId: toolCallId || `call_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
     arguments: args,
     approval: 'pending',
     status: 'streaming',

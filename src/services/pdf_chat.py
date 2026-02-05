@@ -1078,10 +1078,13 @@ class PDFChatService:
 
                 # Yield tool call info for display
                 for tool_call in tool_calls_history:
+                    # Generate call_id if not present
+                    call_id = tool_call.get("id") or f"call_{uuid.uuid4().hex[:16]}"
                     yield {
                         "type": "tool_call",
                         "tool": tool_call.get("name"),
                         "args": tool_call.get("input", {}),
+                        "call_id": call_id,
                     }
 
                 # 输出最终结果（模拟流式）
@@ -1153,7 +1156,16 @@ class PDFChatService:
 
         # 获取 MCP manager 用于执行工具
         from src.services.mcp.manager import get_mcp_manager
+        from src.services.mcp.pipeline import ToolExecutionPipeline
         mcp_manager = get_mcp_manager()
+
+        # Create unified pipeline for tool execution (Cherry alignment)
+        hub_server = mcp_manager.get_hub_server() if hasattr(mcp_manager, 'get_hub_server') else None
+        pipeline = ToolExecutionPipeline(
+            mcp_manager=mcp_manager,
+            hub_server=hub_server,
+            max_depth=max_tool_rounds,
+        )
 
         adapter = None
         effective_provider_type = provider_type
@@ -1199,8 +1211,11 @@ class PDFChatService:
             messages.append(Message(role=MessageRole.USER, content=user_prompt or prompt))
 
             # 工具调用循环
-            tool_results_history: list[tuple[str, str]] = []
             for round_num in range(max_tool_rounds):
+                if not pipeline.check_depth():
+                    logger.warning(f"[PDF Chat] Tool recursion depth limit reached: {pipeline.current_depth}/{pipeline.max_depth}")
+                    break
+                pipeline.increment_depth()
                 logger.info(f"[PDF Chat] 工具调用轮次 {round_num + 1}/{max_tool_rounds}")
 
                 # 调用 LLM
@@ -1227,39 +1242,28 @@ class PDFChatService:
                     # 处理所有工具调用
                     tool_results = []
                     for tc in response.tool_calls:
-                        logger.info(f"[PDF Chat] 调用工具: {tc.name} args={tc.arguments}")
+                        # Use adapter's tool call id or generate one
+                        call_id = tc.id or f"call_{uuid.uuid4().hex[:16]}"
+                        logger.info(f"[PDF Chat] 调用工具: {tc.name} (call_id={call_id}) args={tc.arguments}")
 
                         # 发送工具调用事件
                         yield {
                             "type": "tool_call",
                             "tool": tc.name,
                             "args": tc.arguments,
+                            "call_id": call_id,
                         }
 
-                        # 执行工具
-                        try:
-                            # 检查是否是 Hub 工具 (search/exec)
-                            if tc.name in ("search", "exec"):
-                                # Hub 工具调用
-                                hub = mcp_manager.get_hub_server()
-                                result = await hub.call_tool(tc.name, tc.arguments)
-                                result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
-                            else:
-                                # 普通 MCP 工具调用
-                                result = await mcp_manager.call_tool(tc.name, tc.arguments)
-                                result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
-                        except Exception as e:
-                            logger.error(f"[PDF Chat] 工具执行失败: {tc.name}: {e}")
-                            result_str = f"Error: {str(e)}"
+                        # 使用统一 Pipeline 执行工具
+                        result = await pipeline.execute_tool(tc.name, tc.arguments, call_id)
+                        result_str = result.result
 
-                        # 记录工具结果，防止最终回答泄漏原始 JSON
-                        tool_results_history.append((tc.name, result_str))
-
-                        # 发送工具结果事件
+                        # 发送工具结果事件 (with matching call_id)
                         yield {
                             "type": "tool_result",
                             "tool": tc.name,
-                            "result": result_str[:500] if len(result_str) > 500 else result_str,
+                            "result": pipeline.truncate_result(result_str),
+                            "call_id": call_id,
                         }
 
                         tool_results.append({
@@ -1300,7 +1304,9 @@ class PDFChatService:
                 else:
                     # 没有工具调用，输出最终响应
                     if response.text:
-                        cleaned_text = self._strip_tool_result_leaks(response.text, tool_results_history)
+                        cleaned_text = self._strip_tool_result_leaks(response.text, pipeline.results_history)
+                        if cleaned_text != response.text:
+                            logger.warning(f"[PDF Chat] _strip_tool_result_leaks removed content (fallback cleanup triggered)")
                         # 模拟流式输出
                         sentences = re.split(r'([。！？\.\!\?])', cleaned_text)
                         buffer = ""
@@ -1414,6 +1420,7 @@ class PDFChatService:
             StreamingTagExtractor,
         )
         from src.services.mcp.manager import get_mcp_manager
+        from src.services.mcp.pipeline import ToolExecutionPipeline
 
         logger.info(f"[PDF Chat] 使用 Prompt Tool Use 模式: tools_count={len(mcp_tools)}")
 
@@ -1425,11 +1432,22 @@ class PDFChatService:
 
         mcp_manager = get_mcp_manager()
 
-        tool_results_history: list[tuple[str, str]] = []
+        # Create unified pipeline for tool execution (Cherry alignment)
+        hub_server = mcp_manager.get_hub_server() if hasattr(mcp_manager, 'get_hub_server') else None
+        pipeline = ToolExecutionPipeline(
+            mcp_manager=mcp_manager,
+            hub_server=hub_server,
+            max_depth=max_tool_rounds,
+        )
+
         for round_num in range(max_tool_rounds):
+            if not pipeline.check_depth():
+                logger.warning(f"[PDF Chat] Tool recursion depth limit reached: {pipeline.current_depth}/{pipeline.max_depth}")
+                break
+            pipeline.increment_depth()
             logger.info(f"[PDF Chat] Prompt Tool Use 轮次 {round_num + 1}/{max_tool_rounds}")
 
-            # 创建流式提取器
+            # 创建流式提取器 (suppress_after_tool=True by default - Cherry alignment)
             extractor = StreamingTagExtractor()
             round_text = ""
             had_tool_calls = False
@@ -1440,50 +1458,43 @@ class PDFChatService:
             ):
                 extractor.feed(chunk)
 
-                # 输出非工具调用的文本（先缓冲，避免与工具结果后文本重复）
+                # 输出非工具调用的文本
+                # 当 suppress_after_tool=True 时，工具调用后的文本会被自动抑制
                 clean_text = extractor.get_clean_text()
                 if clean_text:
+                    # Stream pre-tool text immediately for better UX
+                    if not had_tool_calls:
+                        yield {"type": "chunk", "content": clean_text}
                     round_text += clean_text
 
                 # 检查并处理完成的工具调用
                 for call in extractor.get_completed_calls():
-                    logger.info(f"[PDF Chat] 检测到 XML 工具调用: {call.name}")
+                    # Generate call_id for XML tool calls
+                    call_id = f"call_{uuid.uuid4().hex[:16]}"
+                    logger.info(f"[PDF Chat] 检测到 XML 工具调用: {call.name} (call_id={call_id})")
                     had_tool_calls = True
 
                     yield {
                         "type": "tool_call",
                         "tool": call.name,
                         "args": call.arguments,
+                        "call_id": call_id,
                     }
 
-                    # 执行工具
-                    try:
-                        if call.name in ("search", "exec"):
-                            # Hub 工具
-                            hub = mcp_manager.get_hub_server()
-                            result = await hub.call_tool(call.name, call.arguments)
-                            result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
-                        else:
-                            # 普通 MCP 工具
-                            result = await mcp_manager.call_tool(call.name, call.arguments)
-                            result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
+                    # 使用统一 Pipeline 执行工具
+                    result = await pipeline.execute_tool(call.name, call.arguments, call_id)
 
-                        tool_results_history.append((call.name, result_str))
-                        tool_result_xml = format_tool_result(call.name, result_str)
-                        yield {
-                            "type": "tool_result",
-                            "tool": call.name,
-                            "result": result_str[:500] + "..." if len(result_str) > 500 else result_str,
-                        }
+                    if result.is_error:
+                        tool_result_xml = format_tool_error(call.name, result.result)
+                    else:
+                        tool_result_xml = format_tool_result(call.name, result.result)
 
-                    except Exception as e:
-                        logger.error(f"[PDF Chat] 工具执行失败: {call.name}: {e}")
-                        tool_result_xml = format_tool_error(call.name, str(e))
-                        yield {
-                            "type": "tool_result",
-                            "tool": call.name,
-                            "result": f"Error: {str(e)}",
-                        }
+                    yield {
+                        "type": "tool_result",
+                        "tool": call.name,
+                        "result": pipeline.truncate_result(result.result),
+                        "call_id": call_id,
+                    }
 
                     # 将工具结果注入到下一轮的 prompt
                     enhanced_prompt = f"{enhanced_prompt}\n\n{tool_result_xml}\n\nPlease continue based on the tool result."
@@ -1496,13 +1507,12 @@ class PDFChatService:
             # 如果本轮没有工具调用，直接返回文本
             if not had_tool_calls:
                 if round_text:
-                    cleaned_text = self._strip_tool_result_leaks(round_text, tool_results_history)
+                    # Apply fallback cleanup (should rarely trigger with suppress_after_tool)
+                    cleaned_text = self._strip_tool_result_leaks(round_text, pipeline.results_history)
+                    if cleaned_text != round_text:
+                        logger.warning(f"[PDF Chat] _strip_tool_result_leaks removed content (fallback cleanup triggered)")
                     if cleaned_text:
                         yield {"type": "chunk", "content": cleaned_text}
-                break
-
-            # 多次工具调用的情况，继续下一轮
-            if round_num >= max_tool_rounds - 1:
                 break
 
         logger.info(f"[PDF Chat] Prompt Tool Use 完成")

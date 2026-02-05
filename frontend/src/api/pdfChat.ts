@@ -69,6 +69,8 @@ export interface ChatEvent {
   tool?: string
   args?: Record<string, unknown>
   result?: string
+  /** Unique ID for matching tool calls to their results */
+  call_id?: string
 }
 
 // ==================== Thread Types ====================
