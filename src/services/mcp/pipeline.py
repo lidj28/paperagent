@@ -114,8 +114,12 @@ class ToolExecutionPipeline:
     def increment_depth(self) -> None:
         """Increment recursion depth counter"""
         self._depth += 1
-        if self._depth >= self._max_depth - 2:
+        if self._depth >= self._max_depth:
             logger.warning(
+                f"[ToolExecutionPipeline] Reached depth limit: {self._depth}/{self._max_depth}"
+            )
+        elif self._depth == self._max_depth - 1:
+            logger.info(
                 f"[ToolExecutionPipeline] Approaching depth limit: {self._depth}/{self._max_depth}"
             )
 
