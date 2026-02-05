@@ -33,6 +33,7 @@ const emit = defineEmits<{
   edit: [messageId: string]
   delete: [messageId: string]
   regenerate: [messageId: string]
+  retry: [messageId: string]
   export: [format: string]
 }>()
 
@@ -45,9 +46,13 @@ const deleteContainerRef = ref<HTMLElement | null>(null)
 
 // Computed
 const isAssistant = computed(() => props.message.role === 'assistant')
+const isUser = computed(() => props.message.role === 'user')
 const canEdit = computed(() => props.message.role === 'user' && !props.isStreaming)
 const showRegenerate = computed(() =>
   isAssistant.value && props.canRegenerate && !props.isStreaming
+)
+const showRetry = computed(() =>
+  isUser.value && props.canRegenerate && !props.isStreaming
 )
 
 // Click outside handler for delete confirmation
@@ -115,6 +120,10 @@ function handleRegenerate() {
   emit('regenerate', props.message.id)
 }
 
+function handleRetry() {
+  emit('retry', props.message.id)
+}
+
 function toggleExportMenu() {
   showExportMenu.value = !showExportMenu.value
 }
@@ -166,6 +175,16 @@ function handleExport(format: 'markdown' | 'markdown_reason' | 'html' | 'json') 
       @click="handleEdit"
     >
       <span class="material-symbols-outlined">edit</span>
+    </button>
+
+    <!-- Retry (for user messages - regenerate the following response) -->
+    <button
+      v-if="showRetry"
+      class="action-btn"
+      title="Retry"
+      @click="handleRetry"
+    >
+      <span class="material-symbols-outlined">refresh</span>
     </button>
 
     <!-- Regenerate (for last assistant message) -->

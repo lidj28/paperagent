@@ -845,60 +845,31 @@ class PDFChatService:
         provider_type: Optional[str],
         api_host: Optional[str],
     ) -> bool:
-        """检查提供商是否支持工具调用（function calling）
+        """检查提供商是否支持原生工具调用（function calling）
 
-        某些国内 API 虽然兼容 OpenAI 格式，但不支持 tools 参数。
+        只有官方 API 端点才使用原生工具调用，所有第三方/兼容 API 都使用
+        Prompt Tool Use (XML注入) 以确保一致的 Hub 体验。
 
         Returns:
-            True 如果支持工具调用，False 如果不支持或不确定
+            True 如果应该使用原生工具调用，False 使用 Prompt Tool Use
         """
-        # 已知支持工具调用的提供商类型
-        TOOLS_SUPPORTED_TYPES = {
-            'openai',      # OpenAI 官方
-            'anthropic',   # Anthropic Claude
-            'gemini',      # Google Gemini
-        }
-
-        # 已知不支持工具调用的 API Host 关键词
-        TOOLS_UNSUPPORTED_HOSTS = [
-            'qwen',        # 通义千问部分接口不支持
-            'dashscope',   # 阿里云 DashScope
-            'baichuan',    # 百川
-            'minimax',     # MiniMax
-            'zhipu',       # 智谱
-            'moonshot',    # Moonshot/Kimi (部分不支持)
-            'yi.01',       # 零一万物
-            'spark',       # 讯飞星火
+        # 只有官方 API 端点使用原生工具调用
+        # 所有第三方/兼容 API 使用 Prompt Tool Use (更一致的体验)
+        NATIVE_TOOLS_HOSTS = [
+            'api.openai.com',      # OpenAI 官方
+            'api.anthropic.com',   # Anthropic 官方
+            'generativelanguage.googleapis.com',  # Google Gemini 官方
         ]
-
-        # 已知支持工具调用的 API Host
-        TOOLS_SUPPORTED_HOSTS = [
-            'openai.com',
-            'anthropic.com',
-            'deepseek',     # DeepSeek 支持
-            'openrouter',   # OpenRouter 支持
-            'together',     # Together AI 支持
-            'groq',         # Groq 支持
-        ]
-
-        if provider_type:
-            pt = provider_type.lower()
-            if pt in TOOLS_SUPPORTED_TYPES:
-                return True
 
         if api_host:
             host_lower = api_host.lower()
-            # 检查是否是已知支持的 host
-            for supported in TOOLS_SUPPORTED_HOSTS:
-                if supported in host_lower:
+            for native_host in NATIVE_TOOLS_HOSTS:
+                if native_host in host_lower:
                     return True
-            # 检查是否是已知不支持的 host
-            for unsupported in TOOLS_UNSUPPORTED_HOSTS:
-                if unsupported in host_lower:
-                    return False
 
-        # 默认假设支持（会在失败时回退）
-        return True
+        # 所有其他提供商（包括 DeepSeek、OpenRouter、兼容 API 等）
+        # 都使用 Prompt Tool Use 模式
+        return False
 
     async def _get_mcp_tools(
         self,

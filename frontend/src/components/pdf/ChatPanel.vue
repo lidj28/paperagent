@@ -661,6 +661,37 @@ async function confirmClearMessages() {
   await handleClearMessages()
 }
 
+// Retry from user message - finds the next assistant message and regenerates it
+async function handleRetryFromUserMessage(userMsgId: string) {
+  if (state.value.isStreaming || !currentThreadId.value) return
+
+  // Find the user message
+  const userMsgIndex = messages.value.findIndex((m) => m.id === userMsgId)
+  if (userMsgIndex === -1) return
+
+  // Find the next assistant message after this user message
+  let assistantMsgId: string | null = null
+  for (let i = userMsgIndex + 1; i < messages.value.length; i++) {
+    if (messages.value[i].role === 'assistant') {
+      assistantMsgId = messages.value[i].id
+      break
+    }
+  }
+
+  if (assistantMsgId) {
+    // If there's a following assistant message, regenerate it
+    await handleRegenerate(assistantMsgId)
+  } else {
+    // No assistant message follows - this shouldn't normally happen,
+    // but we could resend the user's query as a new message
+    const userMsg = messages.value[userMsgIndex]
+    if (userMsg && userMsg.content) {
+      // Just send the same message again
+      await handleSendMessage(userMsg.content)
+    }
+  }
+}
+
 // Regenerate response from a specific assistant message (only replaces that message)
 async function handleRegenerate(originalAssistantMsgId: string) {
   if (state.value.isStreaming || !currentThreadId.value) return
@@ -1025,6 +1056,7 @@ async function handleDeleteMessage(messageId: string) {
             @edit="startEditing"
             @delete="handleDeleteMessage"
             @regenerate="handleRegenerate"
+            @retry="handleRetryFromUserMessage"
           />
         </div>
       </div>
