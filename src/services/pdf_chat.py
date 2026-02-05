@@ -1013,7 +1013,6 @@ class PDFChatService:
                 api_host=api_host,
                 api_key=api_key,
                 mcp_tools=mcp_tools,
-                mcp_mode=mcp_mode,
             ):
                 yield event
         else:
@@ -1063,7 +1062,6 @@ class PDFChatService:
         api_host: Optional[str],
         api_key: str,
         mcp_tools: list[dict],
-        mcp_mode: Optional[str] = None,
         max_tool_rounds: int = 5,
     ) -> AsyncGenerator[dict, None]:
         """使用 LLM 适配器进行带工具的生成
