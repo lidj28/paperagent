@@ -81,6 +81,29 @@ class DeleteResponse(BaseModel):
     message: str
 
 
+# Thread 响应模型
+class ThreadInfo(BaseModel):
+    id: str
+    session_id: str
+    title: Optional[str] = None
+    message_count: int = 0
+    created_at: str
+    updated_at: Optional[str] = None
+
+
+class ThreadListResponse(BaseModel):
+    success: bool
+    threads: list[ThreadInfo]
+
+
+class CreateThreadRequest(BaseModel):
+    title: str = "新对话"
+
+
+class RenameThreadRequest(BaseModel):
+    title: str
+
+
 # =============================================================================
 # API 端点
 # =============================================================================
@@ -278,11 +301,15 @@ async def chat(session_id: str, request: ChatRequest):
                 session_id,
                 request.message,
                 selection=request.selection,
+                system_prompt=request.system_prompt,
                 provider_id=request.provider_id,
                 model_id=request.model_id,
                 provider_type=request.provider_type,
                 api_host=request.api_host,
                 api_key=request.api_key,
+                thread_id=request.thread_id,
+                mcp_mode=request.mcp_mode,
+                mcp_servers=request.mcp_servers,
             ):
                 # 格式化为SSE
                 data = json.dumps(chunk, ensure_ascii=False)
@@ -374,4 +401,211 @@ async def get_pdf_file(session_id: str):
             "Content-Disposition": f'inline; filename="{session.filename}"',
             "Cache-Control": "private, max-age=3600",
         }
+    )
+
+
+# =============================================================================
+# 对话线程 API
+# =============================================================================
+
+@router.get("/sessions/{session_id}/threads", response_model=ThreadListResponse)
+async def list_threads(session_id: str):
+    """获取会话的所有对话线程"""
+    service = get_pdf_chat_service()
+
+    if not service.get_session(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    threads = service.get_threads(session_id)
+
+    return ThreadListResponse(
+        success=True,
+        threads=[
+            ThreadInfo(
+                id=t["id"],
+                session_id=t["session_id"],
+                title=t.get("title"),
+                message_count=t.get("message_count", 0),
+                created_at=t["created_at"],
+                updated_at=t.get("updated_at"),
+            )
+            for t in threads
+        ],
+    )
+
+
+@router.post("/sessions/{session_id}/threads")
+async def create_thread(session_id: str, request: CreateThreadRequest):
+    """创建新的对话线程"""
+    service = get_pdf_chat_service()
+
+    if not service.get_session(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    thread = service.create_thread(session_id, request.title)
+    if not thread:
+        raise HTTPException(status_code=500, detail="创建线程失败")
+
+    return {
+        "success": True,
+        "thread": ThreadInfo(
+            id=thread["id"],
+            session_id=thread["session_id"],
+            title=thread.get("title"),
+            message_count=thread.get("message_count", 0),
+            created_at=thread["created_at"],
+            updated_at=thread.get("updated_at"),
+        ),
+    }
+
+
+@router.get("/threads/{thread_id}")
+async def get_thread(thread_id: str):
+    """获取单个对话线程"""
+    service = get_pdf_chat_service()
+    thread = service.get_thread(thread_id)
+
+    if not thread:
+        raise HTTPException(status_code=404, detail="线程不存在")
+
+    return {
+        "success": True,
+        "thread": ThreadInfo(
+            id=thread["id"],
+            session_id=thread["session_id"],
+            title=thread.get("title"),
+            message_count=thread.get("message_count", 0),
+            created_at=thread["created_at"],
+            updated_at=thread.get("updated_at"),
+        ),
+    }
+
+
+@router.patch("/threads/{thread_id}", response_model=DeleteResponse)
+async def rename_thread(thread_id: str, request: RenameThreadRequest):
+    """重命名对话线程"""
+    service = get_pdf_chat_service()
+
+    if not service.get_thread(thread_id):
+        raise HTTPException(status_code=404, detail="线程不存在")
+
+    success = service.rename_thread(thread_id, request.title)
+
+    return DeleteResponse(
+        success=success,
+        message="线程已重命名" if success else "重命名失败",
+    )
+
+
+@router.delete("/threads/{thread_id}", response_model=DeleteResponse)
+async def delete_thread(thread_id: str):
+    """删除对话线程（级联删除消息）"""
+    service = get_pdf_chat_service()
+
+    if not service.get_thread(thread_id):
+        raise HTTPException(status_code=404, detail="线程不存在")
+
+    success = service.delete_thread(thread_id)
+
+    return DeleteResponse(
+        success=success,
+        message="线程已删除" if success else "删除失败",
+    )
+
+
+@router.get("/threads/{thread_id}/messages", response_model=MessageListResponse)
+async def get_thread_messages(
+    thread_id: str,
+    limit: int = 50,
+    offset: int = 0,
+):
+    """获取线程的消息列表"""
+    service = get_pdf_chat_service()
+
+    thread = service.get_thread(thread_id)
+    if not thread:
+        raise HTTPException(status_code=404, detail="线程不存在")
+
+    messages = service.get_thread_messages(thread_id, limit, offset)
+
+    return MessageListResponse(
+        success=True,
+        messages=[
+            Message(
+                id=m.id,
+                session_id=m.session_id,
+                role=m.role,
+                content=m.content,
+                references=m.references,
+                timestamp=m.timestamp.isoformat() if isinstance(m.timestamp, datetime) else m.timestamp,
+            )
+            for m in messages
+        ],
+        total=len(messages),
+    )
+
+
+@router.delete("/threads/{thread_id}/messages", response_model=DeleteResponse)
+async def clear_thread_messages(thread_id: str):
+    """清空线程消息"""
+    service = get_pdf_chat_service()
+
+    if not service.get_thread(thread_id):
+        raise HTTPException(status_code=404, detail="线程不存在")
+
+    success = service.clear_thread_messages(thread_id)
+
+    return DeleteResponse(
+        success=success,
+        message="消息已清空" if success else "清空失败",
+    )
+
+
+class DeleteMessagesFromRequest(BaseModel):
+    message_id: str
+
+
+@router.delete("/messages/{message_id}", response_model=DeleteResponse)
+async def delete_message(message_id: str):
+    """删除单条消息"""
+    service = get_pdf_chat_service()
+
+    success = service.delete_message(message_id)
+
+    return DeleteResponse(
+        success=success,
+        message="消息已删除" if success else "删除失败",
+    )
+
+
+class UpdateBlocksRequest(BaseModel):
+    blocks: list = []
+
+
+@router.patch("/messages/{message_id}/blocks")
+async def update_message_blocks(message_id: str, request: UpdateBlocksRequest):
+    """更新消息的 blocks（工具调用信息）"""
+    service = get_pdf_chat_service()
+
+    success = service.update_message_blocks(message_id, request.blocks)
+
+    return {
+        "success": success,
+        "message": "blocks 已更新" if success else "更新失败",
+    }
+
+
+@router.post("/threads/{thread_id}/messages/delete-from", response_model=DeleteResponse)
+async def delete_messages_from(thread_id: str, request: DeleteMessagesFromRequest):
+    """删除从指定消息开始的所有后续消息（包括指定消息）"""
+    service = get_pdf_chat_service()
+
+    if not service.get_thread(thread_id):
+        raise HTTPException(status_code=404, detail="线程不存在")
+
+    deleted_count = service.delete_messages_from(thread_id, request.message_id)
+
+    return DeleteResponse(
+        success=deleted_count > 0,
+        message=f"已删除 {deleted_count} 条消息" if deleted_count > 0 else "没有消息被删除",
     )

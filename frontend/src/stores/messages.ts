@@ -10,8 +10,6 @@ import type {
   TextBlock,
   ThinkingBlock,
   ArtifactBlock,
-  FileDownloadBlock,
-  CodeOutputBlock,
   ChatSession,
   MessageStatus,
   StreamingBlockState,
@@ -577,6 +575,187 @@ export const useMessagesStore = defineStore('messages', () => {
     return query.limit ? results.slice(0, query.limit) : results
   }
 
+  // ==================== Global Search ====================
+
+  /**
+   * Search across all sessions with session info
+   */
+  function globalSearch(query: {
+    text: string
+    tags?: string[]
+    sessionType?: 'pdf_chat' | 'general_chat'
+    includeArchived?: boolean
+    dateFrom?: string
+    dateTo?: string
+    limit?: number
+  }): MessageSearchResult[] {
+    const results: MessageSearchResult[] = []
+    const searchText = query.text.toLowerCase()
+
+    for (const message of messages.value.values()) {
+      const session = sessions.value.get(message.sessionId)
+      if (!session) continue
+
+      // Filter by session type
+      if (query.sessionType && session.type !== query.sessionType) continue
+
+      // Filter archived
+      if (!query.includeArchived && session.archived) continue
+
+      // Filter by tags
+      if (query.tags?.length && !query.tags.some(t => session.tags?.includes(t))) continue
+
+      // Filter by date
+      if (query.dateFrom && message.createdAt < query.dateFrom) continue
+      if (query.dateTo && message.createdAt > query.dateTo) continue
+
+      // Search in content
+      const content = message.content.toLowerCase()
+      const index = content.indexOf(searchText)
+
+      if (index !== -1) {
+        const start = Math.max(0, index - 50)
+        const end = Math.min(content.length, index + searchText.length + 50)
+        const snippet = message.content.substring(start, end)
+
+        results.push({
+          message,
+          session,
+          snippets: [snippet],
+          score: 1 - index / content.length,
+          highlights: [{ start: index, end: index + searchText.length }],
+        })
+      }
+    }
+
+    results.sort((a, b) => b.score - a.score)
+    return query.limit ? results.slice(0, query.limit) : results
+  }
+
+  /**
+   * Search sessions by title, tags, or content
+   */
+  function searchSessions(query: {
+    text?: string
+    tags?: string[]
+    type?: 'pdf_chat' | 'general_chat'
+    includeArchived?: boolean
+    dateFrom?: string
+    dateTo?: string
+  }): ChatSession[] {
+    const searchText = query.text?.toLowerCase() || ''
+
+    return Array.from(sessions.value.values()).filter(session => {
+      // Filter archived
+      if (!query.includeArchived && session.archived) return false
+
+      // Filter by type
+      if (query.type && session.type !== query.type) return false
+
+      // Filter by tags
+      if (query.tags?.length && !query.tags.some(t => session.tags?.includes(t))) return false
+
+      // Filter by date
+      if (query.dateFrom && session.createdAt < query.dateFrom) return false
+      if (query.dateTo && session.createdAt > query.dateTo) return false
+
+      // Search in title
+      if (searchText && !session.title.toLowerCase().includes(searchText)) {
+        // Also search in summary
+        if (!session.summary?.toLowerCase().includes(searchText)) {
+          return false
+        }
+      }
+
+      return true
+    }).sort((a, b) => {
+      // Pinned first
+      if (a.pinned && !b.pinned) return -1
+      if (!a.pinned && b.pinned) return 1
+      // Then by date
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    })
+  }
+
+  // ==================== Session Tags ====================
+
+  /**
+   * Add tags to a session
+   */
+  function addSessionTags(sessionId: string, tags: string[]): void {
+    const session = sessions.value.get(sessionId)
+    if (session) {
+      const existingTags = session.tags || []
+      session.tags = [...new Set([...existingTags, ...tags])]
+      persist()
+      emit('session:updated', session)
+    }
+  }
+
+  /**
+   * Remove tags from a session
+   */
+  function removeSessionTags(sessionId: string, tags: string[]): void {
+    const session = sessions.value.get(sessionId)
+    if (session && session.tags) {
+      session.tags = session.tags.filter(t => !tags.includes(t))
+      persist()
+      emit('session:updated', session)
+    }
+  }
+
+  /**
+   * Get all unique tags across sessions
+   */
+  function getAllTags(): string[] {
+    const tags = new Set<string>()
+    for (const session of sessions.value.values()) {
+      session.tags?.forEach(t => tags.add(t))
+    }
+    return Array.from(tags).sort()
+  }
+
+  // ==================== Session Archive ====================
+
+  /**
+   * Archive a session
+   */
+  function archiveSession(sessionId: string): void {
+    const session = sessions.value.get(sessionId)
+    if (session) {
+      session.archived = true
+      session.archivedAt = new Date().toISOString()
+      persist()
+      emit('session:updated', session)
+    }
+  }
+
+  /**
+   * Unarchive a session
+   */
+  function unarchiveSession(sessionId: string): void {
+    const session = sessions.value.get(sessionId)
+    if (session) {
+      session.archived = false
+      session.archivedAt = undefined
+      persist()
+      emit('session:updated', session)
+    }
+  }
+
+  /**
+   * Get archived sessions
+   */
+  function getArchivedSessions(): ChatSession[] {
+    return Array.from(sessions.value.values())
+      .filter(s => s.archived)
+      .sort((a, b) => {
+        const aTime = a.archivedAt ? new Date(a.archivedAt).getTime() : 0
+        const bTime = b.archivedAt ? new Date(b.archivedAt).getTime() : 0
+        return bTime - aTime
+      })
+  }
+
   // ==================== Export ====================
 
   function exportMessages(options: ExportOptions): ExportResult {
@@ -783,6 +962,18 @@ export const useMessagesStore = defineStore('messages', () => {
 
     // Search
     searchMessages,
+    globalSearch,
+    searchSessions,
+
+    // Session tags
+    addSessionTags,
+    removeSessionTags,
+    getAllTags,
+
+    // Session archive
+    archiveSession,
+    unarchiveSession,
+    getArchivedSessions,
 
     // Export
     exportMessages,

@@ -4,9 +4,10 @@
  * Uses backend SSE streaming with block-based message rendering
  * Supports multiple conversation threads per PDF document
  */
-import { ref, computed, onMounted, onUnmounted, nextTick, watch, shallowRef } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch, shallowRef, toRef } from 'vue'
 import type { ReasoningEffort } from '@/services/ai'
 import { useAttachments } from '@/composables/useAttachments'
+import { usePdfChatSystemPrompt } from '@/composables/usePdfChatSystemPrompt'
 import { useProvidersStore } from '@/stores/providers'
 import { useMessagesStore } from '@/stores/messages'
 import {
@@ -15,6 +16,9 @@ import {
   createThread,
   getThreadMessages,
   clearThreadMessages,
+  deleteMessage,
+  deleteMessagesFrom,
+  updateMessageBlocks,
   streamChat,
   type ThreadInfo,
 } from '@/api/pdfChat'
@@ -47,6 +51,7 @@ const threadsLoading = ref(false)
 
 const providersStore = useProvidersStore()
 const messagesStore = useMessagesStore()
+const { systemPrompt } = usePdfChatSystemPrompt(toRef(props, 'sessionId'))
 
 // Chat state (streaming + error)
 const state = ref({
@@ -120,7 +125,7 @@ async function selectThread(thread: ThreadInfo) {
           sessionId: props.sessionId,
           role: msg.role as 'user' | 'assistant',
           content: msg.content,
-          blocks: [],
+          blocks: (msg as any).blocks || [],
           status: 'complete',
           createdAt: msg.timestamp,
         })
@@ -371,6 +376,7 @@ async function handleSend() {
       mcpMode.value,
       selectedMcpServers.value,
       providerConfig,
+      systemPrompt.value,
     )
 
     for await (const event of generator) {
@@ -381,28 +387,55 @@ async function handleSend() {
           }
           break
         case 'tool_call':
-          // Display tool call as a formatted block in the message
+          // Add tool call as a proper block
           if (event.tool) {
-            messagesStore.appendStreamingText(
-              assistantMsgId,
-              `\n\n> **🔧 调用工具: ${event.tool}**\n`
-            )
+            const blockId = `block_${crypto.randomUUID()}`
+            messagesStore.addBlockToMessage(assistantMsgId, {
+              id: blockId,
+              type: 'tool_call',
+              toolName: event.tool,
+              toolId: blockId,
+              arguments: event.args || {},
+              status: 'running',
+            })
           }
           break
         case 'tool_result':
-          // Display tool result
-          if (event.result) {
-            const resultPreview = event.result.length > 200
-              ? event.result.slice(0, 200) + '...'
-              : event.result
-            messagesStore.appendStreamingText(
-              assistantMsgId,
-              `> 结果: ${resultPreview}\n\n`
-            )
+          // Update tool call block with result
+          {
+            const currentMsg = messagesStore.getMessage(assistantMsgId)
+            if (currentMsg) {
+              const lastToolBlock = [...currentMsg.blocks].reverse().find(b => b.type === 'tool_call')
+              if (lastToolBlock) {
+                messagesStore.applyBlockOperation({
+                  type: 'update',
+                  blockId: lastToolBlock.id,
+                  updates: { result: event.result, status: 'complete' as const },
+                })
+              }
+            }
           }
           break
         case 'done':
           messagesStore.finishStreaming(assistantMsgId)
+          // Save blocks to backend
+          {
+            const finalMsg = messagesStore.getMessage(assistantMsgId)
+            if (finalMsg && finalMsg.blocks.length > 0) {
+              const blocksToSave = finalMsg.blocks.map(b => ({
+                id: b.id,
+                type: b.type,
+                toolName: b.toolName,
+                toolId: b.toolId,
+                arguments: b.arguments ?? (b as any).args,
+                result: b.result,
+                status: b.status,
+              }))
+              updateMessageBlocks(assistantMsgId, blocksToSave).catch(e => {
+                console.error('Failed to save message blocks:', e)
+              })
+            }
+          }
           break
         case 'error':
           state.value.error = event.content || 'Stream error'
@@ -592,31 +625,131 @@ async function confirmClearMessages() {
   await handleClearMessages()
 }
 
-// Regenerate last response
-function handleRegenerate() {
-  if (state.value.isStreaming) return
+// Regenerate response from a specific assistant message (only replaces that message)
+async function handleRegenerate(assistantMsgId: string) {
+  if (state.value.isStreaming || !currentThreadId.value) return
 
-  // Find last user message
-  const lastUserMsg = messages.value
-    .filter((m) => m.role === 'user')
-    .pop()
+  // Find the assistant message
+  const assistantMsg = messages.value.find((m) => m.id === assistantMsgId)
+  if (!assistantMsg || assistantMsg.role !== 'assistant') return
 
-  if (lastUserMsg) {
-    // Delete failed assistant message
-    const lastAssistantMsg = messages.value
-      .filter((m) => m.role === 'assistant')
-      .pop()
-    if (lastAssistantMsg) {
-      messagesStore.deleteMessage(lastAssistantMsg.id)
+  // Find the user message before this assistant message
+  const assistantMsgIndex = messages.value.findIndex((m) => m.id === assistantMsgId)
+  let userMsg = null
+  for (let i = assistantMsgIndex - 1; i >= 0; i--) {
+    if (messages.value[i].role === 'user') {
+      userMsg = messages.value[i]
+      break
     }
+  }
 
-    // Get content and delete user message (handleSend will recreate it)
-    const content = lastUserMsg.content
-    messagesStore.deleteMessage(lastUserMsg.id)
+  if (!userMsg) return
 
-    // Resend using the same path as normal send
-    inputText.value = content
-    nextTick(() => handleSend())
+  // Delete only the assistant message from backend
+  try {
+    await deleteMessage(assistantMsgId)
+  } catch (e) {
+    console.error('Failed to delete assistant message:', e)
+    return
+  }
+
+  // Clear and reuse the existing assistant message in local store
+  // This keeps it in the same position
+  messagesStore.updateMessage(assistantMsgId, {
+    content: '',
+    blocks: [],
+    status: 'streaming',
+  })
+
+  // Update thread message count (we deleted one, will add one back)
+  const thread = threads.value.find(t => t.id === currentThreadId.value)
+
+  // Stream new response into the existing message slot
+  state.value.isStreaming = true
+  abortControllerRef.value = new AbortController()
+
+  try {
+    const providerConfig = getProviderConfig()
+    const generator = streamChat(
+      props.sessionId,
+      userMsg.content,
+      undefined, // selection
+      currentThreadId.value,
+      abortControllerRef.value.signal,
+      mcpMode.value,
+      mcpMode.value === 'manual' ? selectedMcpServers.value : undefined,
+      providerConfig,
+      systemPromptOverride.value || undefined,
+    )
+
+    for await (const event of generator) {
+      if (event.type === 'chunk' && event.content) {
+        const currentMsg = messagesStore.getMessage(assistantMsgId)
+        if (currentMsg) {
+          messagesStore.updateMessage(assistantMsgId, {
+            content: (currentMsg.content || '') + event.content,
+          })
+        }
+      } else if (event.type === 'tool_call' && event.tool) {
+        // Add tool call block
+        const blockId = `block_${crypto.randomUUID()}`
+        messagesStore.addBlockToMessage(assistantMsgId, {
+          id: blockId,
+          type: 'tool_call',
+          toolName: event.tool,
+          toolId: blockId,
+          arguments: event.args || {},
+          status: 'running',
+        })
+      } else if (event.type === 'tool_result') {
+        // Update tool call block with result
+        const currentMsg = messagesStore.getMessage(assistantMsgId)
+        if (currentMsg) {
+          const lastToolBlock = [...currentMsg.blocks].reverse().find(b => b.type === 'tool_call')
+          if (lastToolBlock) {
+            messagesStore.applyBlockOperation({
+              type: 'update',
+              blockId: lastToolBlock.id,
+              updates: { result: event.result, status: 'complete' as const },
+            })
+          }
+        }
+      } else if (event.type === 'done') {
+        messagesStore.setMessageStatus(assistantMsgId, 'complete')
+        // Save blocks to backend
+        const finalMsg = messagesStore.getMessage(assistantMsgId)
+        if (finalMsg && finalMsg.blocks.length > 0) {
+          const blocksToSave = finalMsg.blocks.map(b => ({
+            id: b.id,
+            type: b.type,
+            toolName: b.toolName,
+            toolId: b.toolId,
+            arguments: b.arguments ?? (b as any).args,
+            result: b.result,
+            status: b.status,
+          }))
+          updateMessageBlocks(assistantMsgId, blocksToSave).catch(e => {
+            console.error('Failed to save message blocks:', e)
+          })
+        }
+      } else if (event.type === 'error') {
+        messagesStore.setMessageStatus(assistantMsgId, 'error')
+        const currentMsg = messagesStore.getMessage(assistantMsgId)
+        if (currentMsg) {
+          messagesStore.updateMessage(assistantMsgId, {
+            content: currentMsg.content + `\n\nError: ${event.content || 'Unknown error'}`,
+          })
+        }
+      }
+    }
+  } catch (e) {
+    if ((e as Error).name !== 'AbortError') {
+      console.error('Regenerate streaming error:', e)
+      messagesStore.setMessageStatus(assistantMsgId, 'error')
+    }
+  } finally {
+    state.value.isStreaming = false
+    abortControllerRef.value = null
   }
 }
 
@@ -653,13 +786,21 @@ async function saveAndResend(newContent: string) {
 }
 
 // Delete a single message
-function handleDeleteMessage(messageId: string) {
-  // Delete the message and all subsequent messages
-  const index = messages.value.findIndex((m) => m.id === messageId)
-  if (index === -1) return
-  const messagesToDelete = messages.value.slice(index)
-  for (const msg of messagesToDelete) {
-    messagesStore.deleteMessage(msg.id)
+async function handleDeleteMessage(messageId: string) {
+  try {
+    // Call backend API to delete from database
+    await deleteMessage(messageId)
+
+    // Update local store
+    messagesStore.deleteMessage(messageId)
+
+    // Update thread message count locally
+    const thread = threads.value.find(t => t.id === currentThreadId.value)
+    if (thread) {
+      thread.message_count = Math.max(0, thread.message_count - 1)
+    }
+  } catch (e) {
+    console.error('Failed to delete message:', e)
   }
 }
 </script>
@@ -1518,7 +1659,7 @@ function handleDeleteMessage(messageId: string) {
 .dialog-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.85);
+  background: rgba(0, 0, 0, 0.7);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1526,13 +1667,13 @@ function handleDeleteMessage(messageId: string) {
 }
 
 .clear-dialog {
-  background: #1a2332;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--bg-card);
+  border: 1px solid var(--c-border);
   border-radius: 12px;
   padding: 24px;
   width: 320px;
   text-align: center;
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2), 0 2px 10px rgba(0, 0, 0, 0.1);
 }
 
 .dialog-icon {
@@ -1583,12 +1724,12 @@ function handleDeleteMessage(messageId: string) {
 }
 
 .btn-cancel {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--bg-panel-hover);
   color: var(--c-text-main, #e6e6e6);
 }
 
 .btn-cancel:hover {
-  background: rgba(255, 255, 255, 0.14);
+  opacity: 0.8;
 }
 
 .btn-confirm {
@@ -1622,5 +1763,12 @@ function handleDeleteMessage(messageId: string) {
 
 .modal-leave-to .clear-dialog {
   transform: scale(0.95);
+}
+</style>
+
+<!-- Global styles for theme handling -->
+<style>
+[data-theme="light"] .dialog-overlay {
+  background: transparent !important;
 }
 </style>

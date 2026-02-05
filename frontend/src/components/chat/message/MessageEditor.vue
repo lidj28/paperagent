@@ -54,7 +54,7 @@ function handleKeyDown(e: KeyboardEvent) {
 
 function handleSave() {
   const trimmed = editContent.value.trim()
-  if (trimmed && trimmed !== props.content) {
+  if (trimmed) {
     emit('save', trimmed)
   } else {
     emit('cancel')
@@ -80,7 +80,7 @@ function handleSave() {
         <button class="editor-btn cancel" @click="emit('cancel')">Cancel</button>
         <button
           class="editor-btn save"
-          :disabled="!editContent.trim() || editContent.trim() === content"
+          :disabled="!editContent.trim()"
           @click="handleSave"
         >
           Save & Resend

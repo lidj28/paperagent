@@ -112,7 +112,7 @@ class DatabaseService:
                 )
             """)
 
-            # PDF问答会话表
+            # PDF问答会话表 (实际上是 PDF 文档表)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS pdf_chat_sessions (
                     id TEXT PRIMARY KEY,
@@ -130,16 +130,31 @@ class DatabaseService:
                 )
             """)
 
+            # PDF聊天线程表 (一个PDF文档可以有多个对话线程)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS pdf_chat_threads (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    title TEXT,
+                    message_count INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT,
+                    FOREIGN KEY (session_id) REFERENCES pdf_chat_sessions(id) ON DELETE CASCADE
+                )
+            """)
+
             # PDF问答消息表
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS pdf_chat_messages (
                     id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL,
+                    thread_id TEXT,
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
                     ref_chunks TEXT,
                     timestamp TEXT NOT NULL,
-                    FOREIGN KEY (session_id) REFERENCES pdf_chat_sessions(id) ON DELETE CASCADE
+                    FOREIGN KEY (session_id) REFERENCES pdf_chat_sessions(id) ON DELETE CASCADE,
+                    FOREIGN KEY (thread_id) REFERENCES pdf_chat_threads(id) ON DELETE CASCADE
                 )
             """)
 
@@ -152,7 +167,9 @@ class DatabaseService:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_lectures_paper_id ON lectures(paper_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_lectures_status ON lectures(status)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_pdf_chat_sessions_created ON pdf_chat_sessions(created_at DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pdf_chat_threads_session ON pdf_chat_threads(session_id, created_at DESC)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_pdf_chat_messages_session ON pdf_chat_messages(session_id, timestamp)")
+            # Note: idx_pdf_chat_messages_thread index is created after migration adds thread_id column
 
             # ==================== Module A: 文档契约表 ====================
             # documents 表 - 存储具体PDF文档版本 (document_id 为主键)
@@ -341,6 +358,88 @@ class DatabaseService:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_generated_files_message ON generated_files(message_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_code_executions_session ON code_executions(session_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_code_executions_status ON code_executions(status)")
+
+            # ==================== 迁移：PDF Chat Threads ====================
+            # 检查 pdf_chat_messages 是否有 thread_id 列，如果没有则添加
+            cursor.execute("PRAGMA table_info(pdf_chat_messages)")
+            columns = [col[1] for col in cursor.fetchall()]
+            if 'thread_id' not in columns:
+                cursor.execute("ALTER TABLE pdf_chat_messages ADD COLUMN thread_id TEXT")
+
+            # 为有消息但没有线程的 session 创建默认线程
+            cursor.execute("""
+                INSERT OR IGNORE INTO pdf_chat_threads (id, session_id, title, message_count, created_at, updated_at)
+                SELECT
+                    'default_' || s.id,
+                    s.id,
+                    '默认对话',
+                    (SELECT COUNT(*) FROM pdf_chat_messages m WHERE m.session_id = s.id),
+                    s.created_at,
+                    DATETIME('now')
+                FROM pdf_chat_sessions s
+                WHERE EXISTS (SELECT 1 FROM pdf_chat_messages m WHERE m.session_id = s.id)
+                AND NOT EXISTS (SELECT 1 FROM pdf_chat_threads t WHERE t.session_id = s.id)
+            """)
+
+            # 将没有 thread_id 的消息关联到默认线程
+            cursor.execute("""
+                UPDATE pdf_chat_messages
+                SET thread_id = 'default_' || session_id
+                WHERE thread_id IS NULL
+            """)
+
+            # 创建 thread_id 索引（在列添加后）
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pdf_chat_messages_thread ON pdf_chat_messages(thread_id, timestamp)")
+
+            # ==================== 迁移：PDF Chat Messages blocks_json ====================
+            # 检查 pdf_chat_messages 是否有 blocks_json 列，如果没有则添加
+            cursor.execute("PRAGMA table_info(pdf_chat_messages)")
+            columns = [col[1] for col in cursor.fetchall()]
+            if 'blocks_json' not in columns:
+                cursor.execute("ALTER TABLE pdf_chat_messages ADD COLUMN blocks_json TEXT DEFAULT '[]'")
+
+            # ==================== LLM Providers 表 ====================
+            # 存储 LLM Provider 配置（跨浏览器/客户端共享）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS llm_providers (
+                    id TEXT PRIMARY KEY,
+                    type TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    api_host TEXT,
+                    anthropic_api_host TEXT,
+                    api_key TEXT,
+                    api_version TEXT,
+                    models_json TEXT NOT NULL DEFAULT '[]',
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    is_built_in INTEGER NOT NULL DEFAULT 0,
+                    capabilities_json TEXT,
+                    custom_headers_json TEXT,
+                    timeout INTEGER,
+                    sort_order INTEGER,
+                    logo TEXT,
+                    service_tier TEXT,
+                    auth_type TEXT DEFAULT 'apiKey',
+                    api_options_json TEXT,
+                    rate_limit INTEGER,
+                    notes TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            """)
+
+            # Active model 设置表
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS llm_active_model (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    provider_id TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+
+            # Provider 相关索引
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_llm_providers_type ON llm_providers(type)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_llm_providers_enabled ON llm_providers(enabled)")
 
             conn.commit()
 
@@ -1024,12 +1123,14 @@ class DatabaseService:
             return False
 
     def delete_pdf_chat_session(self, session_id: str) -> bool:
-        """删除PDF问答会话（级联删除消息）"""
+        """删除PDF问答会话（级联删除线程和消息）"""
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
                 # 先删除消息
                 cursor.execute("DELETE FROM pdf_chat_messages WHERE session_id = ?", (session_id,))
+                # 删除线程
+                cursor.execute("DELETE FROM pdf_chat_threads WHERE session_id = ?", (session_id,))
                 # 再删除会话
                 cursor.execute("DELETE FROM pdf_chat_sessions WHERE id = ?", (session_id,))
                 conn.commit()
@@ -1043,16 +1144,20 @@ class DatabaseService:
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
+                thread_id = message_data.get('thread_id')
+                blocks = message_data.get('blocks', [])
                 cursor.execute("""
                     INSERT INTO pdf_chat_messages (
-                        id, session_id, role, content, ref_chunks, timestamp
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        id, session_id, thread_id, role, content, ref_chunks, blocks_json, timestamp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     message_data['id'],
                     message_data['session_id'],
+                    thread_id,
                     message_data['role'],
                     message_data['content'],
                     json.dumps(message_data.get('references', []), ensure_ascii=False),
+                    json.dumps(blocks, ensure_ascii=False),
                     message_data.get('timestamp', datetime.now().isoformat())
                 ))
                 # 更新会话的 last_message_at
@@ -1065,6 +1170,13 @@ class DatabaseService:
                     datetime.now().isoformat(),
                     message_data['session_id']
                 ))
+                # 如果有 thread_id，更新线程的 message_count 和 updated_at
+                if thread_id:
+                    cursor.execute("""
+                        UPDATE pdf_chat_threads
+                        SET message_count = message_count + 1, updated_at = ?
+                        WHERE id = ?
+                    """, (datetime.now().isoformat(), thread_id))
                 conn.commit()
                 return True
         except Exception as e:
@@ -1123,6 +1235,224 @@ class DatabaseService:
     def rename_pdf_chat_session(self, session_id: str, new_title: str) -> bool:
         """重命名PDF问答会话"""
         return self.update_pdf_chat_session(session_id, {"title": new_title})
+
+    # ==================== PDF Chat Thread 线程相关方法 ====================
+
+    def add_pdf_chat_thread(self, thread_data: dict) -> bool:
+        """添加对话线程"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO pdf_chat_threads (
+                        id, session_id, title, message_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    thread_data['id'],
+                    thread_data['session_id'],
+                    thread_data.get('title', '新对话'),
+                    thread_data.get('message_count', 0),
+                    thread_data.get('created_at', datetime.now().isoformat()),
+                    thread_data.get('updated_at')
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding PDF chat thread: {e}")
+            return False
+
+    def get_pdf_chat_threads(self, session_id: str) -> list[dict]:
+        """获取会话的所有对话线程"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM pdf_chat_threads
+                WHERE session_id = ?
+                ORDER BY updated_at DESC NULLS LAST, created_at DESC
+            """, (session_id,))
+            return [dict(row) for row in cursor.fetchall()]
+
+    def get_pdf_chat_thread(self, thread_id: str) -> dict | None:
+        """获取单个对话线程"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM pdf_chat_threads WHERE id = ?", (thread_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def update_pdf_chat_thread(self, thread_id: str, update_data: dict) -> bool:
+        """更新对话线程"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                sets = []
+                params = []
+                for key, value in update_data.items():
+                    sets.append(f"{key} = ?")
+                    params.append(value)
+                sets.append("updated_at = ?")
+                params.append(datetime.now().isoformat())
+                params.append(thread_id)
+                cursor.execute(f"UPDATE pdf_chat_threads SET {', '.join(sets)} WHERE id = ?", params)
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating PDF chat thread: {e}")
+            return False
+
+    def delete_pdf_chat_thread(self, thread_id: str) -> bool:
+        """删除对话线程（级联删除消息）"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                # 先删除该线程的消息
+                cursor.execute("DELETE FROM pdf_chat_messages WHERE thread_id = ?", (thread_id,))
+                # 再删除线程
+                cursor.execute("DELETE FROM pdf_chat_threads WHERE id = ?", (thread_id,))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error deleting PDF chat thread: {e}")
+            return False
+
+    def get_pdf_chat_thread_messages(self, thread_id: str, limit: int = 50, offset: int = 0) -> list[dict]:
+        """获取线程的消息列表"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM pdf_chat_messages
+                WHERE thread_id = ?
+                ORDER BY timestamp ASC
+                LIMIT ? OFFSET ?
+            """, (thread_id, limit, offset))
+            messages = []
+            for row in cursor.fetchall():
+                d = dict(row)
+                if d.get('ref_chunks'):
+                    d['references'] = json.loads(d['ref_chunks'])
+                    del d['ref_chunks']
+                else:
+                    d['references'] = []
+                # Load blocks
+                if d.get('blocks_json'):
+                    d['blocks'] = json.loads(d['blocks_json'])
+                    del d['blocks_json']
+                else:
+                    d['blocks'] = []
+                messages.append(d)
+            return messages
+
+    def clear_pdf_chat_thread_messages(self, thread_id: str) -> bool:
+        """清空线程消息"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM pdf_chat_messages WHERE thread_id = ?", (thread_id,))
+                cursor.execute("""
+                    UPDATE pdf_chat_threads
+                    SET message_count = 0, updated_at = ?
+                    WHERE id = ?
+                """, (datetime.now().isoformat(), thread_id))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error clearing PDF chat thread messages: {e}")
+            return False
+
+    def delete_pdf_chat_message(self, message_id: str) -> bool:
+        """删除单条消息"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                # 获取消息的 thread_id 以便更新计数
+                cursor.execute("SELECT thread_id FROM pdf_chat_messages WHERE id = ?", (message_id,))
+                row = cursor.fetchone()
+                if not row:
+                    return False
+
+                thread_id = row[0]
+
+                # 删除消息
+                cursor.execute("DELETE FROM pdf_chat_messages WHERE id = ?", (message_id,))
+
+                # 如果有 thread_id，更新线程消息计数
+                if thread_id:
+                    cursor.execute("""
+                        UPDATE pdf_chat_threads
+                        SET message_count = message_count - 1, updated_at = ?
+                        WHERE id = ?
+                    """, (datetime.now().isoformat(), thread_id))
+
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error deleting PDF chat message: {e}")
+            return False
+
+    def update_pdf_chat_message_blocks(self, message_id: str, blocks: list) -> bool:
+        """更新消息的 blocks"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    UPDATE pdf_chat_messages
+                    SET blocks_json = ?
+                    WHERE id = ?
+                """, (json.dumps(blocks, ensure_ascii=False), message_id))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating PDF chat message blocks: {e}")
+            return False
+
+    def delete_pdf_chat_messages_from(self, thread_id: str, message_id: str) -> int:
+        """删除从指定消息开始的所有后续消息（包括指定消息）
+
+        Args:
+            thread_id: 线程ID
+            message_id: 起始消息ID（包含）
+
+        Returns:
+            删除的消息数量
+        """
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+
+                # 获取指定消息的时间戳
+                cursor.execute(
+                    "SELECT timestamp FROM pdf_chat_messages WHERE id = ? AND thread_id = ?",
+                    (message_id, thread_id)
+                )
+                row = cursor.fetchone()
+                if not row:
+                    return 0
+
+                timestamp = row[0]
+
+                # 删除该时间戳及之后的所有消息
+                cursor.execute("""
+                    DELETE FROM pdf_chat_messages
+                    WHERE thread_id = ? AND timestamp >= ?
+                """, (thread_id, timestamp))
+                deleted_count = cursor.rowcount
+
+                # 更新线程消息计数
+                if deleted_count > 0:
+                    cursor.execute("""
+                        UPDATE pdf_chat_threads
+                        SET message_count = message_count - ?, updated_at = ?
+                        WHERE id = ?
+                    """, (deleted_count, datetime.now().isoformat(), thread_id))
+
+                conn.commit()
+                return deleted_count
+        except Exception as e:
+            print(f"Error deleting PDF chat messages from: {e}")
+            return 0
 
     # ==================== Module A: 文档契约相关方法 ====================
 
@@ -1470,6 +1800,250 @@ class DatabaseService:
                 d['is_favorited'] = bool(d.get('is_favorited'))
                 return d
             return None
+
+    # ==================== LLM Provider 相关方法 ====================
+
+    def get_llm_providers(self) -> list[dict]:
+        """获取所有 LLM Provider"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM llm_providers
+                ORDER BY sort_order ASC, created_at DESC
+            """)
+            providers = []
+            for row in cursor.fetchall():
+                providers.append(self._row_to_provider(dict(row)))
+            return providers
+
+    def get_llm_provider(self, provider_id: str) -> Optional[dict]:
+        """获取单个 LLM Provider"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,))
+            row = cursor.fetchone()
+            if row:
+                return self._row_to_provider(dict(row))
+            return None
+
+    def add_llm_provider(self, provider_data: dict) -> bool:
+        """添加 LLM Provider"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO llm_providers (
+                        id, type, name, api_host, anthropic_api_host, api_key, api_version,
+                        models_json, enabled, is_built_in, capabilities_json,
+                        custom_headers_json, timeout, sort_order, logo, service_tier,
+                        auth_type, api_options_json, rate_limit, notes, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    provider_data['id'],
+                    provider_data['type'],
+                    provider_data['name'],
+                    provider_data.get('apiHost', ''),
+                    provider_data.get('anthropicApiHost'),
+                    provider_data.get('apiKey', ''),
+                    provider_data.get('apiVersion'),
+                    json.dumps(provider_data.get('models', []), ensure_ascii=False),
+                    1 if provider_data.get('enabled') else 0,
+                    1 if provider_data.get('isBuiltIn') else 0,
+                    json.dumps(provider_data.get('capabilities'), ensure_ascii=False) if provider_data.get('capabilities') else None,
+                    json.dumps(provider_data.get('customHeaders'), ensure_ascii=False) if provider_data.get('customHeaders') else None,
+                    provider_data.get('timeout'),
+                    provider_data.get('sortOrder'),
+                    provider_data.get('logo'),
+                    provider_data.get('serviceTier'),
+                    provider_data.get('authType', 'apiKey'),
+                    json.dumps(provider_data.get('apiOptions'), ensure_ascii=False) if provider_data.get('apiOptions') else None,
+                    provider_data.get('rateLimit'),
+                    provider_data.get('notes'),
+                    provider_data.get('createdAt', datetime.now().isoformat()),
+                    provider_data.get('updatedAt', datetime.now().isoformat())
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding LLM provider: {e}")
+            return False
+
+    def update_llm_provider(self, provider_id: str, update_data: dict) -> bool:
+        """更新 LLM Provider"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                sets = []
+                params = []
+
+                # 字段映射: camelCase -> snake_case
+                field_mapping = {
+                    'apiHost': 'api_host',
+                    'anthropicApiHost': 'anthropic_api_host',
+                    'apiKey': 'api_key',
+                    'apiVersion': 'api_version',
+                    'isBuiltIn': 'is_built_in',
+                    'customHeaders': 'custom_headers_json',
+                    'sortOrder': 'sort_order',
+                    'serviceTier': 'service_tier',
+                    'authType': 'auth_type',
+                    'apiOptions': 'api_options_json',
+                    'rateLimit': 'rate_limit',
+                    'updatedAt': 'updated_at',
+                    'createdAt': 'created_at',
+                }
+
+                for key, value in update_data.items():
+                    # 跳过不应该更新的字段（updatedAt 在最后统一设置）
+                    if key in ('id', 'createdAt', 'updatedAt'):
+                        continue
+
+                    # 字段名映射
+                    db_key = field_mapping.get(key, key)
+
+                    # JSON 字段序列化
+                    if key in ('models',):
+                        db_key = 'models_json'
+                        value = json.dumps(value, ensure_ascii=False)
+                    elif key in ('capabilities',):
+                        db_key = 'capabilities_json'
+                        value = json.dumps(value, ensure_ascii=False) if value else None
+                    elif key in ('customHeaders', 'apiOptions'):
+                        value = json.dumps(value, ensure_ascii=False) if value else None
+
+                    # 布尔字段转换
+                    if key in ('enabled', 'isBuiltIn'):
+                        value = 1 if value else 0
+
+                    sets.append(f"{db_key} = ?")
+                    params.append(value)
+
+                # 添加 updated_at
+                sets.append("updated_at = ?")
+                params.append(datetime.now().isoformat())
+
+                params.append(provider_id)
+                cursor.execute(f"UPDATE llm_providers SET {', '.join(sets)} WHERE id = ?", params)
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating LLM provider: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+
+    def delete_llm_provider(self, provider_id: str) -> bool:
+        """删除 LLM Provider"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM llm_providers WHERE id = ?", (provider_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error deleting LLM provider: {e}")
+            return False
+
+    def upsert_llm_provider(self, provider_data: dict) -> bool:
+        """创建或更新 LLM Provider"""
+        if self.get_llm_provider(provider_data['id']):
+            return self.update_llm_provider(provider_data['id'], provider_data)
+        else:
+            return self.add_llm_provider(provider_data)
+
+    def get_active_model(self) -> Optional[dict]:
+        """获取当前激活的模型"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM llm_active_model WHERE id = 1")
+            row = cursor.fetchone()
+            if row:
+                return {
+                    'providerId': row['provider_id'],
+                    'modelId': row['model_id'],
+                }
+            return None
+
+    def set_active_model(self, provider_id: str, model_id: str) -> bool:
+        """设置当前激活的模型"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT OR REPLACE INTO llm_active_model (id, provider_id, model_id, updated_at)
+                    VALUES (1, ?, ?, ?)
+                """, (provider_id, model_id, datetime.now().isoformat()))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error setting active model: {e}")
+            return False
+
+    def clear_active_model(self) -> bool:
+        """清除当前激活的模型"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM llm_active_model WHERE id = 1")
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error clearing active model: {e}")
+            return False
+
+    def _row_to_provider(self, row: dict) -> dict:
+        """将数据库行转换为 Provider 字典"""
+        provider = {
+            'id': row['id'],
+            'type': row['type'],
+            'name': row['name'],
+            'apiHost': row.get('api_host', ''),
+            'anthropicApiHost': row.get('anthropic_api_host'),
+            'apiKey': row.get('api_key', ''),
+            'apiVersion': row.get('api_version'),
+            'models': [],
+            'enabled': bool(row.get('enabled')),
+            'isBuiltIn': bool(row.get('is_built_in')),
+            'capabilities': None,
+            'customHeaders': None,
+            'timeout': row.get('timeout'),
+            'sortOrder': row.get('sort_order'),
+            'logo': row.get('logo'),
+            'serviceTier': row.get('service_tier'),
+            'authType': row.get('auth_type', 'apiKey'),
+            'apiOptions': None,
+            'rateLimit': row.get('rate_limit'),
+            'notes': row.get('notes'),
+            'createdAt': row.get('created_at'),
+            'updatedAt': row.get('updated_at'),
+        }
+
+        # 解析 JSON 字段
+        if row.get('models_json'):
+            try:
+                provider['models'] = json.loads(row['models_json'])
+            except json.JSONDecodeError:
+                pass
+        if row.get('capabilities_json'):
+            try:
+                provider['capabilities'] = json.loads(row['capabilities_json'])
+            except json.JSONDecodeError:
+                pass
+        if row.get('custom_headers_json'):
+            try:
+                provider['customHeaders'] = json.loads(row['custom_headers_json'])
+            except json.JSONDecodeError:
+                pass
+        if row.get('api_options_json'):
+            try:
+                provider['apiOptions'] = json.loads(row['api_options_json'])
+            except json.JSONDecodeError:
+                pass
+
+        return provider
 
 
 # 全局数据库实例

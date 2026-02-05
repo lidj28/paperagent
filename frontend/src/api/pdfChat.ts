@@ -53,10 +53,24 @@ export interface SelectionContext {
 }
 
 export interface ChatEvent {
-  type: 'chunk' | 'citations' | 'intent' | 'done' | 'error'
+  type: 'chunk' | 'citations' | 'intent' | 'done' | 'error' | 'tool_call' | 'tool_result'
   content?: string
   data?: unknown
   message_id?: string
+  tool?: string
+  args?: Record<string, unknown>
+  result?: string
+}
+
+// ==================== Thread Types ====================
+
+export interface ThreadInfo {
+  id: string
+  session_id: string
+  title?: string
+  message_count: number
+  created_at: string
+  updated_at?: string
 }
 
 // ==================== API Functions ====================
@@ -173,17 +187,55 @@ export function getPdfUrl(sessionId: string): string {
 }
 
 /**
+ * Provider configuration for tool calling
+ */
+export interface ProviderConfig {
+  providerType?: string
+  apiHost?: string
+  apiKey?: string
+  modelId?: string
+}
+
+/**
  * Stream chat with SSE - returns an async generator
+ * @param sessionId - The session ID
+ * @param message - The message to send
+ * @param selection - Optional selection context
+ * @param threadId - Optional thread ID
+ * @param signal - Optional AbortSignal for cancellation
+ * @param mcpMode - Optional MCP mode: 'off' | 'auto' | 'manual'
+ * @param mcpServers - Optional list of MCP server names (for manual mode)
+ * @param providerConfig - Optional provider configuration for tool calling
+ * @param systemPrompt - Optional system prompt override
  */
 export async function* streamChat(
   sessionId: string,
   message: string,
-  selection?: SelectionContext
+  selection?: SelectionContext,
+  threadId?: string,
+  signal?: AbortSignal,
+  mcpMode?: string,
+  mcpServers?: string[],
+  providerConfig?: ProviderConfig,
+  systemPrompt?: string,
 ): AsyncGenerator<ChatEvent> {
   const response = await fetch(`/api/pdf-chat/sessions/${sessionId}/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message, selection }),
+    body: JSON.stringify({
+      message,
+      selection,
+      thread_id: threadId,
+      mcp_mode: mcpMode,
+      mcp_servers: mcpServers,
+      // Provider config for tool calling
+      provider_type: providerConfig?.providerType,
+      api_host: providerConfig?.apiHost,
+      api_key: providerConfig?.apiKey,
+      model_id: providerConfig?.modelId,
+      system_prompt: systemPrompt,
+    }),
+    signal,
   })
 
   if (!response.ok) {
@@ -200,6 +252,11 @@ export async function* streamChat(
 
   try {
     while (true) {
+      // Check if aborted before reading
+      if (signal?.aborted) {
+        break
+      }
+
       const { done, value } = await reader.read()
       if (done) break
 
@@ -226,4 +283,121 @@ export async function* streamChat(
   } finally {
     reader.releaseLock()
   }
+}
+
+// ==================== Thread API Functions ====================
+
+/**
+ * List all threads for a session
+ */
+export async function getThreads(sessionId: string): Promise<{
+  success: boolean
+  threads: ThreadInfo[]
+}> {
+  const response = await api.get(`/pdf-chat/sessions/${sessionId}/threads`)
+  return response.data
+}
+
+/**
+ * Create a new thread
+ */
+export async function createThread(sessionId: string, title = '新对话'): Promise<{
+  success: boolean
+  thread: ThreadInfo
+}> {
+  const response = await api.post(`/pdf-chat/sessions/${sessionId}/threads`, { title })
+  return response.data
+}
+
+/**
+ * Get a single thread
+ */
+export async function getThread(threadId: string): Promise<{
+  success: boolean
+  thread: ThreadInfo
+}> {
+  const response = await api.get(`/pdf-chat/threads/${threadId}`)
+  return response.data
+}
+
+/**
+ * Rename a thread
+ */
+export async function renameThread(threadId: string, title: string): Promise<{
+  success: boolean
+  message: string
+}> {
+  const response = await api.patch(`/pdf-chat/threads/${threadId}`, { title })
+  return response.data
+}
+
+/**
+ * Delete a thread
+ */
+export async function deleteThread(threadId: string): Promise<{
+  success: boolean
+  message: string
+}> {
+  const response = await api.delete(`/pdf-chat/threads/${threadId}`)
+  return response.data
+}
+
+/**
+ * Get messages for a thread
+ */
+export async function getThreadMessages(threadId: string, limit = 50, offset = 0): Promise<{
+  success: boolean
+  messages: ChatMessage[]
+  total: number
+}> {
+  const response = await api.get(`/pdf-chat/threads/${threadId}/messages`, {
+    params: { limit, offset },
+  })
+  return response.data
+}
+
+/**
+ * Clear all messages in a thread
+ */
+export async function clearThreadMessages(threadId: string): Promise<{
+  success: boolean
+  message: string
+}> {
+  const response = await api.delete(`/pdf-chat/threads/${threadId}/messages`)
+  return response.data
+}
+
+/**
+ * Delete a single message
+ */
+export async function deleteMessage(messageId: string): Promise<{
+  success: boolean
+  message: string
+}> {
+  const response = await api.delete(`/pdf-chat/messages/${messageId}`)
+  return response.data
+}
+
+/**
+ * Delete messages starting from a specific message (inclusive)
+ */
+export async function deleteMessagesFrom(threadId: string, messageId: string): Promise<{
+  success: boolean
+  message: string
+}> {
+  const response = await api.post(`/pdf-chat/threads/${threadId}/messages/delete-from`, {
+    message_id: messageId,
+  })
+  return response.data
+}
+
+/**
+ * Update message blocks (tool call information)
+ */
+export async function updateMessageBlocks(messageId: string, blocks: unknown[]): Promise<{
+  success: boolean
+  message: string
+}> {
+  const response = await api.patch(`/pdf-chat/messages/${messageId}/blocks`, { blocks })
+  return response.data
 }

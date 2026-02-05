@@ -295,7 +295,14 @@ class PDFChatService:
         assistant_content = ""
         tool_calls = []
         async for event in self._generate_response_with_tools(
-            prompt, provider_id, model_id, provider_type, api_host, api_key, mcp_tools
+            prompt,
+            provider_id,
+            model_id,
+            provider_type,
+            api_host,
+            api_key,
+            mcp_tools,
+            mcp_mode,
         ):
             if event["type"] == "chunk":
                 assistant_content += event["content"]
@@ -931,6 +938,7 @@ class PDFChatService:
         api_host: Optional[str] = None,
         api_key: Optional[str] = None,
         mcp_tools: list[dict] = None,
+        mcp_mode: Optional[str] = None,
     ) -> AsyncGenerator[dict, None]:
         """生成 LLM 响应（支持工具调用）
 
@@ -977,7 +985,14 @@ class PDFChatService:
             yield {"type": "tool_result", "tool": "_system", "result": "当前模型不支持原生工具调用，已切换到 XML 工具模式"}
             # 使用 Prompt Tool Use 回退
             async for event in self._generate_response_with_prompt_tool_use(
-                prompt, provider_id, model_id, provider_type, api_host, api_key, mcp_tools
+                prompt,
+                provider_id,
+                model_id,
+                provider_type,
+                api_host,
+                api_key,
+                mcp_tools,
+                mcp_mode,
             ):
                 yield event
             return
@@ -1247,7 +1262,14 @@ class PDFChatService:
             # 尝试使用 Prompt Tool Use 回退
             try:
                 async for event in self._generate_response_with_prompt_tool_use(
-                    prompt, provider_id, model_id, provider_type, api_host, api_key, mcp_tools
+                    prompt,
+                    provider_id,
+                    model_id,
+                    provider_type,
+                    api_host,
+                    api_key,
+                    mcp_tools,
+                    mcp_mode,
                 ):
                     yield event
             except Exception as fallback_error:
@@ -1302,6 +1324,7 @@ class PDFChatService:
         api_host: Optional[str],
         api_key: Optional[str],
         mcp_tools: list[dict],
+        mcp_mode: Optional[str] = None,
         max_tool_rounds: int = 5,
     ) -> AsyncGenerator[dict, None]:
         """使用 Prompt Tool Use (XML格式) 生成带工具调用的响应
@@ -1334,11 +1357,11 @@ class PDFChatService:
 
         logger.info(f"[PDF Chat] 使用 Prompt Tool Use 模式: tools_count={len(mcp_tools)}")
 
-        # 生成工具提示
-        tools_prompt = format_tools_prompt(mcp_tools)
+        # 生成工具提示（对齐 Cherry Studio）
+        tools_prompt = format_tools_prompt(mcp_tools, user_system_prompt=prompt, mcp_mode=mcp_mode)
 
-        # 构建增强的 prompt
-        enhanced_prompt = f"{prompt}\n\n{tools_prompt}"
+        # 构建增强的 prompt（系统提示 + 用户指令）
+        enhanced_prompt = tools_prompt or prompt
 
         mcp_manager = get_mcp_manager()
 
