@@ -133,6 +133,8 @@ class ChatRequest(BaseModel):
     # MCP tools support
     mcp_mode: Optional[str] = Field(None, description="MCP工具模式: off/auto/manual")
     mcp_servers: Optional[list[str]] = Field(None, description="选中的MCP服务器列表（manual模式）")
+    # Regenerate support
+    regenerate: bool = Field(False, description="是否为重新生成（跳过创建用户消息）")
 
 
 class ChatResponse(BaseModel):

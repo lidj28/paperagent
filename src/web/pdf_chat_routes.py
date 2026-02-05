@@ -311,6 +311,7 @@ async def chat(session_id: str, request: ChatRequest):
                 thread_id=request.thread_id,
                 mcp_mode=request.mcp_mode,
                 mcp_servers=request.mcp_servers,
+                regenerate=request.regenerate,
             ):
                 # 格式化为SSE
                 data = json.dumps(chunk, ensure_ascii=False)

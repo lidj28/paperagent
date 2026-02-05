@@ -218,6 +218,7 @@ export interface ProviderConfig {
  * @param mcpServers - Optional list of MCP server names (for manual mode)
  * @param providerConfig - Optional provider configuration for tool calling
  * @param systemPrompt - Optional system prompt override
+ * @param regenerate - Whether this is a regenerate request (skip creating user message)
  */
 export async function* streamChat(
   sessionId: string,
@@ -229,6 +230,7 @@ export async function* streamChat(
   mcpServers?: string[],
   providerConfig?: ProviderConfig,
   systemPrompt?: string,
+  regenerate?: boolean,
 ): AsyncGenerator<ChatEvent> {
   const response = await fetch(`/api/pdf-chat/sessions/${sessionId}/chat`, {
     method: 'POST',
@@ -245,6 +247,7 @@ export async function* streamChat(
       api_key: providerConfig?.apiKey,
       model_id: providerConfig?.modelId,
       system_prompt: systemPrompt,
+      regenerate: regenerate || false,
     }),
     signal,
   })

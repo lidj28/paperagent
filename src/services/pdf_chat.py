@@ -236,6 +236,7 @@ class PDFChatService:
         thread_id: Optional[str] = None,
         mcp_mode: Optional[str] = None,
         mcp_servers: Optional[list[str]] = None,
+        regenerate: bool = False,
     ) -> AsyncGenerator[dict, None]:
         """执行问答（流式输出）
 
@@ -273,17 +274,18 @@ class PDFChatService:
         intent = await self._classify_intent(message, selection)
         yield {"type": "intent", "intent": intent.value}
 
-        # 保存用户消息
-        user_message = PDFChatMessage(
-            session_id=session_id,
-            role="user",
-            content=message,
-            selection=selection,
-            intent=intent,
-        )
-        user_msg_data = user_message.model_dump()
-        user_msg_data['thread_id'] = thread_id
-        self.db.add_pdf_chat_message(user_msg_data)
+        # 保存用户消息 (regenerate 时跳过，避免重复)
+        if not regenerate:
+            user_message = PDFChatMessage(
+                session_id=session_id,
+                role="user",
+                content=message,
+                selection=selection,
+                intent=intent,
+            )
+            user_msg_data = user_message.model_dump()
+            user_msg_data['thread_id'] = thread_id
+            self.db.add_pdf_chat_message(user_msg_data)
 
         # 加载索引
         index = await self._get_or_load_index(session_id, session_data)
@@ -1451,6 +1453,7 @@ class PDFChatService:
             extractor = StreamingTagExtractor()
             round_text = ""
             had_tool_calls = False
+            text_already_streamed = False  # 防止最终轮文本重复输出
 
             # 生成响应
             async for chunk in self._generate_response(
@@ -1465,6 +1468,7 @@ class PDFChatService:
                     # Stream pre-tool text immediately for better UX
                     if not had_tool_calls:
                         yield {"type": "chunk", "content": clean_text}
+                        text_already_streamed = True
                     round_text += clean_text
 
                 # 检查并处理完成的工具调用
@@ -1506,13 +1510,19 @@ class PDFChatService:
 
             # 如果本轮没有工具调用，直接返回文本
             if not had_tool_calls:
-                if round_text:
+                # 只在文本尚未流式输出时才在这里输出（防止重复）
+                if round_text and not text_already_streamed:
                     # Apply fallback cleanup (should rarely trigger with suppress_after_tool)
                     cleaned_text = self._strip_tool_result_leaks(round_text, pipeline.results_history)
                     if cleaned_text != round_text:
                         logger.warning(f"[PDF Chat] _strip_tool_result_leaks removed content (fallback cleanup triggered)")
                     if cleaned_text:
                         yield {"type": "chunk", "content": cleaned_text}
+                elif remaining and text_already_streamed:
+                    # 只输出 flush 出来的剩余文本（主体文本已流式输出）
+                    cleaned_remaining = self._strip_tool_result_leaks(remaining, pipeline.results_history)
+                    if cleaned_remaining:
+                        yield {"type": "chunk", "content": cleaned_remaining}
                 break
 
         logger.info(f"[PDF Chat] Prompt Tool Use 完成")

@@ -202,6 +202,7 @@ async def add_server(request: AddServerRequest):
     )
 
     manager.add_server(config)
+    manager.save_config()
     logger.info(f"Added MCP Server: {request.name}")
 
     return {"status": "added", "name": request.name}
@@ -241,6 +242,7 @@ async def update_server(name: str, request: UpdateServerRequest):
         if request.auto_start is not None:
             config.auto_start = request.auto_start
 
+    manager.save_config()
     logger.info(f"Updated MCP Server: {name}")
 
     return {"status": "updated", "name": name}
@@ -257,6 +259,7 @@ async def remove_server(name: str):
         raise HTTPException(status_code=404, detail=f"Server not found: {name}")
 
     await manager.remove_server(name)
+    manager.save_config()
     logger.info(f"Removed MCP Server: {name}")
 
     return {"status": "removed", "name": name}
@@ -449,6 +452,7 @@ async def disable_tool(name: str, tool_name: str):
             detail=f"Tool {tool_name} is already disabled or not found",
         )
 
+    manager.save_config()
     return {
         "success": True,
         "server": name,
@@ -474,6 +478,7 @@ async def enable_tool(name: str, tool_name: str):
             detail=f"Tool {tool_name} was not disabled",
         )
 
+    manager.save_config()
     return {
         "success": True,
         "server": name,
@@ -1212,6 +1217,7 @@ async def install_from_registry(entry_id: str, request: InstallFromRegistryReque
     )
 
     manager.add_server(config)
+    manager.save_config()
     logger.info(f"Installed MCP Server from registry: {entry_id} as {server_name}")
 
     return {

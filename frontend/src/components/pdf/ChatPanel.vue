@@ -727,6 +727,7 @@ async function handleRegenerate(originalAssistantMsgId: string) {
       mcpMode.value === 'manual' ? selectedMcpServers.value : undefined,
       providerConfig,
       systemPrompt.value || undefined,
+      true, // regenerate: skip creating duplicate user message
     )
 
     for await (const event of generator) {
