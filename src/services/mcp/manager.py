@@ -273,7 +273,7 @@ class MCPServerManager:
                     "enabled": config.enabled,
                     "auto_start": config.auto_start,
                     "timeout": config.timeout,
-                    "running": config.name in self._clients,
+                    "running": client is not None and client.is_connected,
                     "tools_count": tools_count,
                     **server_info,
                 }
@@ -295,6 +295,10 @@ class MCPServerManager:
         prefix = f"{MCP_PREFIX}{server_camel}{MCP_DELIMITER}"
         tools_count = len([t for t in self._tools if t.startswith(prefix)])
 
+        # Check actual connection state, not just presence in _clients
+        client = self._clients.get(server_name)
+        is_running = client is not None and client.is_connected
+
         return {
             "name": config.name,
             "description": config.description,
@@ -302,7 +306,7 @@ class MCPServerManager:
             "args": config.args,
             "enabled": config.enabled,
             "auto_start": config.auto_start,
-            "running": server_name in self._clients,
+            "running": is_running,
             "tools_count": tools_count,
         }
 
@@ -534,6 +538,7 @@ class MCPServerManager:
 
         遍历所有运行中的 MCP Server，收集其工具定义。
         不包括被禁用的工具。
+        如果检测到连接断开，会自动尝试重连。
 
         Returns:
             工具定义列表，每个元素包含:
@@ -545,7 +550,14 @@ class MCPServerManager:
         """
         tools = []
 
-        for server_name, client in self._clients.items():
+        # Copy the list to avoid modification during iteration
+        server_names = list(self._clients.keys())
+
+        for server_name in server_names:
+            client = self._clients.get(server_name)
+            if not client:
+                continue
+
             # 获取该 server 的禁用工具列表
             disabled = set(self.get_disabled_tools(server_name))
 
@@ -566,12 +578,61 @@ class MCPServerManager:
                         "input_schema": t.input_schema if hasattr(t, 'input_schema') else {},
                         "output_schema": t.output_schema if hasattr(t, 'output_schema') else None,
                     })
+            except MCPConnectionError as e:
+                # Connection lost - try to auto-reconnect
+                logger.warning(f"Connection lost to {server_name}, attempting auto-reconnect: {e}")
+                if await self._try_auto_reconnect(server_name):
+                    # Retry after reconnect
+                    client = self._clients.get(server_name)
+                    if client:
+                        try:
+                            mcp_tools = await client.list_tools()
+                            for t in mcp_tools:
+                                if t.name in disabled:
+                                    continue
+                                tools.append({
+                                    "server_id": server_name,
+                                    "server_name": server_name,
+                                    "name": t.name,
+                                    "description": t.description or "",
+                                    "input_schema": t.input_schema if hasattr(t, 'input_schema') else {},
+                                    "output_schema": t.output_schema if hasattr(t, 'output_schema') else None,
+                                })
+                        except Exception as retry_err:
+                            logger.error(f"Failed to get tools from {server_name} after reconnect: {retry_err}")
             except Exception as e:
                 logger.warning(f"Failed to get tools from {server_name}: {e}")
+                # Check if connection is now invalid
+                if not client.is_connected:
+                    logger.info(f"Client {server_name} marked as disconnected, will try reconnect on next access")
                 continue
 
         logger.debug(f"Collected {len(tools)} tools from {len(self._clients)} active servers")
         return tools
+
+    async def _try_auto_reconnect(self, server_name: str) -> bool:
+        """尝试自动重连 MCP Server
+
+        Args:
+            server_name: Server 名称
+
+        Returns:
+            True 如果重连成功，False 如果失败
+        """
+        try:
+            logger.info(f"Auto-reconnecting MCP Server: {server_name}")
+            await self.restart_server(server_name)
+            logger.info(f"Auto-reconnect successful: {server_name}")
+            return True
+        except Exception as e:
+            logger.error(f"Auto-reconnect failed for {server_name}: {e}")
+            # Remove from clients since it's dead
+            if server_name in self._clients:
+                try:
+                    await self._stop_server_internal(server_name)
+                except Exception:
+                    pass
+            return False
 
 
 # ============ 全局单例 ============

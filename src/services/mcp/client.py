@@ -370,12 +370,33 @@ class MCPClient:
             f"MCP Server {self.config.name} initialized: {server_name}"
         )
 
+    def _check_connection_error(self, e: Exception) -> bool:
+        """检查异常是否为连接错误，如果是则标记连接已断开"""
+        error_str = str(e).lower()
+        if any(kw in error_str for kw in ['closed', 'broken', 'eof', 'pipe', 'reset']):
+            self._initialized = False
+            self.add_log("error", f"Connection lost: {e}", "client")
+            logger.warning(f"MCP Server {self.config.name} connection lost: {e}")
+            return True
+        # Also check common exception types that indicate broken connections
+        if isinstance(e, (BrokenPipeError, ConnectionResetError, ConnectionError, EOFError)):
+            self._initialized = False
+            self.add_log("error", f"Connection lost: {e}", "client")
+            logger.warning(f"MCP Server {self.config.name} connection lost: {e}")
+            return True
+        return False
+
     async def list_tools(self) -> list[MCPToolDefinition]:
         """获取 Server 提供的工具列表"""
         if not self._initialized:
             raise MCPConnectionError("Not initialized")
 
-        result = await self._session.list_tools()
+        try:
+            result = await self._session.list_tools()
+        except Exception as e:
+            if self._check_connection_error(e):
+                raise MCPConnectionError(f"Connection lost: {e}")
+            raise
         tools = result.tools if hasattr(result, 'tools') else []
 
         return [MCPToolDefinition.from_sdk_tool(t) for t in tools]
@@ -389,6 +410,10 @@ class MCPClient:
             result = await self._session.call_tool(name, arguments)
         except asyncio.TimeoutError:
             raise MCPTimeoutError(f"Tool call {name} timed out")
+        except Exception as e:
+            if self._check_connection_error(e):
+                raise MCPConnectionError(f"Connection lost: {e}")
+            raise
 
         # 检查是否有错误
         if hasattr(result, 'isError') and result.isError:

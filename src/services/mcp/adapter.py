@@ -210,6 +210,45 @@ class MCPToolAdapter(Tool):
         except Exception as e:
             execution_time = time.time() - start_time
 
+            # Check if this is a connection error - try auto-reconnect
+            from src.services.mcp.client import MCPConnectionError
+            if isinstance(e, MCPConnectionError) or not self._client.is_connected:
+                logger.warning(
+                    f"MCP tool {self._server_name}/{self._original_name} "
+                    f"connection lost, attempting auto-reconnect..."
+                )
+                try:
+                    from src.services.mcp.manager import get_mcp_manager
+                    manager = get_mcp_manager()
+                    reconnected = await manager._try_auto_reconnect(self._server_name)
+                    if reconnected:
+                        # Update client reference to the new one
+                        new_client = manager._clients.get(self._server_name)
+                        if new_client:
+                            self._client = new_client
+                            # Retry the tool call
+                            logger.info(f"Retrying tool call after reconnect: {self._original_name}")
+                            retry_result = await task_manager.run_with_cancellation(
+                                self._client.call_tool(self._original_name, kwargs),
+                                task.token,
+                            )
+                            task.complete(retry_result)
+                            span.finish(SpanStatus.SUCCESS, retry_result)
+                            return ToolResult(
+                                success=True,
+                                data=retry_result,
+                                execution_time=time.time() - start_time,
+                                metadata={
+                                    "server": self._server_name,
+                                    "tool": self._original_name,
+                                    "span_id": span.id,
+                                    "task_id": task.id,
+                                    "reconnected": True,
+                                },
+                            )
+                except Exception as retry_err:
+                    logger.error(f"Auto-reconnect retry failed: {retry_err}")
+
             # 标记任务失败
             task.fail(str(e))
 
