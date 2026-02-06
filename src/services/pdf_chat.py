@@ -1229,7 +1229,38 @@ class PDFChatService:
 
                         # 使用统一 Pipeline 执行工具
                         result = await pipeline.execute_tool(tc.name, tc.arguments, call_id)
-                        result_str = result.result
+
+                        # 检查是否需要审批
+                        if result.pending_approval and result.approval_request_id:
+                            logger.info(f"[PDF Chat] 工具需要审批: {tc.name} (request_id={result.approval_request_id})")
+
+                            # 发送审批请求事件到前端
+                            yield {
+                                "type": "pending_approval",
+                                "tool": tc.name,
+                                "call_id": call_id,
+                                "request_id": result.approval_request_id,
+                                "args": tc.arguments,
+                            }
+
+                            # 等待审批结果
+                            from src.services.mcp.permissions import get_permission_manager
+                            permission_manager = get_permission_manager()
+                            approved = await permission_manager.wait_for_approval(
+                                result.approval_request_id, timeout=60
+                            )
+
+                            if approved:
+                                logger.info(f"[PDF Chat] 工具已批准，继续执行: {tc.name}")
+                                # 执行已批准的工具
+                                result = await pipeline.execute_approved_tool(tc.name, tc.arguments, call_id)
+                                result_str = result.result
+                            else:
+                                # 审批被拒绝或超时
+                                logger.info(f"[PDF Chat] 工具审批被拒绝或超时: {tc.name}")
+                                result_str = f"Tool {tc.name} was rejected or approval timed out"
+                        else:
+                            result_str = result.result
 
                         # 发送工具结果事件 (with matching call_id)
                         yield {
@@ -1237,6 +1268,7 @@ class PDFChatService:
                             "tool": tc.name,
                             "result": pipeline.truncate_result(result_str),
                             "call_id": call_id,
+                            "is_error": result.is_error,
                         }
 
                         tool_results.append({

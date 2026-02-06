@@ -11,6 +11,9 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional, TYPE_CHECKING
 
+from src.services.mcp.permissions import get_permission_manager, ToolPermission
+from src.services.mcp.naming import parse_mcp_tool_name, is_mcp_tool_name, to_camel_case
+
 if TYPE_CHECKING:
     from src.services.mcp.manager import MCPServerManager
     from src.services.mcp.hub.server import HubServer
@@ -33,15 +36,22 @@ class ToolCallResult:
     tool_name: str
     result: str
     is_error: bool = False
+    # 审批相关字段
+    pending_approval: bool = False
+    approval_request_id: Optional[str] = None
 
     def to_dict(self) -> dict:
         """Convert to dict for event emission"""
-        return {
+        d = {
             "call_id": self.call_id,
             "tool": self.tool_name,
             "result": self.result,
             "is_error": self.is_error,
         }
+        if self.pending_approval:
+            d["pending_approval"] = True
+            d["approval_request_id"] = self.approval_request_id
+        return d
 
 
 class ToolExecutionPipeline:
@@ -149,6 +159,48 @@ class ToolExecutionPipeline:
 
         logger.info(f"[ToolExecutionPipeline] Executing tool: {name} (call_id={call_id})")
 
+        # 解析工具名称获取 server_name 和 tool_name（用于权限检查）
+        server_name = None
+        tool_name = None
+        if is_mcp_tool_name(name):
+            try:
+                server_token, tool_token = parse_mcp_tool_name(name)
+                # 尝试还原原始服务器名称
+                server_name = self._resolve_server_name(server_token)
+                tool_name = tool_token
+            except ValueError:
+                pass
+
+        # 权限检查（仅对 MCP 工具）
+        if server_name and tool_name:
+            permission_manager = get_permission_manager()
+
+            # 检查是否被禁止
+            if permission_manager.is_denied(server_name, tool_name):
+                error_msg = f"Tool {server_name}/{tool_name} is denied by permission policy"
+                logger.warning(f"[ToolExecutionPipeline] {error_msg}")
+                return ToolCallResult(
+                    call_id=call_id,
+                    tool_name=name,
+                    result=f"Error: {error_msg}",
+                    is_error=True,
+                )
+
+            # 检查是否需要审批
+            if permission_manager.requires_approval(server_name, tool_name):
+                logger.info(f"[ToolExecutionPipeline] Tool requires approval: {server_name}/{tool_name}")
+                approval_request = await permission_manager.request_approval(
+                    server_name, tool_name, arguments
+                )
+                return ToolCallResult(
+                    call_id=call_id,
+                    tool_name=name,
+                    result=f"Tool {server_name}/{tool_name} requires approval before execution",
+                    is_error=False,
+                    pending_approval=True,
+                    approval_request_id=approval_request.id,
+                )
+
         try:
             # Route to appropriate handler
             if name in ("search", "exec"):
@@ -177,6 +229,67 @@ class ToolExecutionPipeline:
             logger.error(f"[ToolExecutionPipeline] Tool execution failed: {name}: {e}")
 
             # Track error in history
+            self._results_history.append((call_id, name, error_str))
+
+            return ToolCallResult(
+                call_id=call_id,
+                tool_name=name,
+                result=error_str,
+                is_error=True,
+            )
+
+    def _resolve_server_name(self, server_token: str) -> str:
+        """Resolve camelCase server token back to the configured server name."""
+        for server in self._manager.list_servers():
+            name = server.get("name", "")
+            if to_camel_case(name) == server_token:
+                return name
+        return server_token
+
+    async def execute_approved_tool(
+        self,
+        name: str,
+        arguments: dict,
+        call_id: Optional[str] = None,
+    ) -> ToolCallResult:
+        """Execute a tool that has been approved (skip permission check)
+
+        Args:
+            name: Tool name
+            arguments: Tool arguments
+            call_id: Optional call ID
+
+        Returns:
+            ToolCallResult with execution result or error
+        """
+        if call_id is None:
+            call_id = f"call_{uuid.uuid4().hex[:16]}"
+
+        logger.info(f"[ToolExecutionPipeline] Executing approved tool: {name} (call_id={call_id})")
+
+        try:
+            # Route to appropriate handler
+            if name in ("search", "exec"):
+                if self._hub is None:
+                    raise ValueError("Hub server not available for search/exec tools")
+                result = await self._hub.call_tool(name, arguments)
+                result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
+            else:
+                result = await self._manager.call_tool(name, arguments, call_id)
+                result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
+
+            self._results_history.append((call_id, name, result_str))
+
+            return ToolCallResult(
+                call_id=call_id,
+                tool_name=name,
+                result=result_str,
+                is_error=False,
+            )
+
+        except Exception as e:
+            error_str = f"Error: {str(e)}"
+            logger.error(f"[ToolExecutionPipeline] Approved tool execution failed: {name}: {e}")
             self._results_history.append((call_id, name, error_str))
 
             return ToolCallResult(

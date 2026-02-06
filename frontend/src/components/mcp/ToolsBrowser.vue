@@ -63,7 +63,7 @@ const filteredToolsCount = computed(() =>
 )
 
 const serverOptions = computed(() => {
-  const opts = [{ value: 'all', label: 'All Servers' }]
+  const opts = [{ value: 'all', label: '全部服务器' }]
   for (const server of allServersWithTools.value) {
     opts.push({ value: server.name, label: `${server.name} (${server.tools.length})` })
   }
@@ -86,9 +86,9 @@ function clearSearch() {
     <div class="browser-header">
       <h3>
         <span class="material-symbols-outlined">build</span>
-        AVAILABLE TOOLS
+        可用工具
       </h3>
-      <span class="tool-count">{{ filteredToolsCount }}/{{ totalTools }} tools</span>
+      <span class="tool-count">{{ filteredToolsCount }}/{{ totalTools }} 个工具</span>
     </div>
 
     <!-- Search Section -->
@@ -98,7 +98,7 @@ function clearSearch() {
         <input
           v-model="searchQuery"
           type="text"
-          placeholder="Search tools..."
+          placeholder="搜索工具..."
           class="search-input"
         />
         <button
@@ -118,10 +118,10 @@ function clearSearch() {
 
     <div v-if="serversWithTools.length === 0" class="empty-state">
       <span class="material-symbols-outlined">build_circle</span>
-      <p v-if="searchQuery || selectedServer !== 'all'">No tools match your search</p>
-      <p v-else>No tools available</p>
-      <p class="text-muted" v-if="!searchQuery && selectedServer === 'all'">Start a server to see its tools</p>
-      <button v-else class="btn-clear" @click="clearSearch">Clear filters</button>
+      <p v-if="searchQuery || selectedServer !== 'all'">没有匹配的工具</p>
+      <p v-else>没有可用工具</p>
+      <p class="text-muted" v-if="!searchQuery && selectedServer === 'all'">启动服务器以查看工具</p>
+      <button v-else class="btn-clear" @click="clearSearch">清除筛选</button>
     </div>
 
     <div v-else class="servers-list">

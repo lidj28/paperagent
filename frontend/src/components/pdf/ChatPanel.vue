@@ -32,6 +32,7 @@ import MessageEditor from '@/components/chat/message/MessageEditor.vue'
 import InputbarTools from '@/components/chat/InputbarTools.vue'
 import ExportDialog from '@/components/chat/ExportDialog.vue'
 import ThreadList from '@/components/pdf-chat/chat/ThreadList.vue'
+import ToolApprovalDialog from '@/components/mcp/ToolApprovalDialog.vue'
 import type { Message, ToolCallBlock } from '@/types/message'
 import { MessageBlockType } from '@/types/message'
 
@@ -82,6 +83,15 @@ const showExportDialog = ref(false)
 
 // Clear confirmation dialog state
 const showClearConfirm = ref(false)
+
+// Tool approval dialog state
+const pendingApproval = ref<{
+  requestId: string
+  toolName: string
+  serverName: string
+  arguments: Record<string, unknown>
+  callId: string
+} | null>(null)
 
 // Thread sidebar resize state
 const sidebarWidth = ref(240)
@@ -442,6 +452,39 @@ async function handleSend() {
             }
           }
           break
+        case 'pending_approval':
+          // Tool requires user approval before execution
+          if (event.request_id && event.tool) {
+            // Parse server name from tool name (format: mcp__{server}__{tool})
+            const toolParts = event.tool.match(/^mcp__(.+?)__(.+)$/)
+            const serverName = toolParts ? toolParts[1] : 'unknown'
+            const toolName = toolParts ? toolParts[2] : event.tool
+
+            // Update tool block status to 'pending_approval'
+            const currentMsg = messagesStore.getMessage(assistantMsgId)
+            if (currentMsg && event.call_id) {
+              const matchingBlock = currentMsg.blocks.find(
+                b => b.type === MessageBlockType.TOOL_CALL && ((b as ToolCallBlock).toolCallId === event.call_id || b.id === event.call_id)
+              ) as ToolCallBlock | undefined
+              if (matchingBlock) {
+                messagesStore.applyBlockOperation({
+                  type: 'update',
+                  blockId: matchingBlock.id,
+                  updates: { status: 'pending_approval' } as Partial<ToolCallBlock>,
+                })
+              }
+            }
+
+            // Show approval dialog
+            pendingApproval.value = {
+              requestId: event.request_id,
+              toolName: toolName,
+              serverName: serverName,
+              arguments: event.args || {},
+              callId: event.call_id,
+            }
+          }
+          break
         case 'done': {
           const newMessageId = event.message_id
           if (newMessageId && newMessageId !== assistantMsgId) {
@@ -659,6 +702,22 @@ async function handleClearMessages() {
 async function confirmClearMessages() {
   showClearConfirm.value = false
   await handleClearMessages()
+}
+
+// Tool approval handlers
+function handleApprovalApproved() {
+  console.log('[ChatPanel] Tool approval approved')
+  pendingApproval.value = null
+}
+
+function handleApprovalRejected(reason?: string) {
+  console.log('[ChatPanel] Tool approval rejected:', reason)
+  pendingApproval.value = null
+}
+
+function handleApprovalExpired() {
+  console.log('[ChatPanel] Tool approval expired')
+  pendingApproval.value = null
 }
 
 // Retry from user message - finds the next assistant message and regenerates it
@@ -1193,6 +1252,24 @@ async function handleDeleteMessage(messageId: string) {
               <button class="btn-confirm" @click="confirmClearMessages">清空</button>
             </div>
           </div>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- Tool Approval Dialog -->
+    <Teleport to="body">
+      <Transition name="fade">
+        <div v-if="pendingApproval" class="approval-overlay">
+          <ToolApprovalDialog
+            :request-id="pendingApproval.requestId"
+            :tool-name="pendingApproval.toolName"
+            :server-name="pendingApproval.serverName"
+            :arguments="pendingApproval.arguments"
+            :timeout="60"
+            @approved="handleApprovalApproved"
+            @rejected="handleApprovalRejected"
+            @expired="handleApprovalExpired"
+          />
         </div>
       </Transition>
     </Teleport>
@@ -1885,5 +1962,16 @@ async function handleDeleteMessage(messageId: string) {
 <style>
 [data-theme="light"] .dialog-overlay {
   background: transparent !important;
+}
+
+/* Tool Approval Overlay */
+.approval-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 10002;
 }
 </style>

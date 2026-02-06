@@ -9,14 +9,19 @@
 """
 
 import asyncio
+import json
 import logging
 import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+# 默认配置文件路径
+DEFAULT_PERMISSIONS_FILE = Path("data/mcp_permissions.json")
 
 
 class ToolPermission(Enum):
@@ -153,7 +158,7 @@ class MCPPermissionManager:
     # 已处理请求保留时间（秒）
     RESOLVED_REQUEST_TTL = 600
 
-    def __init__(self):
+    def __init__(self, config_path: Optional[Path] = None):
         # 权限配置: {server_name: {tool_name: ToolPermission}}
         self._permissions: dict[str, dict[str, ToolPermission]] = {}
         # 全局默认权限
@@ -164,6 +169,10 @@ class MCPPermissionManager:
         self._last_cleanup = time.time()
         # 审批回调（用于通知前端）
         self._on_approval_request: Optional[Callable[[ToolApprovalRequest], None]] = None
+        # 配置文件路径
+        self._config_path = config_path or DEFAULT_PERMISSIONS_FILE
+        # 自动加载配置
+        self._load_from_file()
 
     def set_default_permission(self, permission: ToolPermission) -> None:
         """设置全局默认权限"""
@@ -182,6 +191,8 @@ class MCPPermissionManager:
 
         self._permissions[server_name][tool_name] = permission
         logger.info(f"Permission for {server_name}/{tool_name} set to: {permission.value}")
+        # 自动保存配置
+        self._save_to_file()
 
     def get_tool_permission(self, server_name: str, tool_name: str) -> ToolPermission:
         """获取工具的权限"""
@@ -197,6 +208,8 @@ class MCPPermissionManager:
             del self._permissions[server_name][tool_name]
             if not self._permissions[server_name]:
                 del self._permissions[server_name]
+            # 自动保存配置
+            self._save_to_file()
             return True
         return False
 
@@ -368,9 +381,47 @@ class MCPPermissionManager:
                 for tool, perm_str in tools.items():
                     try:
                         perm = ToolPermission(perm_str)
-                        self.set_tool_permission(server, tool, perm)
+                        # 直接设置，不触发自动保存
+                        if server not in self._permissions:
+                            self._permissions[server] = {}
+                        self._permissions[server][tool] = perm
                     except ValueError:
                         pass
+
+    def _load_from_file(self) -> None:
+        """从文件加载权限配置"""
+        if not self._config_path.exists():
+            logger.debug(f"Permissions config file not found: {self._config_path}")
+            return
+
+        try:
+            with open(self._config_path, "r", encoding="utf-8") as f:
+                config = json.load(f)
+            self.load_permissions_config(config)
+            logger.info(f"Loaded permissions config from {self._config_path}")
+        except Exception as e:
+            logger.warning(f"Failed to load permissions config: {e}")
+
+    def _save_to_file(self) -> None:
+        """保存权限配置到文件"""
+        try:
+            # 确保目录存在
+            self._config_path.parent.mkdir(parents=True, exist_ok=True)
+
+            config = {
+                "default_permission": self._default_permission.value,
+                "server_permissions": {
+                    server: {tool: perm.value for tool, perm in tools.items()}
+                    for server, tools in self._permissions.items()
+                },
+            }
+
+            with open(self._config_path, "w", encoding="utf-8") as f:
+                json.dump(config, f, indent=2, ensure_ascii=False)
+
+            logger.debug(f"Saved permissions config to {self._config_path}")
+        except Exception as e:
+            logger.warning(f"Failed to save permissions config: {e}")
 
     async def _cleanup_if_needed(self) -> None:
         """清理已处理的旧请求（如果需要）"""
