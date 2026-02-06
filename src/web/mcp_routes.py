@@ -21,7 +21,7 @@ from src.services.mcp.permissions import (
 )
 from src.services.mcp.registry import get_mcp_registry
 from src.services.mcp.telemetry import get_mcp_telemetry, SpanStatus
-from src.services.mcp.naming import parse_mcp_tool_name, is_mcp_tool_name
+from src.services.mcp.naming import parse_mcp_tool_name, is_mcp_tool_name, to_camel_case
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ class AddServerRequest(BaseModel):
     url: str = ""
     headers: dict[str, str] = {}
     enabled: bool = True
-    timeout: int = 30000
+    timeout: int = 30
     auto_start: bool = False
 
 
@@ -146,6 +146,49 @@ async def _ensure_mcp_initialized() -> None:
         await manager.initialize()
 
 
+def _timeout_ms_to_seconds(timeout_ms: Optional[int]) -> Optional[int]:
+    if timeout_ms is None:
+        return None
+    return int(timeout_ms / 1000)
+
+
+def _timeout_seconds_to_ms(timeout_seconds: Optional[int]) -> Optional[int]:
+    if timeout_seconds is None:
+        return None
+    return int(timeout_seconds * 1000)
+
+
+def _serialize_server(
+    manager,
+    server: dict,
+    *,
+    include_tools: bool = False,
+) -> dict:
+    data = dict(server)
+    if "timeout" in data and data["timeout"] is not None:
+        data["timeout"] = _timeout_ms_to_seconds(data["timeout"])
+
+    if include_tools:
+        if data.get("running"):
+            try:
+                data["tools"] = manager.get_tools_for_server(data["name"])
+            except Exception:
+                data["tools"] = []
+        else:
+            data["tools"] = []
+
+    return data
+
+
+def _resolve_server_name(server_token: str, manager) -> str:
+    """Resolve camelCase server token back to the configured server name."""
+    for server in manager.list_servers():
+        name = server.get("name", "")
+        if to_camel_case(name) == server_token:
+            return name
+    return server_token
+
+
 # ==================== Server 管理 ====================
 
 
@@ -154,8 +197,12 @@ async def list_servers():
     """列出所有 MCP Server 配置及状态"""
     await _ensure_mcp_initialized()
     manager = get_mcp_manager()
+    servers = [
+        _serialize_server(manager, server, include_tools=True)
+        for server in manager.list_servers()
+    ]
     return {
-        "servers": manager.list_servers(),
+        "servers": servers,
         "initialized": manager.is_initialized,
     }
 
@@ -170,7 +217,7 @@ async def get_server(name: str):
     if not status:
         raise HTTPException(status_code=404, detail=f"Server not found: {name}")
 
-    return status
+    return _serialize_server(manager, status, include_tools=True)
 
 
 @router.post("/servers")
@@ -197,7 +244,7 @@ async def add_server(request: AddServerRequest):
         url=request.url,
         headers=request.headers,
         enabled=request.enabled,
-        timeout=request.timeout,
+        timeout=_timeout_seconds_to_ms(request.timeout),
         auto_start=request.auto_start,
     )
 
@@ -238,7 +285,7 @@ async def update_server(name: str, request: UpdateServerRequest):
         if request.enabled is not None:
             config.enabled = request.enabled
         if request.timeout is not None:
-            config.timeout = request.timeout
+            config.timeout = _timeout_seconds_to_ms(request.timeout)
         if request.auto_start is not None:
             config.auto_start = request.auto_start
 
@@ -374,30 +421,34 @@ async def call_tool(tool_name: str, request: CallToolRequest):
     permission_manager = get_permission_manager()
 
     # 解析 server_name 和 tool_name 用于权限检查
-    server_name = None
-    original_tool_name = None
+    server_token = None
+    tool_token = None
     if is_mcp_tool_name(tool_name):
         try:
-            server_name, original_tool_name = parse_mcp_tool_name(tool_name)
+            server_token, tool_token = parse_mcp_tool_name(tool_name)
         except ValueError:
             pass
 
     # 权限检查
-    if server_name and original_tool_name:
-        if permission_manager.is_denied(server_name, original_tool_name):
+    resolved_server_name = None
+    if server_token and tool_token:
+        resolved_server_name = _resolve_server_name(server_token, manager)
+
+    if resolved_server_name and tool_token:
+        if permission_manager.is_denied(resolved_server_name, tool_token):
             raise HTTPException(
                 status_code=403,
                 detail={
                     "message": f"Tool {tool_name} is denied by permission policy",
-                    "server": server_name,
-                    "tool": original_tool_name,
+                    "server": resolved_server_name,
+                    "tool": tool_token,
                     "permission": "deny",
                 },
             )
 
-        if permission_manager.requires_approval(server_name, original_tool_name):
+        if permission_manager.requires_approval(resolved_server_name, tool_token):
             approval = await permission_manager.request_approval(
-                server_name, original_tool_name, request.arguments
+                resolved_server_name, tool_token, request.arguments
             )
             return {
                 "status": "pending_approval",
@@ -514,7 +565,11 @@ async def reload_config():
         await manager.shutdown()
         # 重新初始化
         await manager.initialize()
-        return {"status": "reloaded", "servers": manager.list_servers()}
+        servers = [
+            _serialize_server(manager, server, include_tools=True)
+            for server in manager.list_servers()
+        ]
+        return {"status": "reloaded", "servers": servers}
     except Exception as e:
         logger.error(f"Failed to reload MCP config: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -818,7 +873,14 @@ async def cancel_all_tasks(request: CancelTaskRequest):
 async def get_permissions_config():
     """获取所有工具权限配置"""
     permission_manager = get_permission_manager()
-    return permission_manager.get_permissions_config()
+    config = permission_manager.get_permissions_config()
+    default_permission = config.get("default_permission", config.get("default"))
+    server_permissions = config.get("server_permissions", config.get("servers", {}))
+    return {
+        "default_permission": default_permission,
+        "server_permissions": server_permissions,
+        "permissions": server_permissions,
+    }
 
 
 @router.get("/permissions/{server_name}/{tool_name}")

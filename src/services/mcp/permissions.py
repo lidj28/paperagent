@@ -340,24 +340,31 @@ class MCPPermissionManager:
 
     def get_permissions_config(self) -> dict:
         """获取所有权限配置"""
+        server_permissions = {
+            server: {tool: perm.value for tool, perm in tools.items()}
+            for server, tools in self._permissions.items()
+        }
+        default_permission = self._default_permission.value
         return {
-            "default": self._default_permission.value,
-            "servers": {
-                server: {tool: perm.value for tool, perm in tools.items()}
-                for server, tools in self._permissions.items()
-            },
+            "default_permission": default_permission,
+            "server_permissions": server_permissions,
+            # Backwards compatibility
+            "default": default_permission,
+            "servers": server_permissions,
         }
 
     def load_permissions_config(self, config: dict) -> None:
         """加载权限配置"""
-        if "default" in config:
+        default_value = config.get("default_permission", config.get("default"))
+        if default_value is not None:
             try:
-                self._default_permission = ToolPermission(config["default"])
+                self._default_permission = ToolPermission(default_value)
             except ValueError:
                 pass
 
-        if "servers" in config:
-            for server, tools in config["servers"].items():
+        servers_value = config.get("server_permissions", config.get("servers"))
+        if servers_value:
+            for server, tools in servers_value.items():
                 for tool, perm_str in tools.items():
                     try:
                         perm = ToolPermission(perm_str)

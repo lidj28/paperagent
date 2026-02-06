@@ -262,22 +262,25 @@ class MCPServerManager:
                     "capabilities": client.capabilities,
                 }
 
-            result.append(
-                {
-                    "name": config.name,
-                    "description": config.description,
-                    "command": config.command,
-                    "args": config.args,
-                    "env": config.env,
-                    "transport": config.transport,
-                    "enabled": config.enabled,
-                    "auto_start": config.auto_start,
-                    "timeout": config.timeout,
-                    "running": client is not None and client.is_connected,
-                    "tools_count": tools_count,
-                    **server_info,
-                }
-            )
+            server_data = {
+                "name": config.name,
+                "description": config.description,
+                "env": config.env,
+                "transport": config.transport,
+                "enabled": config.enabled,
+                "auto_start": config.auto_start,
+                "timeout": config.timeout,
+                "running": client is not None and client.is_connected,
+                "tools_count": tools_count,
+            }
+            if config.transport == "stdio":
+                server_data["command"] = config.command
+                server_data["args"] = config.args
+            else:
+                server_data["url"] = config.url
+                server_data["headers"] = config.headers
+
+            result.append({**server_data, **server_info})
 
         return result
 
@@ -299,16 +302,26 @@ class MCPServerManager:
         client = self._clients.get(server_name)
         is_running = client is not None and client.is_connected
 
-        return {
+        status = {
             "name": config.name,
             "description": config.description,
-            "command": config.command,
-            "args": config.args,
+            "env": config.env,
+            "transport": config.transport,
             "enabled": config.enabled,
             "auto_start": config.auto_start,
+            "timeout": config.timeout,
             "running": is_running,
             "tools_count": tools_count,
         }
+
+        if config.transport == "stdio":
+            status["command"] = config.command
+            status["args"] = config.args
+        else:
+            status["url"] = config.url
+            status["headers"] = config.headers
+
+        return status
 
     def get_tools(self) -> list[dict]:
         """获取所有 MCP 工具信息（不包括禁用的工具）"""

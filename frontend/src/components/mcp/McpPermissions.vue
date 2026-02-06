@@ -12,6 +12,7 @@ const toast = useToast()
 // State
 const loading = ref(true)
 const permissions = ref<Record<string, Record<string, string>>>({})
+const defaultPermission = ref<mcpApi.ToolPermission>('ask')
 const tools = ref<mcpApi.MCPTool[]>([])
 const servers = ref<mcpApi.MCPServer[]>([])
 
@@ -57,7 +58,7 @@ const serverOptions = computed(() => {
 
 // Get permission for a tool
 function getPermission(serverName: string, toolName: string): string {
-  return permissions.value[serverName]?.[toolName] || 'ask'
+  return permissions.value[serverName]?.[toolName] || defaultPermission.value
 }
 
 // Load data
@@ -70,7 +71,20 @@ async function loadData() {
       mcpApi.listServers(),
     ])
 
-    permissions.value = permResult.permissions || {}
+    const permConfig = permResult as mcpApi.PermissionsConfig & {
+      permissions?: Record<string, Record<string, string>>
+      default?: mcpApi.ToolPermission
+      servers?: Record<string, Record<string, string>>
+    }
+    permissions.value =
+      permConfig.server_permissions ||
+      permConfig.permissions ||
+      permConfig.servers ||
+      {}
+    defaultPermission.value =
+      permConfig.default_permission ||
+      permConfig.default ||
+      'ask'
     tools.value = toolsResult.tools
     servers.value = serversResult.servers
   } catch (e) {
