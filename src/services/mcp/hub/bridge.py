@@ -10,7 +10,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from .types import HubTool
-from ..naming import generate_mcp_tool_name
+from ..naming import generate_mcp_tool_name, to_camel_case
 from ..permissions import get_permission_manager
 
 if TYPE_CHECKING:
@@ -107,14 +107,16 @@ class HubToolBridge:
 
         server_name, tool_name = mapping
 
-        # 权限检查
+        # 权限检查（使用 camelCase 名称匹配配置）
         permission_manager = get_permission_manager()
-        if permission_manager.is_denied(server_name, tool_name):
+        tool_name_camel = to_camel_case(tool_name)
+
+        if permission_manager.is_denied(server_name, tool_name_camel):
             raise PermissionError(
                 f"Tool {server_name}/{tool_name} is denied by permission policy"
             )
 
-        if permission_manager.requires_approval(server_name, tool_name):
+        if permission_manager.requires_approval(server_name, tool_name_camel):
             # 需要审批 - 创建审批请求并等待
             logger.info(f"[Hub Bridge] Tool requires approval: {server_name}/{tool_name}")
 
@@ -124,7 +126,7 @@ class HubToolBridge:
 
             # 创建审批请求
             approval_request = await permission_manager.request_approval(
-                server_name, tool_name, params
+                server_name, tool_name_camel, params
             )
 
             # 通知调用方（发送 SSE 事件）
@@ -133,7 +135,7 @@ class HubToolBridge:
                     self._approval_callback(
                         approval_request.id,
                         server_name,
-                        tool_name,
+                        tool_name_camel,
                         params
                     )
                 except Exception as e:
