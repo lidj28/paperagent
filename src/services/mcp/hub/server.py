@@ -18,7 +18,7 @@ from .types import HubTool, SearchResult, ExecOutput
 from .generator import generate_tool_function
 from .search import search_tools
 from .runtime import HubRuntime, ProgressCallback, ProgressEvent
-from .bridge import HubToolBridge
+from .bridge import HubToolBridge, ApprovalRequestCallback
 from ..cancellation import CancellationToken
 
 if TYPE_CHECKING:
@@ -61,6 +61,21 @@ class HubServer:
         # 工具缓存
         self._tools_cache: Optional[list[HubTool]] = None
         self._cache_time: float = 0
+
+    def set_approval_callback(
+        self,
+        callback: Optional["ApprovalRequestCallback"],
+        timeout: float = 60
+    ) -> None:
+        """设置审批请求回调
+
+        当 Hub 工具调用需要审批时，此回调会被调用。
+
+        Args:
+            callback: 回调函数 (request_id, server_name, tool_name, arguments) -> None
+            timeout: 审批等待超时时间（秒）
+        """
+        self._bridge.set_approval_callback(callback, timeout)
 
     def get_hub_tools_schema(self) -> list[dict]:
         """返回 Hub 的两个工具定义（Claude API 格式）

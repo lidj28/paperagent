@@ -2,10 +2,12 @@
 
 桥接 Hub Runtime 的工具调用到 MCP Manager。
 维护函数名 → (server_name, tool_name) 的映射。
+支持权限审批流程。
 """
 
 import logging
-from typing import TYPE_CHECKING, Any, Optional
+import uuid
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from .types import HubTool
 from ..naming import generate_mcp_tool_name
@@ -16,13 +18,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# 审批请求回调类型：(request_id, server_name, tool_name, arguments) -> None
+ApprovalRequestCallback = Callable[[str, str, str, dict], None]
+
 
 class HubToolBridge:
     """Hub 工具调用桥接器
 
     将 Hub Runtime 中的 JavaScript 函数调用
     映射到实际的 MCP 工具调用。
+    支持权限审批流程。
     """
+
+    # 默认审批等待超时（秒）
+    DEFAULT_APPROVAL_TIMEOUT = 60
 
     def __init__(self, manager: "MCPServerManager"):
         """初始化桥接器
@@ -33,6 +42,27 @@ class HubToolBridge:
         self._manager = manager
         # 函数名 → (server_name, tool_name) 映射
         self._tool_map: dict[str, tuple[str, str]] = {}
+        # 审批请求回调
+        self._approval_callback: Optional[ApprovalRequestCallback] = None
+        # 审批超时
+        self._approval_timeout: float = self.DEFAULT_APPROVAL_TIMEOUT
+
+    def set_approval_callback(
+        self,
+        callback: Optional[ApprovalRequestCallback],
+        timeout: float = DEFAULT_APPROVAL_TIMEOUT
+    ) -> None:
+        """设置审批请求回调
+
+        当工具需要审批时，此回调会被调用，允许调用方发送 SSE 事件通知前端。
+
+        Args:
+            callback: 回调函数 (request_id, server_name, tool_name, arguments) -> None
+            timeout: 审批等待超时时间（秒）
+        """
+        self._approval_callback = callback
+        self._approval_timeout = timeout
+        logger.debug(f"[Hub Bridge] Approval callback set, timeout={timeout}s")
 
     def sync_tool_map(self, tools: list[HubTool]) -> None:
         """同步工具映射
@@ -63,7 +93,7 @@ class HubToolBridge:
 
         Raises:
             ValueError: 未知的函数名
-            PermissionError: 权限被拒绝或需要审批
+            PermissionError: 权限被拒绝
             Exception: 工具执行错误
         """
         # 查找映射
@@ -85,11 +115,50 @@ class HubToolBridge:
             )
 
         if permission_manager.requires_approval(server_name, tool_name):
-            # Hub 模式下需要审批的工具无法自动执行
-            raise PermissionError(
-                f"Tool {server_name}/{tool_name} requires user approval. "
-                "Please use the API directly or change permission to 'auto'."
+            # 需要审批 - 创建审批请求并等待
+            logger.info(f"[Hub Bridge] Tool requires approval: {server_name}/{tool_name}")
+
+            # 生成调用 ID（如果没有）
+            if not call_id:
+                call_id = f"hub_{uuid.uuid4().hex[:16]}"
+
+            # 创建审批请求
+            approval_request = await permission_manager.request_approval(
+                server_name, tool_name, params
             )
+
+            # 通知调用方（发送 SSE 事件）
+            if self._approval_callback:
+                try:
+                    self._approval_callback(
+                        approval_request.id,
+                        server_name,
+                        tool_name,
+                        params
+                    )
+                except Exception as e:
+                    logger.error(f"[Hub Bridge] Approval callback error: {e}")
+
+            # 等待审批结果
+            logger.info(f"[Hub Bridge] Waiting for approval: {approval_request.id} (timeout={self._approval_timeout}s)")
+            approved = await permission_manager.wait_for_approval(
+                approval_request.id,
+                timeout=self._approval_timeout
+            )
+
+            if not approved:
+                # 审批被拒绝或超时
+                request = permission_manager.get_request(approval_request.id)
+                if request and request.reject_reason:
+                    raise PermissionError(
+                        f"Tool {server_name}/{tool_name} was rejected: {request.reject_reason}"
+                    )
+                else:
+                    raise PermissionError(
+                        f"Tool {server_name}/{tool_name} approval timed out or was rejected"
+                    )
+
+            logger.info(f"[Hub Bridge] Tool approved, continuing execution: {server_name}/{tool_name}")
 
         logger.info(
             f"[Hub Bridge] Calling tool: {function_name} -> "
@@ -133,4 +202,4 @@ class HubToolBridge:
             logger.error(f"[Hub Bridge] Failed to refresh tool map: {e}")
 
 
-__all__ = ["HubToolBridge"]
+__all__ = ["HubToolBridge", "ApprovalRequestCallback"]

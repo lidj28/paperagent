@@ -1003,7 +1003,7 @@ class PDFChatService:
         tools_supported = self._check_provider_tools_support(provider_type, api_host)
         if not tools_supported:
             logger.warning(f"[PDF Chat] 提供商不支持原生工具调用，使用 Prompt Tool Use: provider={provider_type}, host={api_host}")
-            yield {"type": "tool_result", "tool": "_system", "result": "当前模型不支持原生工具调用，已切换到 XML 工具模式"}
+            yield {"type": "notice", "content": "当前模型不支持原生工具调用，已切换到 XML 工具模式"}
             # 使用 Prompt Tool Use 回退
             async for event in self._generate_response_with_prompt_tool_use(
                 prompt,
@@ -1140,6 +1140,21 @@ class PDFChatService:
             max_depth=max_tool_rounds,
         )
 
+        # 设置 Hub 审批回调（用于 Auto 模式下的工具审批）
+        hub_approval_queue: asyncio.Queue = asyncio.Queue()
+        if hub_server:
+            def on_hub_approval_needed(request_id: str, server_name: str, tool_name: str, args: dict):
+                """Hub 工具需要审批时的回调"""
+                logger.info(f"[PDF Chat] Hub approval needed: {server_name}/{tool_name} (request_id={request_id})")
+                hub_approval_queue.put_nowait({
+                    "type": "pending_approval",
+                    "tool": f"mcp__{server_name}__{tool_name}",
+                    "call_id": f"hub_{request_id[:16]}",
+                    "request_id": request_id,
+                    "args": args,
+                })
+            hub_server.set_approval_callback(on_hub_approval_needed, timeout=60)
+
         adapter = None
         effective_provider_type = provider_type
         model_lower = (model_id or "").lower()
@@ -1227,10 +1242,28 @@ class PDFChatService:
                             "call_id": call_id,
                         }
 
-                        # 使用统一 Pipeline 执行工具
-                        result = await pipeline.execute_tool(tc.name, tc.arguments, call_id)
+                        # 使用统一 Pipeline 执行工具（带 Hub 审批事件轮询）
+                        is_hub_tool = tc.name in ("search", "exec")
+                        if is_hub_tool and hub_server:
+                            # Hub 工具需要轮询审批队列
+                            exec_task = asyncio.create_task(
+                                pipeline.execute_tool(tc.name, tc.arguments, call_id)
+                            )
+                            while not exec_task.done():
+                                # 检查队列中的审批事件
+                                try:
+                                    approval_event = hub_approval_queue.get_nowait()
+                                    logger.info(f"[PDF Chat] Yielding Hub approval event: {approval_event}")
+                                    yield approval_event
+                                except asyncio.QueueEmpty:
+                                    pass
+                                # 短暂等待让任务继续执行
+                                await asyncio.sleep(0.1)
+                            result = await exec_task
+                        else:
+                            result = await pipeline.execute_tool(tc.name, tc.arguments, call_id)
 
-                        # 检查是否需要审批
+                        # 检查是否需要审批（Manual 模式的工具）
                         if result.pending_approval and result.approval_request_id:
                             logger.info(f"[PDF Chat] 工具需要审批: {tc.name} (request_id={result.approval_request_id})")
 
@@ -1263,13 +1296,15 @@ class PDFChatService:
                             result_str = result.result
 
                         # 发送工具结果事件 (with matching call_id)
-                        yield {
+                        tool_result_event = {
                             "type": "tool_result",
                             "tool": tc.name,
                             "result": pipeline.truncate_result(result_str),
                             "call_id": call_id,
                             "is_error": result.is_error,
                         }
+                        logger.info(f"[PDF Chat] Yielding tool_result event: call_id={call_id}, tool={tc.name}")
+                        yield tool_result_event
 
                         tool_results.append({
                             "id": tc.id,
@@ -1329,7 +1364,7 @@ class PDFChatService:
             import traceback
             logger.error(f"[PDF Chat] 适配器工具调用失败（尝试 Prompt Tool Use 回退）: {e}\n{traceback.format_exc()}")
             # 通知前端发生了回退
-            yield {"type": "tool_result", "tool": "_system", "result": f"原生工具调用失败，尝试 XML 工具模式: {str(e)[:100]}"}
+            yield {"type": "notice", "content": f"原生工具调用失败，尝试 XML 工具模式: {str(e)[:100]}"}
             # 尝试使用 Prompt Tool Use 回退
             try:
                 async for event in self._generate_response_with_prompt_tool_use(
@@ -1345,7 +1380,7 @@ class PDFChatService:
                     yield event
             except Exception as fallback_error:
                 logger.error(f"[PDF Chat] Prompt Tool Use 也失败，回退到无工具模式: {fallback_error}")
-                yield {"type": "tool_result", "tool": "_system", "result": f"工具调用完全失败，回退到普通对话: {str(fallback_error)[:100]}"}
+                yield {"type": "notice", "content": f"工具调用完全失败，回退到普通对话: {str(fallback_error)[:100]}"}
                 async for chunk in self._generate_response(
                     prompt, None, model_id, provider_type, api_host, api_key
                 ):
@@ -1445,6 +1480,21 @@ class PDFChatService:
             max_depth=max_tool_rounds,
         )
 
+        # 设置 Hub 审批回调（用于 Auto 模式下的工具审批）
+        hub_approval_queue: asyncio.Queue = asyncio.Queue()
+        if hub_server:
+            def on_hub_approval_needed(request_id: str, server_name: str, tool_name: str, args: dict):
+                """Hub 工具需要审批时的回调"""
+                logger.info(f"[PDF Chat] Hub approval needed (XML): {server_name}/{tool_name} (request_id={request_id})")
+                hub_approval_queue.put_nowait({
+                    "type": "pending_approval",
+                    "tool": f"mcp__{server_name}__{tool_name}",
+                    "call_id": f"hub_{request_id[:16]}",
+                    "request_id": request_id,
+                    "args": args,
+                })
+            hub_server.set_approval_callback(on_hub_approval_needed, timeout=60)
+
         for round_num in range(max_tool_rounds):
             if not pipeline.check_depth():
                 logger.warning(f"[PDF Chat] Tool recursion depth limit reached: {pipeline.current_depth}/{pipeline.max_depth}")
@@ -1488,20 +1538,79 @@ class PDFChatService:
                         "call_id": call_id,
                     }
 
-                    # 使用统一 Pipeline 执行工具
-                    result = await pipeline.execute_tool(call.name, call.arguments, call_id)
+                    # 使用统一 Pipeline 执行工具（带 Hub 审批事件轮询）
+                    is_hub_tool = call.name in ("search", "exec")
+                    if is_hub_tool and hub_server:
+                        # Hub 工具需要轮询审批队列
+                        exec_task = asyncio.create_task(
+                            pipeline.execute_tool(call.name, call.arguments, call_id)
+                        )
+                        while not exec_task.done():
+                            # 检查队列中的审批事件
+                            try:
+                                approval_event = hub_approval_queue.get_nowait()
+                                logger.info(f"[PDF Chat] Yielding Hub approval event (XML): {approval_event}")
+                                yield approval_event
+                            except asyncio.QueueEmpty:
+                                pass
+                            # 短暂等待让任务继续执行
+                            await asyncio.sleep(0.1)
+                        result = await exec_task
+                    else:
+                        result = await pipeline.execute_tool(call.name, call.arguments, call_id)
+
+                    # 检查是否需要审批（Manual 模式的工具）
+                    if result.pending_approval and result.approval_request_id:
+                        logger.info(f"[PDF Chat] XML 工具需要审批: {call.name} (request_id={result.approval_request_id})")
+
+                        # 发送审批请求事件到前端
+                        yield {
+                            "type": "pending_approval",
+                            "tool": call.name,
+                            "call_id": call_id,
+                            "request_id": result.approval_request_id,
+                            "args": call.arguments,
+                        }
+
+                        # 等待审批结果
+                        from src.services.mcp.permissions import get_permission_manager
+                        permission_manager = get_permission_manager()
+                        approved = await permission_manager.wait_for_approval(
+                            result.approval_request_id, timeout=60
+                        )
+
+                        if approved:
+                            logger.info(f"[PDF Chat] XML 工具已批准，继续执行: {call.name}")
+                            # 执行已批准的工具
+                            result = await pipeline.execute_approved_tool(call.name, call.arguments, call_id)
+                            result_str = result.result
+                        else:
+                            # 审批被拒绝或超时
+                            logger.info(f"[PDF Chat] XML 工具审批被拒绝或超时: {call.name}")
+                            result_str = f"Tool {call.name} was rejected or approval timed out"
+                            result = type(result)(
+                                call_id=call_id,
+                                tool_name=call.name,
+                                result=result_str,
+                                is_error=True,
+                            )
+                    else:
+                        result_str = result.result
 
                     if result.is_error:
                         tool_result_xml = format_tool_error(call.name, result.result)
                     else:
                         tool_result_xml = format_tool_result(call.name, result.result)
 
-                    yield {
+                    tool_result_event = {
                         "type": "tool_result",
                         "tool": call.name,
                         "result": pipeline.truncate_result(result.result),
                         "call_id": call_id,
+                        "is_error": result.is_error,
                     }
+                    logger.info(f"[PDF Chat] Yielding XML tool_result event: call_id={call_id}, tool={call.name}")
+                    yield tool_result_event
 
                     # 将工具结果注入到下一轮的 prompt
                     enhanced_prompt = f"{enhanced_prompt}\n\n{tool_result_xml}\n\nPlease continue based on the tool result."
