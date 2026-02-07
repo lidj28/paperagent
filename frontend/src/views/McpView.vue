@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed } from 'vue'
+import { ref, onMounted, computed } from 'vue'
 import HudCard from '@/components/common/HudCard.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import ServerCard from '@/components/mcp/ServerCard.vue'
@@ -370,11 +370,6 @@ async function batchRestartServers() {
 
 onMounted(() => {
   loadServers()
-  mcpStore.connectSSE()
-})
-
-onUnmounted(() => {
-  mcpStore.disconnectSSE()
 })
 </script>
 

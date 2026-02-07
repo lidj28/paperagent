@@ -106,6 +106,9 @@ export const useMcpStore = defineStore('mcp', () => {
                 if (result.initialized || result.servers.some(s => s.running)) {
                     await refreshTools()
                 }
+
+                // Auto-connect SSE for real-time updates (idempotent)
+                connectSSE()
             } catch (e) {
                 error.value = e instanceof Error ? e.message : String(e)
                 console.error('[MCP Store] Initialize failed:', e)
@@ -444,11 +447,14 @@ export const useMcpStore = defineStore('mcp', () => {
                         server.running = data.running
                         server.error = data.error || undefined
                         server.tools_count = data.tools_count
+                    } else {
+                        // New server not in store yet, reload full list
+                        mcpApi.listServers().then(result => {
+                            servers.value = result.servers
+                        })
                     }
-                    // Refresh tools if server status changed to running
-                    if (data.running) {
-                        refreshTools()
-                    }
+                    // Refresh tools when server status changes
+                    refreshTools()
                 } catch (e) {
                     console.error('[MCP Store] SSE parse error:', e)
                 }
