@@ -85,7 +85,11 @@ provide('toggleSidebar', toggleSidebar)
     <Sidebar />
     <div class="sidebar-resizer" @mousedown="startResize"></div>
     <main class="main-view">
-      <router-view />
+      <router-view v-slot="{ Component }">
+        <KeepAlive include="PdfChatView">
+          <component :is="Component" />
+        </KeepAlive>
+      </router-view>
     </main>
   </div>
 </template>

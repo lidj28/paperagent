@@ -4,8 +4,10 @@
  *
  * VSCode 风格布局：ActivityBar + SplitPane(PDF Viewer | Side Panel)
  */
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onActivated, onDeactivated, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+
+defineOptions({ name: 'PdfChatView' })
 
 import ActivityBar, { type ActivityItem } from '@/components/pdf-chat/layout/ActivityBar.vue'
 import SplitPane from '@/components/pdf-chat/layout/SplitPane.vue'
@@ -28,6 +30,7 @@ const error = ref<string | null>(null)
 const sessions = ref<SessionInfo[]>([])
 const currentSession = ref<SessionDetail | null>(null)
 const currentSessionId = computed(() => route.params.sessionId as string | undefined)
+const isViewActive = ref(true)  // KeepAlive 激活状态
 
 const uploading = ref(false)
 const isDragOver = ref(false)
@@ -79,12 +82,35 @@ onMounted(async () => {
   await loadSessions()
   if (currentSessionId.value) {
     await loadSession(currentSessionId.value)
+  } else if (layout.lastSessionId) {
+    router.replace(`/pdf-reader/${layout.lastSessionId}`)
   }
   loading.value = false
 })
 
+// KeepAlive 重新激活时，恢复路由到最后的 session
+onActivated(() => {
+  isViewActive.value = true
+  // 如果路由没有 sessionId，但上次有打开的 session，恢复路由
+  if (!currentSessionId.value && layout.lastSessionId) {
+    router.replace(`/pdf-reader/${layout.lastSessionId}`)
+  }
+  // 后台刷新 session 列表（不阻塞渲染）
+  loadSessions()
+})
+
+onDeactivated(() => {
+  isViewActive.value = false
+})
+
 watch(currentSessionId, async (newId) => {
+  // KeepAlive 场景：导航离开 PdfChatView 时，route.path 不再是 /pdf-reader
+  // 此时不要清除 currentSession，保持组件树（含 ChatPanel）存活
+  if (!route.path.startsWith('/pdf-reader')) return
+
   if (newId) {
+    // 如果已经是同一个 session，不重复加载
+    if (currentSession.value?.id === newId) return
     await loadSession(newId)
   } else {
     currentSession.value = null
@@ -105,6 +131,7 @@ async function loadSession(sessionId: string) {
   try {
     const result = await getSession(sessionId)
     currentSession.value = result.session
+    layout.lastSessionId = sessionId
     // 自动切换到 chat 面板
     layout.sidePanel = 'chat'
   } catch (e) {

@@ -340,45 +340,67 @@ class PDFChatService:
         # 生成回复
         assistant_content = ""
         tool_calls = []
-        async for event in self._generate_response_with_tools(
-            prompt,
-            provider_id,
-            model_id,
-            provider_type,
-            api_host,
-            api_key,
-            mcp_tools,
-            mcp_mode,
-            system_prompt=system_prompt_text,
-            user_prompt=user_prompt,
-        ):
-            if event["type"] == "chunk":
-                assistant_content += event["content"]
-                yield event
-            elif event["type"] == "tool_call":
-                tool_calls.append(event)
-                yield event
-            elif event["type"] == "tool_result":
-                yield event
 
-        # 生成citations
-        citations = self._generate_citations(relevant_chunks, assistant_content)
-        if citations:
-            yield {"type": "citations", "citations": [c.model_dump() for c in citations]}
-
-        # 保存助手消息
+        # 提前保存空的助手消息到数据库（防止页面刷新/跳转丢失对话）
         assistant_message = PDFChatMessage(
             session_id=session_id,
             role="assistant",
-            content=assistant_content,
-            citations=citations,
+            content="",
+            citations=[],
             references=[c["text"][:200] for c in relevant_chunks],
         )
         assistant_msg_data = assistant_message.model_dump()
         assistant_msg_data['thread_id'] = thread_id
         self.db.add_pdf_chat_message(assistant_msg_data)
+        last_save_len = 0
 
-        yield {"type": "done", "message_id": assistant_message.id}
+        try:
+            async for event in self._generate_response_with_tools(
+                prompt,
+                provider_id,
+                model_id,
+                provider_type,
+                api_host,
+                api_key,
+                mcp_tools,
+                mcp_mode,
+                system_prompt=system_prompt_text,
+                user_prompt=user_prompt,
+            ):
+                if event["type"] == "chunk":
+                    assistant_content += event["content"]
+                    yield event
+                    # 每积累200字符增量保存一次，防止页面刷新丢失
+                    if len(assistant_content) - last_save_len >= 200:
+                        self.db.update_pdf_chat_message_content(assistant_message.id, assistant_content)
+                        last_save_len = len(assistant_content)
+                elif event["type"] == "tool_call":
+                    tool_calls.append(event)
+                    yield event
+                elif event["type"] == "tool_result":
+                    yield event
+                elif event["type"] in ("pending_approval", "notice"):
+                    yield event
+
+            # 生成citations
+            citations = self._generate_citations(relevant_chunks, assistant_content)
+            if citations:
+                yield {"type": "citations", "citations": [c.model_dump() for c in citations]}
+
+            yield {"type": "done", "message_id": assistant_message.id}
+        except GeneratorExit:
+            # 客户端断连（刷新/关闭），必须 re-raise GeneratorExit
+            import logging
+            logging.info(f"[PDF Chat] 流式响应中断: GeneratorExit, 已生成 {len(assistant_content)} 字符")
+            raise
+        except (asyncio.CancelledError, Exception) as e:
+            # 任务取消或其他异常
+            import logging
+            logging.info(f"[PDF Chat] 流式响应中断: {type(e).__name__}, 已生成 {len(assistant_content)} 字符")
+        finally:
+            # 无论正常结束还是异常中断，都保存最终内容到数据库
+            if len(assistant_content) > last_save_len:
+                self.db.update_pdf_chat_message_content(assistant_message.id, assistant_content)
 
     async def _classify_intent(
         self,
@@ -1130,7 +1152,9 @@ class PDFChatService:
         # 获取 MCP manager 用于执行工具
         from src.services.mcp.manager import get_mcp_manager
         from src.services.mcp.pipeline import ToolExecutionPipeline
+        from src.services.mcp.config import get_mcp_settings
         mcp_manager = get_mcp_manager()
+        mcp_settings = get_mcp_settings()
 
         # Create unified pipeline for tool execution (Cherry alignment)
         hub_server = mcp_manager.get_hub_server() if hasattr(mcp_manager, 'get_hub_server') else None
@@ -1138,6 +1162,7 @@ class PDFChatService:
             mcp_manager=mcp_manager,
             hub_server=hub_server,
             max_depth=max_tool_rounds,
+            concurrent_limit=mcp_settings.max_concurrent_calls,
         )
 
         # 设置 Hub 审批回调（用于 Auto 模式下的工具审批）
@@ -1199,6 +1224,7 @@ class PDFChatService:
             messages.append(Message(role=MessageRole.USER, content=user_prompt or prompt))
 
             # 工具调用循环
+            has_yielded_content = False
             for round_num in range(max_tool_rounds):
                 if not pipeline.check_depth():
                     logger.warning(f"[PDF Chat] Tool recursion depth limit reached: {pipeline.current_depth}/{pipeline.max_depth}")
@@ -1241,6 +1267,7 @@ class PDFChatService:
                             "args": tc.arguments,
                             "call_id": call_id,
                         }
+                        has_yielded_content = True
 
                         # 使用统一 Pipeline 执行工具（带 Hub 审批事件轮询）
                         is_hub_tool = tc.name in ("search", "exec")
@@ -1362,7 +1389,14 @@ class PDFChatService:
 
         except Exception as e:
             import traceback
-            logger.error(f"[PDF Chat] 适配器工具调用失败（尝试 Prompt Tool Use 回退）: {e}\n{traceback.format_exc()}")
+            logger.error(f"[PDF Chat] 适配器工具调用失败: {e}\n{traceback.format_exc()}")
+
+            # 如果已经向前端发送了内容（工具调用/文本），不要回退重新生成（会导致重复内容）
+            if has_yielded_content:
+                logger.warning("[PDF Chat] 跳过回退：已有内容发送到前端，回退会导致重复")
+                yield {"type": "chunk", "content": f"\n\n[工具调用出错: {str(e)[:100]}]"}
+                return
+
             # 通知前端发生了回退
             yield {"type": "notice", "content": f"原生工具调用失败，尝试 XML 工具模式: {str(e)[:100]}"}
             # 尝试使用 Prompt Tool Use 回退
@@ -1461,6 +1495,7 @@ class PDFChatService:
         )
         from src.services.mcp.manager import get_mcp_manager
         from src.services.mcp.pipeline import ToolExecutionPipeline
+        from src.services.mcp.config import get_mcp_settings
 
         logger.info(f"[PDF Chat] 使用 Prompt Tool Use 模式: tools_count={len(mcp_tools)}")
 
@@ -1471,6 +1506,7 @@ class PDFChatService:
         enhanced_prompt = tools_prompt or prompt
 
         mcp_manager = get_mcp_manager()
+        mcp_settings = get_mcp_settings()
 
         # Create unified pipeline for tool execution (Cherry alignment)
         hub_server = mcp_manager.get_hub_server() if hasattr(mcp_manager, 'get_hub_server') else None
@@ -1478,6 +1514,7 @@ class PDFChatService:
             mcp_manager=mcp_manager,
             hub_server=hub_server,
             max_depth=max_tool_rounds,
+            concurrent_limit=mcp_settings.max_concurrent_calls,
         )
 
         # 设置 Hub 审批回调（用于 Auto 模式下的工具审批）

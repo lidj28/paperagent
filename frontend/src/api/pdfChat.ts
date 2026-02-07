@@ -62,7 +62,7 @@ export interface SelectionContext {
 }
 
 export interface ChatEvent {
-  type: 'chunk' | 'citations' | 'intent' | 'done' | 'error' | 'tool_call' | 'tool_result'
+  type: 'chunk' | 'citations' | 'intent' | 'done' | 'error' | 'tool_call' | 'tool_result' | 'pending_approval' | 'notice'
   content?: string
   data?: unknown
   message_id?: string
@@ -71,6 +71,8 @@ export interface ChatEvent {
   result?: string
   /** Unique ID for matching tool calls to their results */
   call_id?: string
+  /** Request ID for pending approval */
+  request_id?: string
 }
 
 // ==================== Thread Types ====================

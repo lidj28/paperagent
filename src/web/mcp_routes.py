@@ -1452,6 +1452,11 @@ async def update_settings(request: UpdateSettingsRequest):
                 detail=f"Invalid trustMode: {request.trustMode}. Valid: always, prompt, never",
             )
         settings.trust_mode = request.trustMode
+        # 同步 trustMode 到权限管理器的默认权限
+        trust_map = {"always": "auto", "prompt": "ask", "never": "deny"}
+        from src.services.mcp.permissions import get_permission_manager, ToolPermission
+        perm_manager = get_permission_manager()
+        perm_manager.set_default_permission(ToolPermission(trust_map[request.trustMode]))
     if request.trustedServers is not None:
         settings.trusted_servers = request.trustedServers
     if request.logLevel is not None:

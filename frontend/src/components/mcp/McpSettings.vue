@@ -2,9 +2,9 @@
 /**
  * MCP Settings Panel Component
  * Configuration for MCP server management
- * 对标 Cherry-Studio MCP 设置
+ * 只展示实际生效的设置项
  */
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted } from 'vue'
 import { useMcpStore } from '@/stores/mcp'
 import { useToast } from '@/composables/useToast'
 
@@ -13,28 +13,14 @@ const toast = useToast()
 
 // Local settings state (synced with store)
 const settings = ref({
-  // Connection settings
-  defaultTimeout: 30,
-  maxRetries: 3,
-  retryDelay: 1000,
-
-  // Trust settings
+  // Trust settings - 同步到 MCPPermissionManager.default_permission
   trustMode: 'prompt' as 'always' | 'prompt' | 'never',
-  trustedServers: [] as string[],
 
-  // Logging settings
-  logLevel: 'info' as 'debug' | 'info' | 'warn' | 'error',
-  maxLogEntries: 1000,
-  persistLogs: false,
-
-  // Performance settings
+  // Performance settings - 传给 ToolExecutionPipeline.concurrent_limit
   maxConcurrentCalls: 5,
-  cacheToolResults: true,
-  cacheTTL: 300,
 
-  // Auto-start settings
+  // Auto-start settings - 控制 MCPServerManager.initialize() 是否自动启动
   autoStartEnabled: true,
-  autoStartServers: [] as string[],
 })
 
 const loading = ref(false)
@@ -48,17 +34,9 @@ const emit = defineEmits<{
 
 // Trust mode options
 const trustModeOptions = [
-  { value: 'always', label: '始终信任', description: '自动批准所有工具调用' },
-  { value: 'prompt', label: '询问确认', description: '每次调用前询问用户' },
-  { value: 'never', label: '从不信任', description: '拒绝所有工具调用' },
-]
-
-// Log level options
-const logLevelOptions = [
-  { value: 'debug', label: 'Debug', description: '详细调试信息' },
-  { value: 'info', label: 'Info', description: '一般信息' },
-  { value: 'warn', label: 'Warning', description: '警告信息' },
-  { value: 'error', label: 'Error', description: '仅错误信息' },
+  { value: 'always', label: '始终信任', icon: 'check_circle', description: '自动批准所有工具调用，无需确认' },
+  { value: 'prompt', label: '询问确认', icon: 'help', description: '每次工具调用前询问用户批准' },
+  { value: 'never', label: '从不信任', icon: 'block', description: '拒绝所有未单独授权的工具调用' },
 ]
 
 // Load settings from backend on mount
@@ -66,8 +44,12 @@ onMounted(async () => {
   loading.value = true
   try {
     const loaded = await mcpStore.loadSettings()
-    // Sync to local state
-    Object.assign(settings.value, loaded)
+    // Sync to local state (only the fields we care about)
+    if (loaded) {
+      settings.value.trustMode = loaded.trustMode ?? 'prompt'
+      settings.value.maxConcurrentCalls = loaded.maxConcurrentCalls ?? 5
+      settings.value.autoStartEnabled = loaded.autoStartEnabled ?? true
+    }
   } catch (e) {
     console.error('Failed to load settings:', e)
     toast.error('加载设置失败')
@@ -106,7 +88,10 @@ async function resetToDefaults() {
     const success = await mcpStore.resetSettingsToDefaults()
     if (success) {
       // Sync reset settings to local state
-      Object.assign(settings.value, mcpStore.settings)
+      const s = mcpStore.settings
+      settings.value.trustMode = s.trustMode ?? 'prompt'
+      settings.value.maxConcurrentCalls = s.maxConcurrentCalls ?? 5
+      settings.value.autoStartEnabled = s.autoStartEnabled ?? true
       hasChanges.value = false
       toast.success('设置已恢复默认')
     } else {
@@ -125,7 +110,7 @@ async function resetToDefaults() {
   <div class="mcp-settings">
     <div class="settings-header">
       <h2>MCP 设置</h2>
-      <p class="settings-desc">配置 MCP 服务器连接和行为</p>
+      <p class="settings-desc">配置 MCP 工具调用行为</p>
     </div>
 
     <!-- Loading State -->
@@ -135,153 +120,35 @@ async function resetToDefaults() {
     </div>
 
     <div v-else class="settings-content">
-      <!-- Connection Settings -->
-      <section class="settings-section">
-        <h3 class="section-title">
-          <span class="material-symbols-outlined">link</span>
-          连接设置
-        </h3>
-
-        <div class="setting-item">
-          <div class="setting-info">
-            <label>默认超时时间</label>
-            <span class="setting-desc">服务器响应超时时间（秒）</span>
-          </div>
-          <div class="setting-control">
-            <input
-              v-model.number="settings.defaultTimeout"
-              type="number"
-              min="5"
-              max="300"
-              class="number-input"
-              @input="markChanged"
-            />
-            <span class="unit">秒</span>
-          </div>
-        </div>
-
-        <div class="setting-item">
-          <div class="setting-info">
-            <label>最大重试次数</label>
-            <span class="setting-desc">连接失败后的重试次数</span>
-          </div>
-          <div class="setting-control">
-            <input
-              v-model.number="settings.maxRetries"
-              type="number"
-              min="0"
-              max="10"
-              class="number-input"
-              @input="markChanged"
-            />
-            <span class="unit">次</span>
-          </div>
-        </div>
-
-        <div class="setting-item">
-          <div class="setting-info">
-            <label>重试延迟</label>
-            <span class="setting-desc">重试之间的等待时间</span>
-          </div>
-          <div class="setting-control">
-            <input
-              v-model.number="settings.retryDelay"
-              type="number"
-              min="100"
-              max="10000"
-              step="100"
-              class="number-input"
-              @input="markChanged"
-            />
-            <span class="unit">毫秒</span>
-          </div>
-        </div>
-      </section>
-
       <!-- Trust Settings -->
       <section class="settings-section">
         <h3 class="section-title">
           <span class="material-symbols-outlined">security</span>
-          信任设置
+          工具信任模式
         </h3>
+        <p class="section-desc">控制 LLM 调用工具时的默认权限策略。可在「权限」标签页中对单个工具单独设置。</p>
 
-        <div class="setting-item vertical">
-          <div class="setting-info">
-            <label>工具调用信任模式</label>
-            <span class="setting-desc">控制如何处理工具调用请求</span>
-          </div>
-          <div class="trust-options">
-            <label
-              v-for="option in trustModeOptions"
-              :key="option.value"
-              class="trust-option"
-              :class="{ active: settings.trustMode === option.value }"
-            >
-              <input
-                v-model="settings.trustMode"
-                type="radio"
-                :value="option.value"
-                @change="markChanged"
-              />
-              <div class="option-content">
-                <span class="option-label">{{ option.label }}</span>
-                <span class="option-desc">{{ option.description }}</span>
-              </div>
-            </label>
-          </div>
-        </div>
-      </section>
-
-      <!-- Logging Settings -->
-      <section class="settings-section">
-        <h3 class="section-title">
-          <span class="material-symbols-outlined">terminal</span>
-          日志设置
-        </h3>
-
-        <div class="setting-item">
-          <div class="setting-info">
-            <label>日志级别</label>
-            <span class="setting-desc">控制日志详细程度</span>
-          </div>
-          <div class="setting-control">
-            <select v-model="settings.logLevel" class="select-input" @change="markChanged">
-              <option v-for="opt in logLevelOptions" :key="opt.value" :value="opt.value">
-                {{ opt.label }}
-              </option>
-            </select>
-          </div>
-        </div>
-
-        <div class="setting-item">
-          <div class="setting-info">
-            <label>最大日志条数</label>
-            <span class="setting-desc">内存中保留的最大日志数量</span>
-          </div>
-          <div class="setting-control">
+        <div class="trust-options">
+          <label
+            v-for="option in trustModeOptions"
+            :key="option.value"
+            class="trust-option"
+            :class="{ active: settings.trustMode === option.value }"
+          >
             <input
-              v-model.number="settings.maxLogEntries"
-              type="number"
-              min="100"
-              max="10000"
-              step="100"
-              class="number-input"
-              @input="markChanged"
+              v-model="settings.trustMode"
+              type="radio"
+              :value="option.value"
+              @change="markChanged"
             />
-          </div>
-        </div>
-
-        <div class="setting-item">
-          <div class="setting-info">
-            <label>持久化日志</label>
-            <span class="setting-desc">将日志保存到文件</span>
-          </div>
-          <div class="setting-control">
-            <label class="toggle-switch">
-              <input v-model="settings.persistLogs" type="checkbox" @change="markChanged" />
-              <span class="slider"></span>
-            </label>
-          </div>
+            <div class="option-content">
+              <div class="option-header">
+                <span class="material-symbols-outlined option-icon">{{ option.icon }}</span>
+                <span class="option-label">{{ option.label }}</span>
+              </div>
+              <span class="option-desc">{{ option.description }}</span>
+            </div>
+          </label>
         </div>
       </section>
 
@@ -289,13 +156,13 @@ async function resetToDefaults() {
       <section class="settings-section">
         <h3 class="section-title">
           <span class="material-symbols-outlined">speed</span>
-          性能设置
+          执行设置
         </h3>
 
         <div class="setting-item">
           <div class="setting-info">
             <label>最大并发调用</label>
-            <span class="setting-desc">同时执行的最大工具调用数</span>
+            <span class="setting-desc">LLM 批量调用工具时的最大并行数</span>
           </div>
           <div class="setting-control">
             <input
@@ -306,38 +173,6 @@ async function resetToDefaults() {
               class="number-input"
               @input="markChanged"
             />
-          </div>
-        </div>
-
-        <div class="setting-item">
-          <div class="setting-info">
-            <label>缓存工具结果</label>
-            <span class="setting-desc">缓存相同参数的调用结果</span>
-          </div>
-          <div class="setting-control">
-            <label class="toggle-switch">
-              <input v-model="settings.cacheToolResults" type="checkbox" @change="markChanged" />
-              <span class="slider"></span>
-            </label>
-          </div>
-        </div>
-
-        <div v-if="settings.cacheToolResults" class="setting-item">
-          <div class="setting-info">
-            <label>缓存有效期</label>
-            <span class="setting-desc">缓存结果的有效时间</span>
-          </div>
-          <div class="setting-control">
-            <input
-              v-model.number="settings.cacheTTL"
-              type="number"
-              min="60"
-              max="3600"
-              step="60"
-              class="number-input"
-              @input="markChanged"
-            />
-            <span class="unit">秒</span>
           </div>
         </div>
       </section>
@@ -352,7 +187,7 @@ async function resetToDefaults() {
         <div class="setting-item">
           <div class="setting-info">
             <label>启用自动启动</label>
-            <span class="setting-desc">应用启动时自动启动服务器</span>
+            <span class="setting-desc">后端启动时自动启动标记为「自动启动」的 MCP 服务器</span>
           </div>
           <div class="setting-control">
             <label class="toggle-switch">
@@ -426,7 +261,7 @@ async function resetToDefaults() {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin: 0 0 16px 0;
+  margin: 0 0 8px 0;
   font-size: 0.9rem;
   font-weight: 600;
   color: var(--c-text-main);
@@ -437,6 +272,13 @@ async function resetToDefaults() {
   color: var(--c-primary);
 }
 
+.section-desc {
+  margin: 0 0 16px 0;
+  font-size: 0.8rem;
+  color: var(--c-text-muted);
+  line-height: 1.5;
+}
+
 /* Setting Item */
 .setting-item {
   display: flex;
@@ -444,12 +286,6 @@ async function resetToDefaults() {
   align-items: center;
   padding: 14px 0;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-}
-
-.setting-item.vertical {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 12px;
 }
 
 .setting-item:last-child {
@@ -494,26 +330,6 @@ async function resetToDefaults() {
 .number-input:focus {
   outline: none;
   border-color: var(--c-primary);
-}
-
-.select-input {
-  padding: 8px 12px;
-  background: var(--bg-main);
-  border: 1px solid var(--c-border);
-  border-radius: 6px;
-  color: var(--c-text-main);
-  font-size: 0.9rem;
-  min-width: 120px;
-}
-
-.select-input:focus {
-  outline: none;
-  border-color: var(--c-primary);
-}
-
-.unit {
-  font-size: 0.8rem;
-  color: var(--c-text-muted);
 }
 
 /* Toggle Switch */
@@ -599,12 +415,26 @@ async function resetToDefaults() {
   flex: 1;
 }
 
+.option-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.option-icon {
+  font-size: 18px !important;
+  color: var(--c-text-muted);
+}
+
+.trust-option.active .option-icon {
+  color: var(--c-primary);
+}
+
 .option-label {
-  display: block;
   font-size: 0.9rem;
   font-weight: 500;
   color: var(--c-text-main);
-  margin-bottom: 2px;
 }
 
 .option-desc {
@@ -624,6 +454,7 @@ async function resetToDefaults() {
 
 .footer-actions {
   display: flex;
+  align-items: center;
   gap: 12px;
 }
 

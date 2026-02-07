@@ -158,6 +158,13 @@ class MCPPermissionManager:
     # 已处理请求保留时间（秒）
     RESOLVED_REQUEST_TTL = 600
 
+    # trustMode → ToolPermission 映射
+    _TRUST_MODE_MAP = {
+        "always": ToolPermission.AUTO,
+        "prompt": ToolPermission.ASK_FIRST,
+        "never": ToolPermission.DENY,
+    }
+
     def __init__(self, config_path: Optional[Path] = None):
         # 权限配置: {server_name: {tool_name: ToolPermission}}
         self._permissions: dict[str, dict[str, ToolPermission]] = {}
@@ -173,11 +180,49 @@ class MCPPermissionManager:
         self._config_path = config_path or DEFAULT_PERMISSIONS_FILE
         # 自动加载配置
         self._load_from_file()
+        # 从 MCPSettings 同步 trustMode 作为默认权限
+        self._sync_trust_mode()
 
     def set_default_permission(self, permission: ToolPermission) -> None:
         """设置全局默认权限"""
         self._default_permission = permission
         logger.info(f"Default permission set to: {permission.value}")
+        # 同步保存到权限配置文件
+        self._save_to_file()
+        # 同步到 MCPSettings 的 trustMode
+        self._sync_trust_mode_to_settings(permission)
+
+    def _sync_trust_mode(self) -> None:
+        """从 MCPSettings 读取 trustMode，同步到默认权限
+
+        如果权限配置文件中已有 default_permission，则权限文件优先。
+        否则使用 MCPSettings 中的 trustMode。
+        """
+        try:
+            from src.services.mcp.config import get_mcp_settings
+            settings = get_mcp_settings()
+            trust_mode = settings.trust_mode
+            if trust_mode in self._TRUST_MODE_MAP:
+                self._default_permission = self._TRUST_MODE_MAP[trust_mode]
+                logger.info(f"Synced trustMode '{trust_mode}' → default_permission '{self._default_permission.value}'")
+        except Exception as e:
+            logger.debug(f"Could not sync trust mode from settings: {e}")
+
+    def _sync_trust_mode_to_settings(self, permission: ToolPermission) -> None:
+        """将默认权限同步回 MCPSettings 的 trustMode"""
+        reverse_map = {v: k for k, v in self._TRUST_MODE_MAP.items()}
+        trust_mode = reverse_map.get(permission)
+        if not trust_mode:
+            return
+        try:
+            from src.services.mcp.config import get_mcp_settings
+            settings = get_mcp_settings()
+            if settings.trust_mode != trust_mode:
+                settings.trust_mode = trust_mode
+                settings.save()
+                logger.info(f"Synced default_permission '{permission.value}' → trustMode '{trust_mode}'")
+        except Exception as e:
+            logger.debug(f"Could not sync trust mode to settings: {e}")
 
     def set_tool_permission(
         self,

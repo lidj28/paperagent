@@ -74,11 +74,16 @@
 
             <button
               class="btn-cyber btn-sm"
+              :class="{ 'btn-installed': isInstalled(entry.id) }"
               :disabled="installing === entry.id || isInstalled(entry.id)"
               @click="handleInstall(entry)"
             >
               <span v-if="installing === entry.id" class="material-symbols-outlined spinning">sync</span>
-              <span v-else>{{ isInstalled(entry.id) ? 'Installed' : 'Install' }}</span>
+              <template v-else-if="isInstalled(entry.id)">
+                <span class="material-symbols-outlined" style="font-size: 14px">check_circle</span>
+                <span>Installed</span>
+              </template>
+              <span v-else>Install</span>
             </button>
           </div>
         </div>
@@ -565,6 +570,17 @@ onMounted(() => {
 .btn-sm {
   padding: 6px 12px;
   font-size: 12px;
+}
+
+.btn-installed {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--c-success) !important;
+  border-color: var(--c-success) !important;
+  color: var(--bg-base) !important;
+  opacity: 0.85;
+  cursor: default;
 }
 
 /* Modal */

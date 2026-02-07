@@ -52,7 +52,8 @@ class HubRuntime:
     并通过 JSON-line 协议进行 IPC 通信。
     """
 
-    EXECUTION_TIMEOUT = 60  # 秒
+    # 执行超时需要大于审批超时（60s），以允许审批流程完成
+    EXECUTION_TIMEOUT = 150  # 秒（包含 60s 审批等待 + 工具执行时间）
     MAX_LOGS = 1000
 
     def __init__(self, bridge: "HubToolBridge"):

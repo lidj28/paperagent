@@ -435,7 +435,6 @@ onUnmounted(() => {
 }
 
 .task-item {
-  background: var(--bg-main);
   border: 1px solid var(--c-border);
   border-radius: 8px;
   margin-bottom: 10px;
@@ -589,7 +588,7 @@ onUnmounted(() => {
   justify-content: space-between;
   align-items: center;
   padding: 10px 14px;
-  background: rgba(0, 0, 0, 0.1);
+  border-top: 1px solid var(--c-border);
 }
 
 .progress-indicator {

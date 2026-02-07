@@ -68,14 +68,20 @@ class MCPServerManager:
                 f"Loaded MCP config with {len(self._config.servers)} servers"
             )
 
-            # 启动自动启动的 Server
-            for server_config in self._config.list_auto_start_servers():
-                try:
-                    await self._start_server_internal(server_config.name)
-                except Exception as e:
-                    logger.error(
-                        f"Failed to auto-start MCP Server {server_config.name}: {e}"
-                    )
+            # 检查全局自动启动开关
+            from src.services.mcp.config import get_mcp_settings
+            settings = get_mcp_settings()
+            if not settings.auto_start_enabled:
+                logger.info("Auto-start is disabled in MCP settings, skipping auto-start servers")
+            else:
+                # 启动自动启动的 Server
+                for server_config in self._config.list_auto_start_servers():
+                    try:
+                        await self._start_server_internal(server_config.name)
+                    except Exception as e:
+                        logger.error(
+                            f"Failed to auto-start MCP Server {server_config.name}: {e}"
+                        )
 
             self._initialized = True
             logger.info("MCPServerManager initialized")

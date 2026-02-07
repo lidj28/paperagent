@@ -1,24 +1,28 @@
 <script setup lang="ts">
-import { inject, type Ref } from 'vue'
+import { inject, computed, type Ref } from 'vue'
 import { useRoute } from 'vue-router'
+import { useLayoutStore } from '@/stores/pdfChatLayout'
 
 const sidebarCollapsed = inject<Ref<boolean>>('sidebarCollapsed')
 const route = useRoute()
+const pdfLayout = useLayoutStore()
 
-const navItems = [
+const navItems = computed(() => [
   { name: 'Dashboard', icon: 'dashboard', route: '/' },
   { name: 'Library', icon: 'library_books', route: '/library' },
-  { name: 'PDF Reader', icon: 'picture_as_pdf', route: '/pdf-reader' },
+  { name: 'PDF Reader', icon: 'picture_as_pdf', route: pdfLayout.lastSessionId ? `/pdf-reader/${pdfLayout.lastSessionId}` : '/pdf-reader' },
   { name: 'Agents', icon: 'smart_toy', route: '/agents' },
   { name: 'MCP', icon: 'extension', route: '/mcp' },
   { name: 'Skills', icon: 'psychology', route: '/skills' },
   { name: 'Knowledge', icon: 'menu_book', route: '/knowledge' },
   { name: 'Scheduler', icon: 'schedule', route: '/scheduler' },
   { name: 'Settings', icon: 'settings', route: '/settings' },
-]
+])
 
 function isActive(path: string): boolean {
   if (path === '/') return route.path === '/'
+  // PDF reader 路径包含动态 sessionId，用基础路径匹配
+  if (path.startsWith('/pdf-reader')) return route.path.startsWith('/pdf-reader')
   return route.path.startsWith(path)
 }
 </script>

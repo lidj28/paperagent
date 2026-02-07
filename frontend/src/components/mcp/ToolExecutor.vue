@@ -256,7 +256,9 @@ function formatResult(data: unknown): string {
   font-size: 0.7rem;
   color: var(--c-text-muted);
   padding: 1px 4px;
-  background: rgba(0, 0, 0, 0.3);
+  background: var(--bg-main);
+  border: 1px solid var(--c-border);
+  border-radius: 3px;
   font-family: monospace;
 }
 
@@ -325,7 +327,7 @@ function formatResult(data: unknown): string {
   font-size: 0.75rem;
   padding: 8px 12px;
   margin: 0;
-  background: rgba(0, 0, 0, 0.3);
+  background: var(--bg-main);
   letter-spacing: 0.05em;
 }
 

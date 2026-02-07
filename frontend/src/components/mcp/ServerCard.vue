@@ -3,13 +3,14 @@
  * MCP Server Card Component
  * Enhanced with logo, status badges, and detailed info display
  */
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import type { MCPServer } from '@/api/mcp'
 
 const props = defineProps<{
   server: MCPServer
   selected?: boolean
   selectable?: boolean
+  expanded?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -20,9 +21,17 @@ const emit = defineEmits<{
   delete: [name: string]
   viewLogs: [server: MCPServer]
   toggleSelect: [name: string]
+  manage: [server: MCPServer]
 }>()
 
-const showDetails = ref(false)
+const showDetails = ref(props.expanded ?? false)
+
+// Watch for external expanded prop changes
+watch(() => props.expanded, (newVal) => {
+  if (newVal !== undefined) {
+    showDetails.value = newVal
+  }
+})
 
 // Status helpers
 function getStatusText(): string {
@@ -70,15 +79,13 @@ const capabilities = computed(() => {
 </script>
 
 <template>
-  <div class="server-card" :class="[getStatusClass(), { expanded: showDetails, selected: selected }]">
+  <div
+    class="server-card"
+    :class="[getStatusClass(), { expanded: showDetails, selected: selected, clickable: selectable }]"
+    @click="selectable && emit('toggleSelect', server.name)"
+  >
     <!-- Card Header -->
     <div class="card-header">
-      <!-- Selection Checkbox -->
-      <div v-if="selectable" class="selection-checkbox" @click.stop="emit('toggleSelect', server.name)">
-        <span class="material-symbols-outlined">
-          {{ selected ? 'check_box' : 'check_box_outline_blank' }}
-        </span>
-      </div>
       <div class="server-identity">
         <!-- Logo/Icon -->
         <div class="server-logo" :class="getStatusClass()">
@@ -98,7 +105,7 @@ const capabilities = computed(() => {
           </div>
         </div>
       </div>
-      <div class="header-actions">
+      <div class="header-actions" @click.stop>
         <button
           class="toggle-btn"
           :class="{ active: showDetails }"
@@ -112,8 +119,8 @@ const capabilities = computed(() => {
       </div>
     </div>
 
-    <!-- Description -->
-    <p v-if="server.description" class="description">{{ server.description }}</p>
+    <!-- Description (always reserve space) -->
+    <p class="description">{{ server.description || '\u00A0' }}</p>
 
     <!-- Capabilities Summary -->
     <div v-if="capabilities.length > 0" class="capabilities">
@@ -179,7 +186,7 @@ const capabilities = computed(() => {
     </div>
 
     <!-- Card Actions -->
-    <div class="card-actions">
+    <div class="card-actions" @click.stop>
       <div class="primary-actions">
         <template v-if="server.running">
           <button class="action-btn stop" title="Stop" @click="emit('stop', server.name)">
@@ -197,6 +204,9 @@ const capabilities = computed(() => {
         </button>
       </div>
       <div class="secondary-actions">
+        <button class="icon-btn" title="管理工具和权限" @click="emit('manage', server)">
+          <span class="material-symbols-outlined">tune</span>
+        </button>
         <button class="icon-btn" title="View Logs" @click="emit('viewLogs', server)">
           <span class="material-symbols-outlined">terminal</span>
         </button>
@@ -246,30 +256,8 @@ const capabilities = computed(() => {
   background: rgba(0, 212, 255, 0.05);
 }
 
-/* Selection Checkbox */
-.selection-checkbox {
-  width: 32px;
-  height: 32px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.server-card.clickable {
   cursor: pointer;
-  color: var(--c-text-muted);
-  transition: all 0.2s ease;
-  margin-right: 8px;
-  flex-shrink: 0;
-}
-
-.selection-checkbox:hover {
-  color: var(--c-primary);
-}
-
-.server-card.selected .selection-checkbox {
-  color: var(--c-primary);
-}
-
-.selection-checkbox .material-symbols-outlined {
-  font-size: 24px;
 }
 
 /* Header */
@@ -282,18 +270,19 @@ const capabilities = computed(() => {
 
 .server-identity {
   display: flex;
-  gap: 14px;
+  align-items: flex-start;
+  gap: 12px;
 }
 
 .server-logo {
   position: relative;
-  width: 48px;
-  height: 48px;
+  width: 40px;
+  height: 40px;
   display: flex;
   align-items: center;
   justify-content: center;
   background: var(--bg-main);
-  border-radius: 10px;
+  border-radius: 8px;
   flex-shrink: 0;
 }
 
@@ -304,7 +293,7 @@ const capabilities = computed(() => {
 }
 
 .server-logo .material-symbols-outlined {
-  font-size: 28px;
+  font-size: 22px;
   color: var(--c-text-muted);
 }
 
@@ -503,7 +492,8 @@ const capabilities = computed(() => {
 }
 
 code.meta-value {
-  background: rgba(0, 0, 0, 0.3);
+  background: var(--bg-main);
+  border: 1px solid var(--c-border);
   padding: 6px 10px;
   border-radius: 4px;
   font-family: 'Fira Code', monospace;
@@ -537,7 +527,7 @@ code.meta-value {
   align-items: flex-start;
   gap: 10px;
   padding: 10px 12px;
-  background: var(--bg-main);
+  border: 1px solid var(--c-border);
   border-radius: 6px;
 }
 

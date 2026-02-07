@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import type { MCPServer, MCPTool } from '@/api/mcp'
 
 const props = defineProps<{
@@ -14,6 +14,9 @@ const emit = defineEmits<{
 // Search state
 const searchQuery = ref('')
 const selectedServer = ref<string>('all')
+
+// Collapsed state for servers - default all collapsed
+const collapsedServers = ref<Set<string>>(new Set())
 
 interface ServerWithTools {
   name: string
@@ -30,6 +33,14 @@ const allServersWithTools = computed<ServerWithTools[]>(() => {
       tools: s.tools!.map(t => ({ ...t, server: s.name })),
     }))
 })
+
+// Initialize collapsed state when data changes (must be after allServersWithTools is defined)
+watch(allServersWithTools, (newServers) => {
+  // If collapsedServers is empty and we have servers, collapse all by default
+  if (collapsedServers.value.size === 0 && newServers.length > 0) {
+    collapsedServers.value = new Set(newServers.map(s => s.name))
+  }
+}, { immediate: true })
 
 const serversWithTools = computed<ServerWithTools[]>(() => {
   const query = searchQuery.value.toLowerCase().trim()
@@ -79,6 +90,63 @@ function clearSearch() {
   searchQuery.value = ''
   selectedServer.value = 'all'
 }
+
+// Custom dropdown state
+const showServerDropdown = ref(false)
+const serverFilterQuery = ref('')
+const dropdownRef = ref<HTMLElement | null>(null)
+
+const filteredServerOptions = computed(() => {
+  const q = serverFilterQuery.value.toLowerCase().trim()
+  if (!q) return serverOptions.value
+  return serverOptions.value.filter(opt =>
+    opt.label.toLowerCase().includes(q) || opt.value.toLowerCase().includes(q)
+  )
+})
+
+const selectedServerLabel = computed(() =>
+  serverOptions.value.find(o => o.value === selectedServer.value)?.label || '全部服务器'
+)
+
+function selectServerOption(value: string) {
+  selectedServer.value = value
+  showServerDropdown.value = false
+  serverFilterQuery.value = ''
+}
+
+function handleClickOutside(e: MouseEvent) {
+  if (dropdownRef.value && !dropdownRef.value.contains(e.target as Node)) {
+    showServerDropdown.value = false
+    serverFilterQuery.value = ''
+  }
+}
+
+onMounted(() => document.addEventListener('mousedown', handleClickOutside))
+onUnmounted(() => document.removeEventListener('mousedown', handleClickOutside))
+
+function isCollapsed(serverName: string): boolean {
+  return collapsedServers.value.has(serverName)
+}
+
+function toggleServer(serverName: string) {
+  if (collapsedServers.value.has(serverName)) {
+    collapsedServers.value.delete(serverName)
+  } else {
+    collapsedServers.value.add(serverName)
+  }
+  // Force reactivity
+  collapsedServers.value = new Set(collapsedServers.value)
+}
+
+function toggleAllServers() {
+  if (collapsedServers.value.size === serversWithTools.value.length) {
+    // All collapsed, expand all
+    collapsedServers.value = new Set()
+  } else {
+    // Collapse all
+    collapsedServers.value = new Set(serversWithTools.value.map(s => s.name))
+  }
+}
 </script>
 
 <template>
@@ -88,7 +156,14 @@ function clearSearch() {
         <span class="material-symbols-outlined">build</span>
         可用工具
       </h3>
-      <span class="tool-count">{{ filteredToolsCount }}/{{ totalTools }} 个工具</span>
+      <div class="header-actions">
+        <button class="toggle-all-btn" @click="toggleAllServers" title="展开/折叠全部">
+          <span class="material-symbols-outlined">
+            {{ collapsedServers.size === serversWithTools.length ? 'unfold_more' : 'unfold_less' }}
+          </span>
+        </button>
+        <span class="tool-count">{{ filteredToolsCount }}/{{ totalTools }} 个工具</span>
+      </div>
     </div>
 
     <!-- Search Section -->
@@ -109,11 +184,43 @@ function clearSearch() {
           <span class="material-symbols-outlined">close</span>
         </button>
       </div>
-      <select v-model="selectedServer" class="server-filter">
-        <option v-for="opt in serverOptions" :key="opt.value" :value="opt.value">
-          {{ opt.label }}
-        </option>
-      </select>
+      <div ref="dropdownRef" class="server-dropdown-wrapper">
+        <button class="server-dropdown-trigger" @click="showServerDropdown = !showServerDropdown">
+          <span class="trigger-label">{{ selectedServerLabel }}</span>
+          <span class="material-symbols-outlined trigger-arrow">
+            {{ showServerDropdown ? 'expand_less' : 'expand_more' }}
+          </span>
+        </button>
+        <Transition name="dropdown-fade">
+          <div v-if="showServerDropdown" class="server-dropdown-menu">
+            <div class="dropdown-search">
+              <span class="material-symbols-outlined">search</span>
+              <input
+                v-model="serverFilterQuery"
+                type="text"
+                placeholder="搜索服务器..."
+                class="dropdown-search-input"
+                @click.stop
+              />
+            </div>
+            <div class="dropdown-options">
+              <button
+                v-for="opt in filteredServerOptions"
+                :key="opt.value"
+                class="dropdown-option"
+                :class="{ active: selectedServer === opt.value }"
+                @click="selectServerOption(opt.value)"
+              >
+                <span v-if="opt.value !== 'all'" class="status-dot running"></span>
+                {{ opt.label }}
+              </button>
+              <div v-if="filteredServerOptions.length === 0" class="dropdown-empty">
+                无匹配服务器
+              </div>
+            </div>
+          </div>
+        </Transition>
+      </div>
     </div>
 
     <div v-if="serversWithTools.length === 0" class="empty-state">
@@ -129,9 +236,13 @@ function clearSearch() {
         v-for="server in serversWithTools"
         :key="server.name"
         class="server-section"
+        :class="{ collapsed: isCollapsed(server.name) }"
       >
-        <div class="server-header">
+        <div class="server-header" @click="toggleServer(server.name)">
           <div class="server-name">
+            <span class="material-symbols-outlined expand-icon">
+              {{ isCollapsed(server.name) ? 'chevron_right' : 'expand_more' }}
+            </span>
             <span
               class="status-dot"
               :class="{ running: server.running }"
@@ -141,7 +252,7 @@ function clearSearch() {
           <span class="tool-badge">{{ server.tools.length }}</span>
         </div>
 
-        <div class="tools-list">
+        <div v-if="!isCollapsed(server.name)" class="tools-list">
           <button
             v-for="tool in server.tools"
             :key="tool.name"
@@ -190,6 +301,36 @@ function clearSearch() {
   color: var(--c-primary);
 }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.toggle-all-btn {
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid var(--c-border);
+  border-radius: 4px;
+  color: var(--c-text-muted);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.toggle-all-btn:hover {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+  border-color: var(--c-primary);
+}
+
+.toggle-all-btn .material-symbols-outlined {
+  font-size: 18px;
+}
+
 .tool-count {
   font-size: 0.75rem;
   color: var(--c-text-muted);
@@ -234,7 +375,6 @@ function clearSearch() {
   gap: 10px;
   padding: 12px 16px;
   border-bottom: var(--border-base);
-  background: rgba(0, 0, 0, 0.1);
 }
 
 .search-box {
@@ -243,7 +383,6 @@ function clearSearch() {
   align-items: center;
   gap: 8px;
   padding: 0 12px;
-  background: var(--bg-main);
   border: 1px solid var(--c-border);
   border-radius: 6px;
 }
@@ -292,32 +431,150 @@ function clearSearch() {
   font-size: 16px;
 }
 
-.server-filter {
+/* Custom Server Dropdown */
+.server-dropdown-wrapper {
+  position: relative;
+  min-width: 140px;
+}
+
+.server-dropdown-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
   padding: 8px 12px;
-  background: var(--bg-main);
+  background: var(--bg-card, #1a1a2e);
   border: 1px solid var(--c-border);
   border-radius: 6px;
   color: var(--c-text-main);
   font-size: 0.85rem;
-  min-width: 140px;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
 }
 
-.server-filter:focus {
-  outline: none;
+.server-dropdown-trigger:hover {
   border-color: var(--c-primary);
+}
+
+.trigger-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trigger-arrow {
+  font-size: 18px !important;
+  color: var(--c-text-muted);
+  flex-shrink: 0;
+}
+
+.server-dropdown-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  min-width: 180px;
+  background: var(--bg-card, #1a1a2e);
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  z-index: 200;
+  overflow: hidden;
+}
+
+.dropdown-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--c-border);
+}
+
+.dropdown-search .material-symbols-outlined {
+  font-size: 16px;
+  color: var(--c-text-muted);
+}
+
+.dropdown-search-input {
+  flex: 1;
+  padding: 4px 0;
+  background: transparent;
+  border: none;
+  color: var(--c-text-main);
+  font-size: 0.8rem;
+  outline: none;
+}
+
+.dropdown-search-input::placeholder {
+  color: var(--c-text-muted);
+}
+
+.dropdown-options {
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.dropdown-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  color: var(--c-text-main);
+  font-size: 0.8rem;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+
+.dropdown-option:hover {
+  background: var(--c-primary-dim);
+}
+
+.dropdown-option.active {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
+.dropdown-empty {
+  padding: 12px;
+  text-align: center;
+  font-size: 0.8rem;
+  color: var(--c-text-muted);
+}
+
+.dropdown-fade-enter-active {
+  transition: all 0.15s ease;
+}
+.dropdown-fade-leave-active {
+  transition: all 0.1s ease;
+}
+.dropdown-fade-enter-from,
+.dropdown-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
 }
 
 .servers-list {
   flex: 1;
   overflow-y: auto;
+  padding: 16px;
 }
 
 .server-section {
-  border-bottom: var(--border-base);
+  margin-bottom: 12px;
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+  overflow: hidden;
 }
 
-.server-section:last-child {
-  border-bottom: none;
+.server-section.collapsed {
+  margin-bottom: 8px;
 }
 
 .server-header {
@@ -325,7 +582,12 @@ function clearSearch() {
   justify-content: space-between;
   align-items: center;
   padding: 12px 16px;
-  background: rgba(0, 0, 0, 0.2);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.server-header:hover {
+  background: var(--c-primary-dim);
 }
 
 .server-name {
@@ -334,6 +596,12 @@ function clearSearch() {
   gap: 8px;
   font-size: 0.8rem;
   font-weight: 600;
+}
+
+.expand-icon {
+  font-size: 18px !important;
+  color: var(--c-text-muted) !important;
+  transition: transform 0.2s ease;
 }
 
 .status-dot {
@@ -358,6 +626,8 @@ function clearSearch() {
 .tools-list {
   display: flex;
   flex-direction: column;
+  padding: 8px;
+  gap: 6px;
 }
 
 .tool-item {
@@ -365,26 +635,23 @@ function clearSearch() {
   flex-direction: column;
   align-items: flex-start;
   gap: 4px;
-  padding: 12px 16px;
-  background: transparent;
-  border: none;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  padding: 12px 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
   cursor: pointer;
   text-align: left;
   transition: all 0.15s ease;
 }
 
-.tool-item:last-child {
-  border-bottom: none;
-}
-
 .tool-item:hover {
+  border-color: var(--c-primary-dim);
   background: var(--c-primary-dim);
 }
 
 .tool-item.selected {
   background: var(--c-primary-dim);
-  border-left: 3px solid var(--c-primary);
+  border-color: var(--c-primary);
 }
 
 .tool-name {

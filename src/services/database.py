@@ -1409,6 +1409,22 @@ class DatabaseService:
             print(f"Error updating PDF chat message blocks: {e}")
             return False
 
+    def update_pdf_chat_message_content(self, message_id: str, content: str) -> bool:
+        """更新消息内容（用于流式响应期间增量保存）"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    UPDATE pdf_chat_messages
+                    SET content = ?
+                    WHERE id = ?
+                """, (content, message_id))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating PDF chat message content: {e}")
+            return False
+
     def delete_pdf_chat_messages_from(self, thread_id: str, message_id: str) -> int:
         """删除从指定消息开始的所有后续消息（包括指定消息）
 

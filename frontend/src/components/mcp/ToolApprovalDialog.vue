@@ -198,52 +198,41 @@ onUnmounted(() => {
 
 <style scoped>
 .approval-dialog {
-  background: var(--bg-secondary);
-  border: 1px solid var(--c-primary);
-  border-radius: 12px;
-  padding: 16px;
-  max-width: 400px;
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
-  animation: slideIn 0.2s ease-out;
-}
-
-@keyframes slideIn {
-  from {
-    opacity: 0;
-    transform: translateY(-10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+  background: var(--bg-card, #1a1a2e);
+  border: 1px solid var(--c-border, rgba(255, 255, 255, 0.15));
+  border-left: 3px solid var(--c-primary, #00f2ff);
+  border-radius: 8px;
+  padding: 14px 16px;
 }
 
 .dialog-header {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .dialog-header .icon {
-  font-size: 24px;
-  color: var(--c-primary);
+  font-size: 20px;
+  color: var(--c-primary, #00f2ff);
 }
 
 .dialog-header h3 {
   flex: 1;
   margin: 0;
-  font-size: 1rem;
-  color: var(--c-text-main);
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--c-text-main, #e6e6e6);
 }
 
 .countdown {
-  font-size: 0.85rem;
+  font-size: 0.8rem;
   font-weight: 600;
-  padding: 4px 8px;
-  background: var(--c-primary-dim);
-  color: var(--c-primary);
+  padding: 2px 8px;
+  background: var(--c-primary-dim, rgba(0, 242, 255, 0.15));
+  color: var(--c-primary, #00f2ff);
   border-radius: 4px;
+  font-variant-numeric: tabular-nums;
 }
 
 .countdown.urgent {
@@ -258,49 +247,49 @@ onUnmounted(() => {
 }
 
 .dialog-content {
-  margin-bottom: 16px;
+  margin-bottom: 12px;
 }
 
 .description {
-  margin: 0 0 12px 0;
-  font-size: 0.85rem;
-  color: var(--c-text-muted);
+  margin: 0 0 8px 0;
+  font-size: 0.8rem;
+  color: var(--c-text-muted, #94a3b8);
 }
 
 .tool-info {
-  background: var(--bg-main);
-  border-radius: 8px;
-  padding: 12px;
+  background: var(--bg-panel, rgba(20, 26, 35, 0.7));
+  border-radius: 6px;
+  padding: 8px 10px;
 }
 
 .info-row {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 4px 0;
+  gap: 10px;
+  padding: 3px 0;
 }
 
 .info-row .label {
-  font-size: 0.8rem;
-  color: var(--c-text-muted);
-  min-width: 50px;
+  font-size: 0.75rem;
+  color: var(--c-text-muted, #94a3b8);
+  min-width: 40px;
 }
 
 .info-row .value {
-  font-size: 0.9rem;
-  color: var(--c-text-main);
+  font-size: 0.85rem;
+  color: var(--c-text-main, #e6e6e6);
 }
 
 .tool-name {
   font-weight: 600;
-  color: var(--c-primary) !important;
+  color: var(--c-primary, #00f2ff) !important;
 }
 
 .server-name {
-  font-size: 0.85rem !important;
-  padding: 2px 8px;
-  background: var(--c-primary-dim);
-  border-radius: 4px;
+  font-size: 0.8rem !important;
+  padding: 1px 6px;
+  background: var(--c-primary-dim, rgba(0, 242, 255, 0.15));
+  border-radius: 3px;
 }
 
 .args-row .value {
@@ -311,23 +300,23 @@ onUnmounted(() => {
 }
 
 .expand-icon {
-  font-size: 18px;
-  color: var(--c-text-muted);
+  font-size: 16px;
+  color: var(--c-text-muted, #94a3b8);
 }
 
 .args-detail {
-  margin-top: 8px;
-  background: var(--bg-main);
-  border-radius: 8px;
-  padding: 12px;
-  max-height: 150px;
+  margin-top: 6px;
+  background: var(--bg-panel, rgba(20, 26, 35, 0.7));
+  border-radius: 6px;
+  padding: 8px 10px;
+  max-height: 120px;
   overflow: auto;
 }
 
 .args-detail pre {
   margin: 0;
-  font-size: 0.8rem;
-  color: var(--c-text-main);
+  font-size: 0.75rem;
+  color: var(--c-text-main, #e6e6e6);
   white-space: pre-wrap;
   word-break: break-all;
 }
@@ -335,20 +324,20 @@ onUnmounted(() => {
 .remember-choice {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-top: 12px;
-  font-size: 0.85rem;
-  color: var(--c-text-muted);
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 0.8rem;
+  color: var(--c-text-muted, #94a3b8);
   cursor: pointer;
 }
 
 .remember-choice input {
-  accent-color: var(--c-primary);
+  accent-color: var(--c-primary, #00f2ff);
 }
 
 .dialog-actions {
   display: flex;
-  gap: 12px;
+  gap: 8px;
 }
 
 .dialog-actions button {
@@ -356,14 +345,14 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 10px 16px;
+  gap: 5px;
+  padding: 7px 12px;
   border: none;
-  border-radius: 8px;
-  font-size: 0.9rem;
+  border-radius: 6px;
+  font-size: 0.85rem;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: all 0.15s ease;
 }
 
 .dialog-actions button:disabled {
@@ -372,21 +361,21 @@ onUnmounted(() => {
 }
 
 .dialog-actions button .material-symbols-outlined {
-  font-size: 18px;
+  font-size: 16px;
 }
 
 .btn-reject {
-  background: rgba(239, 68, 68, 0.15);
-  color: rgb(239, 68, 68);
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--c-alert, rgb(239, 68, 68));
 }
 
 .btn-reject:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.25);
+  background: rgba(239, 68, 68, 0.22);
 }
 
 .btn-approve {
-  background: var(--c-primary);
-  color: white;
+  background: var(--c-primary, #00f2ff);
+  color: #fff;
 }
 
 .btn-approve:hover:not(:disabled) {

@@ -13,6 +13,7 @@ import McpTelemetry from '@/components/mcp/McpTelemetry.vue'
 import McpPermissions from '@/components/mcp/McpPermissions.vue'
 import McpApprovals from '@/components/mcp/McpApprovals.vue'
 import McpTasks from '@/components/mcp/McpTasks.vue'
+import ServerToolsManager from '@/components/mcp/ServerToolsManager.vue'
 import { useToast } from '@/composables/useToast'
 import { useMcpStore } from '@/stores/mcp'
 import {
@@ -46,6 +47,10 @@ const activeTab = ref<TabType>('servers')
 const showLogsPanel = ref(false)
 const logsServer = ref<MCPServer | null>(null)
 
+// Server management panel state
+const showServerManager = ref(false)
+const managingServer = ref<MCPServer | null>(null)
+
 // Delete confirmation state
 const showDeleteConfirm = ref(false)
 const serverToDelete = ref<string | null>(null)
@@ -54,10 +59,27 @@ const serverToDelete = ref<string | null>(null)
 const selectedServers = ref<Set<string>>(new Set())
 const batchOperating = ref(false)
 
+// Expand all state
+const allExpanded = ref(false)
+
+// Server search
+const serverSearch = ref('')
+
 // Computed
 const runningCount = computed(() => servers.value.filter(s => s.running).length)
 const totalTools = computed(() => servers.value.reduce((sum, s) => sum + (s.tools_count ?? s.tools?.length ?? 0), 0))
 const installedServerNames = computed(() => servers.value.map(s => s.name))
+
+// Filtered servers based on search
+const filteredServers = computed(() => {
+  const query = serverSearch.value.toLowerCase().trim()
+  if (!query) return servers.value
+  return servers.value.filter(s =>
+    s.name.toLowerCase().includes(query) ||
+    s.description?.toLowerCase().includes(query) ||
+    s.command?.toLowerCase().includes(query)
+  )
+})
 
 const hasSelection = computed(() => selectedServers.value.size > 0)
 const allSelected = computed(() =>
@@ -194,6 +216,22 @@ function closeLogsPanel() {
   logsServer.value = null
 }
 
+function handleManageServer(server: MCPServer) {
+  managingServer.value = server
+  showServerManager.value = true
+}
+
+function closeServerManager() {
+  showServerManager.value = false
+  managingServer.value = null
+}
+
+function handleExecuteFromManager(tool: MCPTool) {
+  selectedTool.value = tool
+  closeServerManager()
+  activeTab.value = 'tools'
+}
+
 function handleServerInstalled() {
   loadServers()
   activeTab.value = 'servers'
@@ -220,6 +258,10 @@ function toggleAllServers() {
 
 function clearSelection() {
   selectedServers.value = new Set()
+}
+
+function toggleAllExpanded() {
+  allExpanded.value = !allExpanded.value
 }
 
 // Batch operations
@@ -406,14 +448,6 @@ onUnmounted(() => {
       </button>
       <button
         class="tab"
-        :class="{ active: activeTab === 'registry' }"
-        @click="activeTab = 'registry'"
-      >
-        <span class="material-symbols-outlined">extension</span>
-        REGISTRY
-      </button>
-      <button
-        class="tab"
         :class="{ active: activeTab === 'permissions' }"
         @click="activeTab = 'permissions'"
       >
@@ -458,6 +492,14 @@ onUnmounted(() => {
         <span class="material-symbols-outlined">settings</span>
         SETTINGS
       </button>
+      <button
+        class="tab"
+        :class="{ active: activeTab === 'registry' }"
+        @click="activeTab = 'registry'"
+      >
+        <span class="material-symbols-outlined">extension</span>
+        REGISTRY
+      </button>
     </div>
 
     <!-- Loading -->
@@ -495,35 +537,55 @@ onUnmounted(() => {
               {{ selectedServers.size }} selected
             </span>
           </div>
-          <div v-if="hasSelection" class="batch-actions">
-            <button
-              class="batch-btn start"
-              :disabled="batchOperating || selectedStoppedCount === 0"
-              @click="batchStartServers"
-            >
-              <span class="material-symbols-outlined">play_arrow</span>
-              Start ({{ selectedStoppedCount }})
+          <div class="toolbar-right">
+            <button class="expand-all-btn" @click="toggleAllExpanded">
+              <span class="material-symbols-outlined">
+                {{ allExpanded ? 'unfold_less' : 'unfold_more' }}
+              </span>
+              <span>{{ allExpanded ? '全部收起' : '全部展开' }}</span>
             </button>
-            <button
-              class="batch-btn stop"
-              :disabled="batchOperating || selectedRunningCount === 0"
-              @click="batchStopServers"
-            >
-              <span class="material-symbols-outlined">stop</span>
-              Stop ({{ selectedRunningCount }})
-            </button>
-            <button
-              class="batch-btn"
-              :disabled="batchOperating"
-              @click="batchRestartServers"
-            >
-              <span class="material-symbols-outlined">restart_alt</span>
-              Restart All
-            </button>
-            <button class="batch-btn cancel" @click="clearSelection">
-              <span class="material-symbols-outlined">close</span>
-              Clear
-            </button>
+            <template v-if="hasSelection">
+              <button
+                class="batch-btn start"
+                :disabled="batchOperating || selectedStoppedCount === 0"
+                @click="batchStartServers"
+              >
+                <span class="material-symbols-outlined">play_arrow</span>
+                Start ({{ selectedStoppedCount }})
+              </button>
+              <button
+                class="batch-btn stop"
+                :disabled="batchOperating || selectedRunningCount === 0"
+                @click="batchStopServers"
+              >
+                <span class="material-symbols-outlined">stop</span>
+                Stop ({{ selectedRunningCount }})
+              </button>
+              <button
+                class="batch-btn"
+                :disabled="batchOperating"
+                @click="batchRestartServers"
+              >
+                <span class="material-symbols-outlined">restart_alt</span>
+                Restart All
+              </button>
+              <button class="batch-btn cancel" @click="clearSelection">
+                <span class="material-symbols-outlined">close</span>
+                Clear
+              </button>
+            </template>
+            <div class="search-box">
+              <span class="material-symbols-outlined">search</span>
+              <input
+                v-model="serverSearch"
+                type="text"
+                placeholder="搜索服务器..."
+                class="search-input"
+              />
+              <button v-if="serverSearch" class="clear-btn" @click="serverSearch = ''">
+                <span class="material-symbols-outlined">close</span>
+              </button>
+            </div>
           </div>
           <div v-if="batchOperating" class="batch-progress">
             <span class="material-symbols-outlined spinning">sync</span>
@@ -531,13 +593,20 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="servers-grid">
+        <div v-if="filteredServers.length === 0" class="empty-state">
+          <span class="material-symbols-outlined">search_off</span>
+          <p>没有匹配的服务器</p>
+          <button class="btn-ghost" @click="serverSearch = ''">清除搜索</button>
+        </div>
+
+        <div v-else class="servers-grid">
           <ServerCard
-            v-for="server in servers"
+            v-for="server in filteredServers"
             :key="server.name"
             :server="server"
             :selectable="true"
             :selected="selectedServers.has(server.name)"
+            :expanded="allExpanded"
             @start="handleStart"
             @stop="handleStop"
             @restart="handleRestart"
@@ -545,6 +614,7 @@ onUnmounted(() => {
             @delete="handleDelete"
             @view-logs="handleViewLogs"
             @toggle-select="toggleServerSelection"
+            @manage="handleManageServer"
           />
         </div>
       </template>
@@ -629,6 +699,19 @@ onUnmounted(() => {
       :visible="showLogsPanel"
       @close="closeLogsPanel"
     />
+
+    <!-- Server Tools Manager Panel -->
+    <Teleport to="body">
+      <div v-if="showServerManager && managingServer" class="server-manager-overlay" @click.self="closeServerManager">
+        <div class="server-manager-container">
+          <ServerToolsManager
+            :server="managingServer"
+            @close="closeServerManager"
+            @execute="handleExecuteFromManager"
+          />
+        </div>
+      </div>
+    </Teleport>
 
     <!-- Delete Confirmation -->
     <ConfirmDialog
@@ -837,6 +920,89 @@ onUnmounted(() => {
   gap: 12px;
 }
 
+.search-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  min-width: 200px;
+}
+
+.search-box .material-symbols-outlined {
+  font-size: 18px;
+  color: var(--c-text-muted);
+}
+
+.search-box .search-input {
+  flex: 1;
+  padding: 8px 0;
+  background: transparent;
+  border: none;
+  color: var(--c-text-main);
+  font-size: 0.85rem;
+}
+
+.search-box .search-input:focus {
+  outline: none;
+}
+
+.search-box .search-input::placeholder {
+  color: var(--c-text-muted);
+}
+
+.search-box .clear-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  background: transparent;
+  border: none;
+  color: var(--c-text-muted);
+  cursor: pointer;
+  border-radius: 4px;
+  transition: all 0.2s ease;
+}
+
+.search-box .clear-btn:hover {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
+.search-box .clear-btn .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.expand-all-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  background: transparent;
+  border: 1px solid var(--c-border);
+  color: var(--c-text-muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.expand-all-btn:hover {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+  border-color: var(--c-primary);
+}
+
+.expand-all-btn .material-symbols-outlined {
+  font-size: 18px;
+}
+
 .select-all-btn {
   display: flex;
   align-items: center;
@@ -972,5 +1138,40 @@ onUnmounted(() => {
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+/* Server Manager Overlay */
+.server-manager-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.75);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+  padding: 20px;
+}
+
+.server-manager-container {
+  width: 100%;
+  max-width: 700px;
+  height: 80vh;
+  max-height: 600px;
+  background: var(--bg-card, #1a1a2e);
+  border-radius: 12px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+  animation: slideIn 0.2s ease-out;
+}
+
+@keyframes slideIn {
+  from {
+    opacity: 0;
+    transform: translateY(-20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 </style>

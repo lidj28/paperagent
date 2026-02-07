@@ -23,6 +23,7 @@ import {
   streamChat,
   type ThreadInfo,
 } from '@/api/pdfChat'
+import * as mcpApi from '@/api/mcp'
 import ModelSelector from '@/components/chat/ModelSelector.vue'
 import AttachmentBar from '@/components/pdf-chat/chat/AttachmentBar.vue'
 import BlockRenderer from '@/components/chat/blocks/BlockRenderer.vue'
@@ -92,6 +93,39 @@ const pendingApproval = ref<{
   arguments: Record<string, unknown>
   callId: string
 } | null>(null)
+
+// Approval polling during streaming
+let approvalPollTimer: ReturnType<typeof setInterval> | null = null
+
+function startApprovalPolling() {
+  if (approvalPollTimer) return
+  approvalPollTimer = setInterval(async () => {
+    // Only poll when streaming and no dialog already shown
+    if (!state.value.isStreaming || pendingApproval.value) return
+    try {
+      const result = await mcpApi.listPendingApprovals()
+      if (result.requests && result.requests.length > 0) {
+        const req = result.requests[0]
+        pendingApproval.value = {
+          requestId: req.id,
+          toolName: req.tool_name,
+          serverName: req.server_name,
+          arguments: req.arguments || {},
+          callId: '',
+        }
+      }
+    } catch {
+      // Ignore poll errors
+    }
+  }, 2000)
+}
+
+function stopApprovalPolling() {
+  if (approvalPollTimer) {
+    clearInterval(approvalPollTimer)
+    approvalPollTimer = null
+  }
+}
 
 // Thread sidebar resize state
 const sidebarWidth = ref(240)
@@ -240,6 +274,7 @@ onUnmounted(() => {
     abortController.value.abort()
     abortController.value = null
   }
+  stopApprovalPolling()
 })
 
 // Cleanup on unmount
@@ -358,6 +393,7 @@ async function handleSend() {
 
   state.value.isStreaming = true
   state.value.error = null
+  startApprovalPolling()
 
   try {
     // Get provider configuration for tool calling
@@ -393,133 +429,118 @@ async function handleSend() {
       currentThreadId.value,
       abortController.value.signal,
       mcpMode.value,
-      selectedMcpServers.value,
+      mcpMode.value === 'manual' ? selectedMcpServers.value : undefined,
       providerConfig,
-      systemPrompt.value,
+      systemPrompt.value || undefined,
     )
 
     for await (const event of generator) {
-      switch (event.type) {
-        case 'chunk':
-          if (event.content) {
-            messagesStore.appendStreamingText(assistantMsgId, event.content)
-          }
-          break
-        case 'tool_call':
-          // Add tool call as a proper block with call_id for precise matching
-          if (event.tool) {
-            const blockId = event.call_id || `block_${crypto.randomUUID()}`
-            messagesStore.addBlockToMessage(assistantMsgId, {
-              id: blockId,
-              type: MessageBlockType.TOOL_CALL,
-              toolName: event.tool,
-              toolId: blockId,
-              toolCallId: blockId,  // Use blockId (which is event.call_id or fallback)
-              arguments: event.args || {},
-              status: 'running',
-            } as ToolCallBlock)
-          }
-          break
-        case 'tool_result':
-          // Update tool call block with result using call_id for precise matching
-          {
-            const currentMsg = messagesStore.getMessage(assistantMsgId)
-            if (currentMsg && event.call_id) {
-              // Find block by call_id for precise matching
-              const matchingBlock = currentMsg.blocks.find(
-                b => b.type === MessageBlockType.TOOL_CALL && ((b as ToolCallBlock).toolCallId === event.call_id || b.id === event.call_id)
-              ) as ToolCallBlock | undefined
-              if (matchingBlock) {
-                messagesStore.applyBlockOperation({
-                  type: 'update',
-                  blockId: matchingBlock.id,
-                  updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
-                })
-              }
-            } else if (currentMsg) {
-              // Fallback: find the last running tool call block (legacy behavior)
-              console.warn('[ChatPanel] tool_result event missing call_id, using fallback matching. This may cause issues with concurrent tool calls.')
-              const lastRunningToolBlock = [...currentMsg.blocks].reverse().find(
-                b => b.type === MessageBlockType.TOOL_CALL && b.status === 'running'
-              ) as ToolCallBlock | undefined
-              if (lastRunningToolBlock) {
-                messagesStore.applyBlockOperation({
-                  type: 'update',
-                  blockId: lastRunningToolBlock.id,
-                  updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
-                })
-              }
-            }
-          }
-          break
-        case 'pending_approval':
-          // Tool requires user approval before execution
-          if (event.request_id && event.tool) {
-            // Parse server name from tool name (format: mcp__{server}__{tool})
-            const toolParts = event.tool.match(/^mcp__(.+?)__(.+)$/)
-            const serverName = toolParts ? toolParts[1] : 'unknown'
-            const toolName = toolParts ? toolParts[2] : event.tool
-
-            // Update tool block status to 'pending_approval'
-            const currentMsg = messagesStore.getMessage(assistantMsgId)
-            if (currentMsg && event.call_id) {
-              const matchingBlock = currentMsg.blocks.find(
-                b => b.type === MessageBlockType.TOOL_CALL && ((b as ToolCallBlock).toolCallId === event.call_id || b.id === event.call_id)
-              ) as ToolCallBlock | undefined
-              if (matchingBlock) {
-                messagesStore.applyBlockOperation({
-                  type: 'update',
-                  blockId: matchingBlock.id,
-                  updates: { status: 'pending_approval' } as Partial<ToolCallBlock>,
-                })
-              }
-            }
-
-            // Show approval dialog
-            pendingApproval.value = {
-              requestId: event.request_id,
-              toolName: toolName,
-              serverName: serverName,
-              arguments: event.args || {},
-              callId: event.call_id,
-            }
-          }
-          break
-        case 'done': {
-          const newMessageId = event.message_id
-          if (newMessageId && newMessageId !== assistantMsgId) {
-            messagesStore.replaceMessageId(assistantMsgId, newMessageId)
-            assistantMsgId = newMessageId
-          }
-          messagesStore.finishStreaming(assistantMsgId)
-          // Save blocks to backend
-          {
-            const finalMsg = messagesStore.getMessage(assistantMsgId)
-            if (finalMsg && finalMsg.blocks.length > 0) {
-              const blocksToSave = finalMsg.blocks.map(b => {
-                const block = b as ToolCallBlock
-                return {
-                  id: b.id,
-                  type: b.type,
-                  toolName: block.toolName,
-                  toolId: block.toolId,
-                  toolCallId: block.toolCallId,
-                  arguments: block.arguments ?? (b as any).args,
-                  result: block.result,
-                  status: b.status,
-                }
-              })
-              updateMessageBlocks(assistantMsgId, blocksToSave).catch(e => {
-                console.error('Failed to save message blocks:', e)
-              })
-            }
-          }
-          break
+      if (event.type === 'chunk' && event.content) {
+        const currentMsg = messagesStore.getMessage(assistantMsgId)
+        if (currentMsg) {
+          messagesStore.updateMessage(assistantMsgId, {
+            content: (currentMsg.content || '') + event.content,
+          })
         }
-        case 'error':
-          state.value.error = event.content || 'Stream error'
-          messagesStore.setMessageStatus(assistantMsgId, 'error')
-          break
+      } else if (event.type === 'tool_call' && event.tool) {
+        const blockId = event.call_id || `block_${crypto.randomUUID()}`
+        messagesStore.addBlockToMessage(assistantMsgId, {
+          id: blockId,
+          type: MessageBlockType.TOOL_CALL,
+          toolName: event.tool,
+          toolId: blockId,
+          toolCallId: blockId,
+          arguments: event.args || {},
+          status: 'running',
+        } as ToolCallBlock)
+      } else if (event.type === 'tool_result') {
+        const currentMsg = messagesStore.getMessage(assistantMsgId)
+        if (currentMsg && event.call_id) {
+          const matchingBlock = currentMsg.blocks.find(
+            b => b.type === MessageBlockType.TOOL_CALL && ((b as ToolCallBlock).toolCallId === event.call_id || b.id === event.call_id)
+          ) as ToolCallBlock | undefined
+          if (matchingBlock) {
+            messagesStore.applyBlockOperation({
+              type: 'update',
+              blockId: matchingBlock.id,
+              updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
+            })
+          }
+        } else if (currentMsg) {
+          console.warn('[ChatPanel] tool_result event missing call_id, using fallback matching.')
+          const lastRunningToolBlock = [...currentMsg.blocks].reverse().find(
+            b => b.type === MessageBlockType.TOOL_CALL && b.status === 'running'
+          ) as ToolCallBlock | undefined
+          if (lastRunningToolBlock) {
+            messagesStore.applyBlockOperation({
+              type: 'update',
+              blockId: lastRunningToolBlock.id,
+              updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
+            })
+          }
+        }
+      } else if (event.type === 'pending_approval') {
+        if (event.request_id && event.tool) {
+          const toolParts = event.tool.match(/^mcp__(.+?)__(.+)$/)
+          const serverName = toolParts ? toolParts[1] : 'unknown'
+          const toolName = toolParts ? toolParts[2] : event.tool
+
+          const currentMsg = messagesStore.getMessage(assistantMsgId)
+          if (currentMsg && event.call_id) {
+            const matchingBlock = currentMsg.blocks.find(
+              b => b.type === MessageBlockType.TOOL_CALL && ((b as ToolCallBlock).toolCallId === event.call_id || b.id === event.call_id)
+            ) as ToolCallBlock | undefined
+            if (matchingBlock) {
+              messagesStore.applyBlockOperation({
+                type: 'update',
+                blockId: matchingBlock.id,
+                updates: { status: 'pending_approval' } as Partial<ToolCallBlock>,
+              })
+            }
+          }
+
+          pendingApproval.value = {
+            requestId: event.request_id,
+            toolName: toolName,
+            serverName: serverName,
+            arguments: event.args || {},
+            callId: event.call_id,
+          }
+        }
+      } else if (event.type === 'done') {
+        const newMessageId = event.message_id
+        if (newMessageId && newMessageId !== assistantMsgId) {
+          messagesStore.replaceMessageId(assistantMsgId, newMessageId)
+          assistantMsgId = newMessageId
+        }
+        messagesStore.finishStreaming(assistantMsgId)
+        const finalMsg = messagesStore.getMessage(assistantMsgId)
+        if (finalMsg && finalMsg.blocks.length > 0) {
+          const blocksToSave = finalMsg.blocks.map(b => {
+            const block = b as ToolCallBlock
+            return {
+              id: b.id,
+              type: b.type,
+              toolName: block.toolName,
+              toolId: block.toolId,
+              toolCallId: block.toolCallId,
+              arguments: block.arguments ?? (b as any).args,
+              result: block.result,
+              status: b.status,
+            }
+          })
+          updateMessageBlocks(assistantMsgId, blocksToSave).catch(e => {
+            console.error('Failed to save message blocks:', e)
+          })
+        }
+      } else if (event.type === 'error') {
+        messagesStore.setMessageStatus(assistantMsgId, 'error')
+        const currentMsg = messagesStore.getMessage(assistantMsgId)
+        if (currentMsg) {
+          messagesStore.updateMessage(assistantMsgId, {
+            content: currentMsg.content + `\n\nError: ${event.content || 'Unknown error'}`,
+          })
+        }
       }
     }
 
@@ -530,17 +551,16 @@ async function handleSend() {
     }
 
   } catch (e) {
-    if (e instanceof Error && e.name === 'AbortError') {
-      // User cancelled - mark as aborted/stopped
-      messagesStore.finishStreaming(assistantMsgId)
-      state.value.error = null
-    } else {
-      state.value.error = e instanceof Error ? e.message : 'Unknown error'
+    if ((e as Error).name !== 'AbortError') {
+      console.error('Streaming error:', e)
       messagesStore.setMessageStatus(assistantMsgId, 'error')
+    } else {
+      messagesStore.finishStreaming(assistantMsgId)
     }
   } finally {
     state.value.isStreaming = false
     abortController.value = null
+    stopApprovalPolling()
     scrollToBottom()
   }
 }
@@ -793,6 +813,7 @@ async function handleRegenerate(originalAssistantMsgId: string) {
   // Stream new response into the existing message slot
   state.value.isStreaming = true
   abortController.value = new AbortController()
+  startApprovalPolling()
 
   try {
     // Get provider configuration for tool calling
@@ -916,6 +937,7 @@ async function handleRegenerate(originalAssistantMsgId: string) {
   } finally {
     state.value.isStreaming = false
     abortController.value = null
+    stopApprovalPolling()
   }
 }
 
@@ -1128,6 +1150,22 @@ async function handleDeleteMessage(messageId: string) {
       {{ state.error }}
     </div>
 
+    <!-- Tool Approval - 内联在输入框上方 -->
+    <Transition name="approval-expand">
+      <div v-if="pendingApproval" class="approval-inline">
+        <ToolApprovalDialog
+          :request-id="pendingApproval.requestId"
+          :tool-name="pendingApproval.toolName"
+          :server-name="pendingApproval.serverName"
+          :arguments="pendingApproval.arguments"
+          :timeout="60"
+          @approved="handleApprovalApproved"
+          @rejected="handleApprovalRejected"
+          @expired="handleApprovalExpired"
+        />
+      </div>
+    </Transition>
+
     <!-- Input area -->
     <div class="input-area">
       <!-- Drag handle (input height resizer) -->
@@ -1256,23 +1294,6 @@ async function handleDeleteMessage(messageId: string) {
       </Transition>
     </Teleport>
 
-    <!-- Tool Approval Dialog -->
-    <Teleport to="body">
-      <Transition name="fade">
-        <div v-if="pendingApproval" class="approval-overlay">
-          <ToolApprovalDialog
-            :request-id="pendingApproval.requestId"
-            :tool-name="pendingApproval.toolName"
-            :server-name="pendingApproval.serverName"
-            :arguments="pendingApproval.arguments"
-            :timeout="60"
-            @approved="handleApprovalApproved"
-            @rejected="handleApprovalRejected"
-            @expired="handleApprovalExpired"
-          />
-        </div>
-      </Transition>
-    </Teleport>
   </div>
 </template>
 
@@ -1964,14 +1985,34 @@ async function handleDeleteMessage(messageId: string) {
   background: transparent !important;
 }
 
-/* Tool Approval Overlay */
-.approval-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.5);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 10002;
+/* Tool Approval - 内联在输入框上方，从底部展开 */
+.approval-inline {
+  padding: 8px 12px;
+  border-top: 1px solid var(--c-border, rgba(255, 255, 255, 0.1));
+  background: var(--bg-main, #0b0e14);
+}
+
+.approval-expand-enter-active {
+  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.approval-expand-leave-active {
+  transition: all 0.15s cubic-bezier(0.4, 0, 1, 1);
+}
+
+.approval-expand-enter-from {
+  opacity: 0;
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  overflow: hidden;
+}
+
+.approval-expand-leave-to {
+  opacity: 0;
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  overflow: hidden;
 }
 </style>
