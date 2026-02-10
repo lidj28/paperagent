@@ -11,6 +11,7 @@ const navItems = computed(() => [
   { name: 'Dashboard', icon: 'dashboard', route: '/' },
   { name: 'Library', icon: 'library_books', route: '/library' },
   { name: 'PDF Reader', icon: 'picture_as_pdf', route: pdfLayout.lastSessionId ? `/pdf-reader/${pdfLayout.lastSessionId}` : '/pdf-reader' },
+  { name: 'Assistants', icon: 'assistant', route: '/assistants' },
   { name: 'Agents', icon: 'smart_toy', route: '/agents' },
   { name: 'MCP', icon: 'extension', route: '/mcp' },
   { name: 'Skills', icon: 'psychology', route: '/skills' },

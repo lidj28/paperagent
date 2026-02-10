@@ -18,13 +18,14 @@ import {
   getThreadMessages,
   clearThreadMessages,
   deleteMessage,
-  deleteMessagesFrom,
   updateMessageBlocks,
   streamChat,
   type ThreadInfo,
 } from '@/api/pdfChat'
 import * as mcpApi from '@/api/mcp'
 import ModelSelector from '@/components/chat/ModelSelector.vue'
+import AssistantSelector from '@/components/assistant/AssistantSelector.vue'
+import { useAssistantsStore } from '@/stores/assistants'
 import AttachmentBar from '@/components/pdf-chat/chat/AttachmentBar.vue'
 import BlockRenderer from '@/components/chat/blocks/BlockRenderer.vue'
 import MarkdownRenderer from '@/components/chat/MarkdownRenderer.vue'
@@ -37,14 +38,21 @@ import ToolApprovalDialog from '@/components/mcp/ToolApprovalDialog.vue'
 import type { Message, ToolCallBlock } from '@/types/message'
 import { MessageBlockType } from '@/types/message'
 
+import type { SelectionContext } from '@/api/pdfChat'
+
 const props = defineProps<{
   sessionId: string
   /** Prompt injected from external source (e.g. quick action toolbar) */
   pendingPrompt?: string | null
+  /** Selection contexts from PDF viewer (quoted texts, supports multiple) */
+  selectionContexts?: SelectionContext[]
 }>()
 
 const emit = defineEmits<{
   promptConsumed: []
+  removeSelection: [index: number]
+  clearSelections: []
+  updateSelection: [index: number, text: string]
 }>()
 
 // Thread management state
@@ -56,7 +64,24 @@ const threadsLoading = ref(false)
 const providersStore = useProvidersStore()
 const messagesStore = useMessagesStore()
 const settingsStore = useSettingsStore()
+const assistantsStore = useAssistantsStore()
 const { systemPrompt } = usePdfChatSystemPrompt(toRef(props, 'sessionId'))
+
+// Assistant selection state
+const selectedAssistantId = ref<string | null>(null)
+const selectedAssistant = computed(() =>
+  selectedAssistantId.value
+    ? assistantsStore.assistants.find(a => a.id === selectedAssistantId.value) ?? null
+    : null
+)
+
+// Effective system prompt: assistant prompt overrides per-session prompt
+const effectiveSystemPrompt = computed(() => {
+  if (selectedAssistant.value?.systemPrompt) {
+    return selectedAssistant.value.systemPrompt
+  }
+  return systemPrompt.value
+})
 
 // Chat state (streaming + error)
 const state = ref({
@@ -216,6 +241,12 @@ const selectedMcpServers = computed({
 })
 const thinkingEffort = ref<ReasoningEffort>('off')
 const selectedKnowledgeBases = ref<string[]>([])
+const enablePdfContext = ref(true)  // PDF 上下文检索开关
+
+// Quote view/edit state
+const expandedQuoteIdx = ref<number | null>(null)
+const editingQuoteIdx = ref<number | null>(null)
+const editingQuoteText = ref('')
 
 // Input height drag state
 const inputHeight = ref(36)
@@ -251,6 +282,7 @@ const {
   removeAttachment,
   clearAttachments: clearAtts,
   handlePaste,
+  getAttachmentsForSend,
 } = useAttachments()
 
 // Quick prompts
@@ -264,6 +296,7 @@ const quickPrompts = [
 // Initialize on mount
 onMounted(async () => {
   providersStore.initialize()
+  assistantsStore.initialize()
   await loadDocumentText()
   await loadThreads()
   scrollToBottom()
@@ -361,8 +394,25 @@ async function handleSend() {
   const text = inputText.value.trim()
   if (!text || !canSend.value || !currentThreadId.value) return
 
+  // Collect attachments before clearing
+  const pendingAttachments = hasAttachments.value
+    ? await getAttachmentsForSend()
+    : undefined
+
   inputText.value = ''
   clearAtts()
+
+  // Build file blocks for attachment display in user message
+  const fileBlocks: import('@/types/message').FileBlock[] = (pendingAttachments || []).map(att => ({
+    id: crypto.randomUUID(),
+    type: MessageBlockType.FILE as const,
+    filename: att.name,
+    path: att.serverPath || '',
+    mimeType: att.mimeType,
+    size: att.size || 0,
+    status: 'complete' as const,
+    createdAt: Date.now(),
+  }))
 
   // Add user message to local store
   const userMsgId = crypto.randomUUID()
@@ -371,13 +421,13 @@ async function handleSend() {
     sessionId: props.sessionId,
     role: 'user',
     content: text,
-    blocks: [],
+    blocks: fileBlocks,
     status: 'complete',
     createdAt: new Date().toISOString(),
   })
 
   // Start streaming response
-  let assistantMsgId = crypto.randomUUID()
+  let assistantMsgId: string = crypto.randomUUID()
   messagesStore.addMessage({
     id: assistantMsgId,
     sessionId: props.sessionId,
@@ -422,16 +472,43 @@ async function handleSend() {
       providerConfig,
     })
 
+    // Consume selection contexts if present — merge multiple into one
+    let currentSelection: SelectionContext | undefined
+    if (props.selectionContexts && props.selectionContexts.length > 0) {
+      if (props.selectionContexts.length === 1) {
+        currentSelection = props.selectionContexts[0]
+      } else {
+        // Merge multiple selections into one combined context
+        const combinedText = props.selectionContexts
+          .map(s => s.text)
+          .join('\n---\n')
+        const first = props.selectionContexts[0]
+        currentSelection = {
+          text: combinedText,
+          type: first.type,
+          page: first.page,
+          bbox: first.bbox,
+        }
+      }
+      emit('clearSelections')
+    }
+
     const generator = streamChat(
       props.sessionId,
       text,
-      undefined,
+      currentSelection,
       currentThreadId.value,
       abortController.value.signal,
-      mcpMode.value,
+      selectedAssistant.value?.mcpMode || mcpMode.value,
       mcpMode.value === 'manual' ? selectedMcpServers.value : undefined,
       providerConfig,
-      systemPrompt.value || undefined,
+      effectiveSystemPrompt.value || undefined,
+      undefined,
+      thinkingEffort.value !== 'off' ? thinkingEffort.value : undefined,
+      selectedAssistantId.value || undefined,
+      selectedAssistant.value?.settings?.contextCount,
+      enablePdfContext.value,
+      pendingAttachments,
     )
 
     for await (const event of generator) {
@@ -442,6 +519,12 @@ async function handleSend() {
             content: (currentMsg.content || '') + event.content,
           })
         }
+      } else if (event.type === 'thinking_start') {
+        messagesStore.startThinkingBlock(assistantMsgId)
+      } else if (event.type === 'thinking_delta' && event.content) {
+        messagesStore.appendThinkingText(assistantMsgId, event.content)
+      } else if (event.type === 'thinking_complete') {
+        messagesStore.finishThinkingBlock(assistantMsgId)
       } else if (event.type === 'tool_call' && event.tool) {
         const blockId = event.call_id || `block_${crypto.randomUUID()}`
         messagesStore.addBlockToMessage(assistantMsgId, {
@@ -494,7 +577,7 @@ async function handleSend() {
               messagesStore.applyBlockOperation({
                 type: 'update',
                 blockId: matchingBlock.id,
-                updates: { status: 'pending_approval' } as Partial<ToolCallBlock>,
+                updates: { approval: 'pending' } as Partial<ToolCallBlock>,
               })
             }
           }
@@ -504,7 +587,7 @@ async function handleSend() {
             toolName: toolName,
             serverName: serverName,
             arguments: event.args || {},
-            callId: event.call_id,
+            callId: event.call_id || '',
           }
         }
       } else if (event.type === 'done') {
@@ -554,10 +637,13 @@ async function handleSend() {
     if ((e as Error).name !== 'AbortError') {
       console.error('Streaming error:', e)
       messagesStore.setMessageStatus(assistantMsgId, 'error')
-    } else {
-      messagesStore.finishStreaming(assistantMsgId)
     }
   } finally {
+    // Always finalize message if still streaming (handles abort, normal end, error)
+    const finalMsg = messagesStore.getMessage(assistantMsgId)
+    if (finalMsg && finalMsg.status === 'streaming') {
+      messagesStore.finishStreaming(assistantMsgId)
+    }
     state.value.isStreaming = false
     abortController.value = null
     stopApprovalPolling()
@@ -765,8 +851,9 @@ async function handleRetryFromUserMessage(userMsgId: string) {
     // but we could resend the user's query as a new message
     const userMsg = messages.value[userMsgIndex]
     if (userMsg && userMsg.content) {
-      // Just send the same message again
-      await handleSendMessage(userMsg.content)
+      // Set input and send
+      inputText.value = userMsg.content
+      await handleSend()
     }
   }
 }
@@ -834,11 +921,15 @@ async function handleRegenerate(originalAssistantMsgId: string) {
       undefined, // selection
       currentThreadId.value,
       abortController.value.signal,
-      mcpMode.value,
+      selectedAssistant.value?.mcpMode || mcpMode.value,
       mcpMode.value === 'manual' ? selectedMcpServers.value : undefined,
       providerConfig,
-      systemPrompt.value || undefined,
+      effectiveSystemPrompt.value || undefined,
       true, // regenerate: skip creating duplicate user message
+      thinkingEffort.value !== 'off' ? thinkingEffort.value : undefined,
+      selectedAssistantId.value || undefined,
+      selectedAssistant.value?.settings?.contextCount,
+      enablePdfContext.value,
     )
 
     for await (const event of generator) {
@@ -849,6 +940,12 @@ async function handleRegenerate(originalAssistantMsgId: string) {
             content: (currentMsg.content || '') + event.content,
           })
         }
+      } else if (event.type === 'thinking_start') {
+        messagesStore.startThinkingBlock(assistantMsgId)
+      } else if (event.type === 'thinking_delta' && event.content) {
+        messagesStore.appendThinkingText(assistantMsgId, event.content)
+      } else if (event.type === 'thinking_complete') {
+        messagesStore.finishThinkingBlock(assistantMsgId)
       } else if (event.type === 'tool_call' && event.tool) {
         // Add tool call block with call_id for precise matching
         const blockId = event.call_id || `block_${crypto.randomUUID()}`
@@ -935,6 +1032,10 @@ async function handleRegenerate(originalAssistantMsgId: string) {
       messagesStore.setMessageStatus(assistantMsgId, 'error')
     }
   } finally {
+    const finalMsg = messagesStore.getMessage(assistantMsgId)
+    if (finalMsg && finalMsg.status === 'streaming') {
+      messagesStore.finishStreaming(assistantMsgId)
+    }
     state.value.isStreaming = false
     abortController.value = null
     stopApprovalPolling()
@@ -1026,6 +1127,10 @@ async function handleDeleteMessage(messageId: string) {
             <span v-if="threads.length > 1" class="thread-count">{{ threads.length }}</span>
           </button>
           <ModelSelector :compact="true" :show-provider-name="false" />
+          <AssistantSelector
+            :assistants="assistantsStore.assistants"
+            v-model="selectedAssistantId"
+          />
         </div>
         <div class="header-right">
           <button class="header-btn" title="导出对话" @click="showExportDialog = true">
@@ -1123,6 +1228,21 @@ async function handleDeleteMessage(messageId: string) {
             </template>
             <template v-else>
               {{ msg.content }}
+              <!-- Attachment indicators for user messages -->
+              <div v-if="msg.blocks && msg.blocks.some(b => b.type === 'file')" class="user-attachments">
+                <div
+                  v-for="block in msg.blocks.filter(b => b.type === 'file')"
+                  :key="block.id"
+                  class="user-att-chip"
+                >
+                  <span class="material-symbols-outlined">{{
+                    (block as any).mimeType?.startsWith('image/') ? 'image'
+                    : (block as any).mimeType === 'application/pdf' ? 'picture_as_pdf'
+                    : 'description'
+                  }}</span>
+                  <span class="att-chip-name">{{ (block as any).filename }}</span>
+                </div>
+              </div>
             </template>
           </div>
 
@@ -1223,6 +1343,56 @@ async function handleDeleteMessage(messageId: string) {
         @remove="removeAttachment"
       />
 
+      <!-- Selection context indicator (multiple quotes) -->
+      <div v-if="selectionContexts && selectionContexts.length > 0" class="selection-indicator-group">
+        <div class="selection-header">
+          <span class="material-symbols-outlined">format_quote</span>
+          <span class="selection-count">{{ selectionContexts.length }} 条引用</span>
+          <button class="selection-clear" title="清除所有引用" @click="emit('clearSelections')">
+            <span class="material-symbols-outlined">delete_sweep</span>
+          </button>
+        </div>
+        <div class="selection-items">
+          <div v-for="(ctx, idx) in selectionContexts" :key="idx" class="selection-item" :class="{ expanded: expandedQuoteIdx === idx }">
+            <!-- Collapsed view -->
+            <div class="selection-item-header" @click="expandedQuoteIdx = expandedQuoteIdx === idx ? null : idx; editingQuoteIdx = null">
+              <span class="selection-text">{{ ctx.text.slice(0, 60) }}{{ ctx.text.length > 60 ? '...' : '' }}</span>
+              <span class="selection-page" v-if="ctx.page != null">p.{{ ctx.page + 1 }}</span>
+              <span class="material-symbols-outlined expand-icon">{{ expandedQuoteIdx === idx ? 'expand_less' : 'expand_more' }}</span>
+              <button class="selection-remove" title="移除此引用" @click.stop="emit('removeSelection', idx); if (expandedQuoteIdx === idx) expandedQuoteIdx = null">
+                <span class="material-symbols-outlined">close</span>
+              </button>
+            </div>
+            <!-- Expanded view -->
+            <div v-if="expandedQuoteIdx === idx" class="selection-expanded">
+              <template v-if="editingQuoteIdx === idx">
+                <textarea
+                  class="quote-edit-textarea"
+                  v-model="editingQuoteText"
+                  rows="3"
+                  @keydown.ctrl.enter="emit('updateSelection', idx, editingQuoteText); editingQuoteIdx = null"
+                  @keydown.escape="editingQuoteIdx = null"
+                ></textarea>
+                <div class="quote-edit-actions">
+                  <button class="quote-edit-btn save" @click="emit('updateSelection', idx, editingQuoteText); editingQuoteIdx = null">
+                    <span class="material-symbols-outlined">check</span> 保存
+                  </button>
+                  <button class="quote-edit-btn cancel" @click="editingQuoteIdx = null">
+                    <span class="material-symbols-outlined">close</span> 取消
+                  </button>
+                </div>
+              </template>
+              <template v-else>
+                <div class="quote-full-text">{{ ctx.text }}</div>
+                <button class="quote-edit-trigger" @click.stop="editingQuoteIdx = idx; editingQuoteText = ctx.text">
+                  <span class="material-symbols-outlined">edit</span> 编辑
+                </button>
+              </template>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="input-row">
         <button
           class="attach-btn"
@@ -1231,6 +1401,15 @@ async function handleDeleteMessage(messageId: string) {
           @click="triggerFileAttach"
         >
           <span class="material-symbols-outlined">attach_file</span>
+        </button>
+        <button
+          class="attach-btn"
+          :class="{ active: enablePdfContext }"
+          :title="enablePdfContext ? 'PDF 引用：开启' : 'PDF 引用：关闭'"
+          :disabled="state.isStreaming"
+          @click="enablePdfContext = !enablePdfContext"
+        >
+          <span class="material-symbols-outlined">{{ enablePdfContext ? 'description' : 'hide_source' }}</span>
         </button>
         <textarea
           v-model="inputText"
@@ -1652,6 +1831,85 @@ async function handleDeleteMessage(messageId: string) {
   background: var(--bg-panel);
 }
 
+/* Selection context indicator - multiple quotes */
+.selection-indicator-group {
+  border-bottom: 1px solid var(--c-primary);
+  background: var(--c-primary-dim);
+  font-size: 0.75rem;
+}
+
+.selection-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  color: var(--c-primary);
+}
+
+.selection-count {
+  flex: 1;
+  font-weight: 600;
+}
+
+.selection-items {
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 0 12px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.selection-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  background: rgba(0, 0, 0, 0.15);
+  border-radius: 4px;
+  color: var(--c-text-main);
+}
+
+.selection-header .material-symbols-outlined {
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.selection-text {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-style: italic;
+}
+
+.selection-clear,
+.selection-remove {
+  width: 18px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--c-text-muted);
+  cursor: pointer;
+  border-radius: 50%;
+  flex-shrink: 0;
+  transition: all 0.12s ease;
+}
+
+.selection-clear:hover,
+.selection-remove:hover {
+  background: rgba(255, 62, 62, 0.2);
+  color: var(--c-alert, #ff3e3e);
+}
+
+.selection-clear .material-symbols-outlined,
+.selection-remove .material-symbols-outlined {
+  font-size: 12px;
+}
+
 .input-row {
   display: flex;
   gap: 6px;
@@ -1686,6 +1944,46 @@ async function handleDeleteMessage(messageId: string) {
 
 .attach-btn .material-symbols-outlined {
   font-size: 18px;
+}
+
+.attach-btn.active {
+  color: var(--c-primary);
+}
+
+.attach-btn.active:hover:not(:disabled) {
+  color: var(--c-primary);
+  background: var(--c-primary-dim);
+}
+
+/* User message attachment chips */
+.user-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.user-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  background: rgba(255, 255, 255, 0.15);
+  border-radius: 12px;
+  font-size: 0.72rem;
+  color: inherit;
+  opacity: 0.85;
+}
+
+.user-att-chip .material-symbols-outlined {
+  font-size: 14px;
+}
+
+.att-chip-name {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .input-row textarea {
@@ -1983,6 +2281,11 @@ async function handleDeleteMessage(messageId: string) {
 <style>
 [data-theme="light"] .dialog-overlay {
   background: transparent !important;
+}
+
+/* Light theme: make attach/context buttons more visible */
+[data-theme="light"] .attach-btn:not(.active) {
+  color: #1F2937;
 }
 
 /* Tool Approval - 内联在输入框上方，从底部展开 */

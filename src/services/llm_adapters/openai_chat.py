@@ -206,6 +206,38 @@ class OpenAIChatAdapter(LLMAdapter):
                 logger.warning(f"Failed to parse tool call arguments: {tc}")
         return result
 
+    def _extract_text_and_reasoning(self, content: Any) -> tuple[str, str]:
+        """Extract text and reasoning content from OpenAI-compatible content formats."""
+        if isinstance(content, str):
+            return content, ""
+
+        text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, str):
+                    text_parts.append(part)
+                    continue
+                if not isinstance(part, dict):
+                    continue
+
+                part_type = part.get("type")
+                if part_type in ("text", "output_text"):
+                    text_parts.append(part.get("text", "") or "")
+                elif part_type in ("reasoning", "thinking"):
+                    reasoning_parts.append(
+                        part.get("text", "")
+                        or part.get("thinking", "")
+                        or part.get("reasoning", "")
+                        or ""
+                    )
+                elif "text" in part:
+                    # Fallback for providers that omit type fields
+                    text_parts.append(part.get("text", "") or "")
+
+        return "".join(text_parts), "".join(reasoning_parts)
+
     def _handle_error_response(self, response: httpx.Response) -> None:
         """处理错误响应"""
         status = response.status_code
@@ -359,8 +391,17 @@ class OpenAIChatAdapter(LLMAdapter):
             if message.get("tool_calls"):
                 tool_calls = self._parse_tool_calls(message["tool_calls"])
 
+            # Extract text and reasoning/thinking content (o1/o3/DeepSeek-R1 etc.)
+            text, reasoning_from_parts = self._extract_text_and_reasoning(message.get("content", ""))
+            reasoning = (
+                message.get("reasoning_content", "")
+                or message.get("reasoning", "")
+                or reasoning_from_parts
+                or ""
+            )
+
             return CompletionResponse(
-                text=message.get("content", "") or "",
+                text=text,
                 usage=UsageInfo(
                     input_tokens=usage_data.get("prompt_tokens", 0),
                     output_tokens=usage_data.get("completion_tokens", 0),
@@ -369,6 +410,7 @@ class OpenAIChatAdapter(LLMAdapter):
                 tool_calls=tool_calls,
                 finish_reason=choice.get("finish_reason", "stop"),
                 model=data.get("model", model),
+                thinking_content=reasoning,
                 raw_response=data,
             )
         except httpx.ConnectError as e:
@@ -465,8 +507,16 @@ class OpenAIChatAdapter(LLMAdapter):
                             if tc.get("function", {}).get("arguments"):
                                 collected_tool_calls[idx]["function"]["arguments"] += tc["function"]["arguments"]
 
-                    # 文本内容
-                    text = delta.get("content", "") or ""
+                    # Extract text + reasoning from OpenAI-compatible deltas
+                    text, reasoning_from_parts = self._extract_text_and_reasoning(delta.get("content", ""))
+
+                    # Reasoning/thinking content (o1/o3/DeepSeek-R1 etc.)
+                    thinking = (
+                        delta.get("reasoning_content", "")
+                        or delta.get("reasoning", "")
+                        or reasoning_from_parts
+                        or ""
+                    )
 
                     # 使用信息（最后一个块）
                     usage = None
@@ -485,6 +535,7 @@ class OpenAIChatAdapter(LLMAdapter):
 
                     yield StreamChunk(
                         text=text,
+                        thinking=thinking,
                         is_final=finish_reason is not None,
                         usage=usage,
                         tool_calls=tool_calls,

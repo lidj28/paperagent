@@ -162,6 +162,43 @@ class PDFChatService:
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
         return cleaned.strip()
 
+    def _resolve_effective_provider_type(
+        self,
+        provider_type: Optional[str],
+        api_host: Optional[str],
+        model_id: Optional[str],
+    ) -> str:
+        """Resolve provider type for adapters (handles OpenAI o-series routing)."""
+        if not provider_type:
+            return ""
+
+        pt = provider_type.lower()
+        model_lower = (model_id or "").lower()
+        is_direct_openai = not api_host or "api.openai.com" in (api_host or "")
+
+        effective = pt
+        if pt == "openai":
+            if re.match(r"^o\d", model_lower) and is_direct_openai:
+                effective = "openai-response"
+                logger.info(
+                    f"[PDF Chat] Detected OpenAI reasoning model {model_id} (direct), "
+                    "switching to openai-response adapter"
+                )
+            elif re.match(r"^o\d", model_lower):
+                logger.info(
+                    f"[PDF Chat] Detected reasoning model {model_id} via proxy {api_host}, "
+                    "keeping openai-chat adapter"
+                )
+
+        if effective == "openai-response" and not is_direct_openai:
+            logger.warning(
+                f"[PDF Chat] openai-response adapter not compatible with proxy {api_host}, "
+                "downgrading to openai-chat"
+            )
+            effective = "openai"
+
+        return effective
+
     async def create_session(
         self,
         pdf_content: bytes,
@@ -190,12 +227,17 @@ class PDFChatService:
         full_text = extract_result.get("text", "")
         page_count = extract_result.get("page_count", 0)
 
+        # 不再自动执行结构化解析，用户需手动触发
+        markdown_text = ""
+        structure_status = "disabled"
+        chunk_source = full_text
+
         # 如果没有提供标题，尝试从文本提取
         if not title:
             title = self._extract_title(full_text, filename)
 
         # 构建索引
-        chunks = chunk_text(full_text)
+        chunks = chunk_text(chunk_source)
         index = self._build_index(session_id, chunks)
 
         # 创建会话记录
@@ -212,6 +254,9 @@ class PDFChatService:
 
         # 保存到数据库 - 使用 mode='json' 确保 datetime 序列化为字符串
         session_data = session.model_dump(mode='json')
+        # 添加结构化解析相关字段
+        session_data['markdown_text'] = markdown_text
+        session_data['structure_status'] = structure_status
         if not self.db.add_pdf_chat_session(session_data):
             raise ValueError(f"Failed to save session to database: {session_id}")
 
@@ -237,6 +282,11 @@ class PDFChatService:
         mcp_mode: Optional[str] = None,
         mcp_servers: Optional[list[str]] = None,
         regenerate: bool = False,
+        reasoning_effort: Optional[str] = None,
+        assistant_id: Optional[str] = None,
+        context_count: Optional[int] = None,
+        enable_pdf_context: bool = True,
+        attachments: Optional[list] = None,
     ) -> AsyncGenerator[dict, None]:
         """执行问答（流式输出）
 
@@ -254,6 +304,7 @@ class PDFChatService:
             thread_id: 对话线程ID（可选）
             mcp_mode: MCP工具模式 (off/auto/manual)
             mcp_servers: 选中的MCP服务器列表（manual模式）
+            reasoning_effort: Thinking effort (off/low/medium/high)
 
         Yields:
             流式响应块：
@@ -290,17 +341,45 @@ class PDFChatService:
         # 加载索引
         index = await self._get_or_load_index(session_id, session_data)
         chunks = self._session_chunks.get(session_id, [])
+        logger.info(f"[PDF Chat] 索引加载: session={session_id}, index_size={len(index)}, chunks={len(chunks)}")
 
-        # 构建上下文（考虑选区）
-        context, relevant_chunks = self._build_context_with_selection(
-            message, selection, index, chunks, intent
-        )
+        # 构建上下文（考虑选区）- 如果禁用 PDF 上下文则跳过检索
+        if enable_pdf_context:
+            context, relevant_chunks = self._build_context_with_selection(
+                message, selection, index, chunks, intent
+            )
+            logger.info(f"[PDF Chat] RAG检索: relevant_chunks={len(relevant_chunks)}, context_len={len(context)}")
+        else:
+            context, relevant_chunks = "", []
+            logger.info("[PDF Chat] PDF上下文已禁用，跳过RAG检索")
 
         # 获取历史消息 (如果有 thread_id 则使用线程消息)
+        # context_count 覆盖 max_history
+        effective_history = context_count if context_count is not None else max_history
         if thread_id:
-            history = self._get_thread_history(thread_id, max_history)
+            history = self._get_thread_history(thread_id, effective_history)
         else:
-            history = self._get_chat_history(session_id, max_history)
+            history = self._get_chat_history(session_id, effective_history)
+
+        # 注入记忆上下文（如果助手启用了记忆）
+        memory_context = ""
+
+        # 处理附件内容（注入到上下文中）
+        attachment_context = ""
+        attachment_image_urls = []  # 图片附件的 data URL 列表
+        if attachments:
+            att_result = self._process_attachments(attachments)
+            attachment_context = att_result["text_context"]
+            attachment_image_urls = att_result["image_urls"]
+        if assistant_id:
+            try:
+                from src.services.assistant_service import get_assistant_service
+                from src.services.user_memory import get_user_memory_service
+                assistant = get_assistant_service().get_assistant(assistant_id)
+                if assistant and assistant.get('memoryEnabled'):
+                    memory_context = get_user_memory_service().get_memory_context(assistant_id)
+            except Exception:
+                pass  # 记忆服务不可用时静默跳过
 
         # 获取 MCP 工具（如果启用）
         mcp_tools = []
@@ -322,8 +401,15 @@ class PDFChatService:
                 effective_system_prompt = f"{hub_system_prompt}\n\n---\n\n{system_prompt}"
             else:
                 effective_system_prompt = hub_system_prompt
+        # 注入记忆上下文到系统提示
+        if memory_context:
+            if effective_system_prompt:
+                effective_system_prompt = f"{effective_system_prompt}\n\n{memory_context}"
+            else:
+                effective_system_prompt = memory_context
         prompt = self._build_prompt(
-            message, context, history, selection, intent, effective_system_prompt
+            message, context, history, selection, intent, effective_system_prompt,
+            attachment_context=attachment_context,
         )
         system_prompt_text = (effective_system_prompt or "").strip()
         user_prompt = prompt
@@ -366,6 +452,8 @@ class PDFChatService:
                 mcp_mode,
                 system_prompt=system_prompt_text,
                 user_prompt=user_prompt,
+                reasoning_effort=reasoning_effort,
+                image_urls=attachment_image_urls,
             ):
                 if event["type"] == "chunk":
                     assistant_content += event["content"]
@@ -479,6 +567,135 @@ class PDFChatService:
 
         return citations
 
+    def _process_attachments(self, attachments: list) -> dict:
+        """处理附件，提取内容和图片
+
+        Args:
+            attachments: AttachmentData 列表
+
+        Returns:
+            dict with:
+              - text_context: str  (文本/PDF 附件的提取内容)
+              - image_urls: list[dict]  (图片附件的 data URL，每项 {url, name})
+        """
+        import base64 as b64mod
+        text_parts = []
+        image_urls = []
+
+        for att in attachments:
+            att_name = att.name if hasattr(att, 'name') else att.get('name', 'unknown')
+            att_type = att.type if hasattr(att, 'type') else att.get('type', 'unknown')
+            att_base64 = att.base64 if hasattr(att, 'base64') else att.get('base64')
+            att_server_path = att.server_path if hasattr(att, 'server_path') else att.get('server_path')
+            att_mime = att.mime_type if hasattr(att, 'mime_type') else att.get('mime_type', '')
+
+            try:
+                if att_type == 'text':
+                    content = self._read_attachment_text(att_base64, att_server_path)
+                    if content:
+                        text_parts.append(f"[文件: {att_name}]\n{content[:10000]}")
+
+                elif att_type == 'pdf':
+                    content = self._read_attachment_pdf(att_base64, att_server_path)
+                    if content:
+                        text_parts.append(f"[PDF文件: {att_name}]\n{content[:20000]}")
+
+                elif att_type == 'image':
+                    # 构建 data URL 用于 vision API
+                    image_data_url = None
+                    if att_base64:
+                        mime = att_mime or 'image/png'
+                        image_data_url = f"data:{mime};base64,{att_base64}"
+                    elif att_server_path and Path(att_server_path).exists():
+                        raw = Path(att_server_path).read_bytes()
+                        encoded = b64mod.b64encode(raw).decode('utf-8')
+                        mime = att_mime or 'image/png'
+                        image_data_url = f"data:{mime};base64,{encoded}"
+
+                    if image_data_url:
+                        image_urls.append({"url": image_data_url, "name": att_name})
+                    else:
+                        text_parts.append(f"[图片附件: {att_name}] (无法读取图片数据)")
+
+            except Exception as e:
+                logger.warning(f"处理附件 {att_name} 失败: {e}")
+                text_parts.append(f"[附件: {att_name}] (处理失败)")
+
+        return {
+            "text_context": "\n\n".join(text_parts),
+            "image_urls": image_urls,
+        }
+
+    def _read_attachment_text(self, base64_data: Optional[str], server_path: Optional[str]) -> Optional[str]:
+        """读取文本附件内容"""
+        import base64
+        if base64_data:
+            try:
+                return base64.b64decode(base64_data).decode('utf-8', errors='replace')
+            except Exception:
+                return None
+        if server_path:
+            try:
+                return Path(server_path).read_text(encoding='utf-8', errors='replace')
+            except Exception:
+                return None
+        return None
+
+    def _read_attachment_pdf(self, base64_data: Optional[str], server_path: Optional[str]) -> Optional[str]:
+        """读取 PDF 附件文本"""
+        import base64
+        import tempfile
+
+        pdf_path = None
+        temp_file = None
+        try:
+            if server_path and Path(server_path).exists():
+                pdf_path = server_path
+            elif base64_data:
+                temp_file = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
+                temp_file.write(base64.b64decode(base64_data))
+                temp_file.close()
+                pdf_path = temp_file.name
+
+            if not pdf_path:
+                return None
+
+            # 优先使用 pdfplumber
+            try:
+                import pdfplumber
+                doc = pdfplumber.open(str(pdf_path))
+                texts = []
+                for page in doc.pages:
+                    t = page.extract_text()
+                    if t and t.strip():
+                        texts.append(t)
+                doc.close()
+                if texts:
+                    return "\n\n".join(texts)
+            except Exception:
+                pass
+
+            # 降级使用 PyMuPDF
+            try:
+                import fitz
+                doc = fitz.open(pdf_path)
+                texts = []
+                for page in doc:
+                    text = page.get_text()
+                    if text.strip():
+                        texts.append(text)
+                doc.close()
+                return "\n\n".join(texts)
+            except Exception as e:
+                logger.warning(f"PDF 文本提取失败: {e}")
+                return None
+        finally:
+            if temp_file:
+                try:
+                    Path(temp_file.name).unlink()
+                except Exception:
+                    pass
+
     def _build_prompt(
         self,
         question: str,
@@ -487,6 +704,7 @@ class PDFChatService:
         selection: Optional[SelectionContext],
         intent: QueryIntent,
         system_prompt_override: Optional[str] = None,
+        attachment_context: str = "",
     ) -> str:
         """构建LLM提示词"""
         # 根据意图调整系统提示
@@ -531,7 +749,10 @@ class PDFChatService:
             sections.append(system_prompt)
         if selection_hint:
             sections.append(selection_hint)
-        sections.append("### 文档相关内容\n" + context)
+        if context:
+            sections.append("### 文档相关内容\n" + context)
+        if attachment_context:
+            sections.append("### 附件内容\n" + attachment_context)
         if history_text:
             sections.append(history_text)
         sections.append("### 当前问题\n" + question)
@@ -676,29 +897,62 @@ class PDFChatService:
         name = name[:50]
         return f"{name}.pdf"
 
+    def _extract_structure(self, pdf_path: Path, session_id: str):
+        """提取 PDF 结构化元素和 Markdown 文本
+
+        Returns:
+            StructureResult 或 None（如果失败）
+        """
+        try:
+            from src.services.pdf_structure import get_pdf_structure_service
+            service = get_pdf_structure_service()
+            result = service.extract_structure(pdf_path, session_id)
+            return result
+        except Exception as e:
+            logger.warning(f"结构化解析失败: {e}")
+            return None
+
     async def _extract_pdf_text(self, pdf_path: Path) -> dict:
         """提取PDF文本"""
+        # 优先使用 pdfplumber（兼容 Python 3.13）
+        try:
+            import pdfplumber
+            doc = pdfplumber.open(str(pdf_path))
+            text = ""
+            page_count = len(doc.pages)
+            for page in doc.pages:
+                t = page.extract_text()
+                if t:
+                    text += t + "\n"
+            doc.close()
+            if text.strip():
+                return {"text": text, "page_count": page_count}
+        except Exception as e:
+            logger.warning(f"pdfplumber 提取失败: {e}")
+
+        # 降级：使用 PDFSpecialist
         try:
             from src.agents.pdf_specialist import PDFSpecialist
             specialist = PDFSpecialist()
             result = specialist.extract_text_from_pdf(pdf_path)
-            return result
+            if result.get("text"):
+                return result
         except Exception as e:
-            # 降级：使用PyMuPDF直接提取
-            try:
-                import fitz
-                doc = fitz.open(pdf_path)
-                text = ""
-                page_count = len(doc)  # Get page count BEFORE closing
-                for page in doc:
-                    text += page.get_text()
-                doc.close()
-                return {
-                    "text": text,
-                    "page_count": page_count,
-                }
-            except Exception as e2:
-                return {"text": "", "page_count": 0, "error": str(e2)}
+            logger.warning(f"PDFSpecialist 提取失败: {e}")
+
+        # 最终降级：使用PyMuPDF
+        try:
+            import fitz
+            doc = fitz.open(pdf_path)
+            text = ""
+            page_count = len(doc)
+            for page in doc:
+                text += page.get_text()
+            doc.close()
+            return {"text": text, "page_count": page_count}
+        except Exception as e2:
+            logger.error(f"所有PDF提取方式均失败: {e2}")
+            return {"text": "", "page_count": 0, "error": str(e2)}
 
     def _extract_title(self, text: str, filename: str) -> str:
         """从文本中提取标题"""
@@ -736,9 +990,33 @@ class PDFChatService:
         if session_id in self._session_indexes:
             return self._session_indexes[session_id]
 
-        # 重建索引
+        # 重建索引 — 优先使用 markdown 文本
+        markdown_text = session_data.get("markdown_text", "")
         full_text = session_data.get("full_text", "")
-        chunks = chunk_text(full_text)
+        chunk_source = markdown_text if markdown_text.strip() else full_text
+
+        # 如果 chunk_source 为空，尝试重新提取
+        if not chunk_source.strip():
+            pdf_path = session_data.get("pdf_path", "")
+            if pdf_path and Path(pdf_path).exists():
+                logger.info(f"[PDF Chat] full_text 为空，重新提取: {pdf_path}")
+                extract_result = await self._extract_pdf_text(Path(pdf_path))
+                full_text = extract_result.get("text", "")
+                page_count = extract_result.get("page_count", 0)
+                if full_text.strip():
+                    chunk_source = full_text
+                    # 更新数据库
+                    try:
+                        self.db.update_pdf_chat_session(session_id, {
+                            "full_text": full_text,
+                            "text_length": len(full_text),
+                            "page_count": page_count,
+                        })
+                        logger.info(f"[PDF Chat] 重新提取成功: text_length={len(full_text)}")
+                    except Exception as e:
+                        logger.warning(f"[PDF Chat] 更新数据库失败: {e}")
+
+        chunks = chunk_text(chunk_source)
         index = self._build_index(session_id, chunks)
 
         self._session_indexes[session_id] = index
@@ -800,10 +1078,12 @@ class PDFChatService:
         provider_type: Optional[str] = None,
         api_host: Optional[str] = None,
         api_key: Optional[str] = None,
+        image_urls: Optional[list[dict]] = None,
     ) -> AsyncGenerator[str, None]:
         """生成LLM响应（真正的流式输出）
 
         使用 LLM 服务的流式生成 API，实现真正的流式输出。
+        当有图片附件时，使用适配器构建多模态消息。
 
         Args:
             prompt: 提示词
@@ -812,7 +1092,47 @@ class PDFChatService:
             provider_type: Provider类型 (openai/anthropic/gemini等)
             api_host: API Host URL
             api_key: API Key
+            image_urls: 图片附件的 data URL 列表
         """
+        # 有图片时，必须使用适配器构建多模态消息
+        if image_urls and provider_type and (api_key or (provider_type or "").lower() == "ollama"):
+            try:
+                from src.services.llm_adapters import (
+                    create_adapter_for_provider,
+                    CompletionRequest,
+                    Message,
+                    MessageRole,
+                    MessageContent,
+                )
+                effective_provider_type = self._resolve_effective_provider_type(
+                    provider_type, api_host, model_id
+                )
+                adapter = create_adapter_for_provider(
+                    provider_type=effective_provider_type,
+                    api_key=api_key or "",
+                    api_host=api_host,
+                    default_model=model_id,
+                )
+                # 构建多模态用户消息
+                content_parts = [MessageContent(type="text", text=prompt)]
+                for img in image_urls:
+                    content_parts.append(MessageContent(type="image_url", image_url=img["url"]))
+                messages = [Message(role=MessageRole.USER, content=content_parts)]
+                logger.info(f"[PDF Chat] 多模态流式生成: text + {len(image_urls)} 张图片")
+
+                request = CompletionRequest(
+                    messages=messages,
+                    model=model_id,
+                    max_tokens=4096,
+                )
+                async for chunk in adapter.stream(request):
+                    if chunk.text:
+                        yield chunk.text
+                return
+            except Exception as e:
+                logger.warning(f"[PDF Chat] 多模态流式生成失败，回退到纯文本: {e}")
+                # 回退到纯文本流式生成
+
         try:
             # 使用 LLM 服务的流式生成
             async for chunk in self.llm.generate_stream(
@@ -982,6 +1302,8 @@ class PDFChatService:
         mcp_mode: Optional[str] = None,
         system_prompt: Optional[str] = None,
         user_prompt: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        image_urls: Optional[list[dict]] = None,
     ) -> AsyncGenerator[dict, None]:
         """生成 LLM 响应（支持工具调用）
 
@@ -1008,10 +1330,21 @@ class PDFChatService:
         # 如果没有工具，回退到普通流式生成
         if not mcp_tools:
             logger.info("[PDF Chat] 没有MCP工具，使用普通流式生成")
-            async for chunk in self._generate_response(
-                prompt, provider_id, model_id, provider_type, api_host, api_key
-            ):
-                yield {"type": "chunk", "content": chunk}
+            # If reasoning is enabled and we have adapter config, use adapter streaming for thinking
+            use_adapter = provider_type and (api_key or (provider_type or "").lower() == "ollama")
+            if reasoning_effort and reasoning_effort != 'off' and use_adapter:
+                async for event in self._stream_with_thinking(
+                    prompt, model_id, provider_type, api_host, api_key,
+                    system_prompt, user_prompt, reasoning_effort,
+                    image_urls=image_urls,
+                ):
+                    yield event
+            else:
+                async for chunk in self._generate_response(
+                    prompt, provider_id, model_id, provider_type, api_host, api_key,
+                    image_urls=image_urls,
+                ):
+                    yield {"type": "chunk", "content": chunk}
             return
 
         # 检查是否有自定义 provider 配置
@@ -1059,6 +1392,8 @@ class PDFChatService:
                 api_key=api_key,
                 mcp_tools=mcp_tools,
                 mcp_mode=mcp_mode,
+                reasoning_effort=reasoning_effort,
+                image_urls=image_urls,
             ):
                 yield event
         else:
@@ -1115,6 +1450,8 @@ class PDFChatService:
         max_tool_rounds: int = 5,
         system_prompt: Optional[str] = None,
         user_prompt: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        image_urls: Optional[list[dict]] = None,
     ) -> AsyncGenerator[dict, None]:
         """使用 LLM 适配器进行带工具的生成
 
@@ -1181,33 +1518,9 @@ class PDFChatService:
             hub_server.set_approval_callback(on_hub_approval_needed, timeout=60)
 
         adapter = None
-        effective_provider_type = provider_type
-        model_lower = (model_id or "").lower()
-
-        # OpenAI 的 o 系列推理模型需要 /responses 端点
-        # 但仅在直连 OpenAI API 时使用，代理服务通常不支持 /responses
-        is_direct_openai = (
-            not api_host
-            or "api.openai.com" in (api_host or "")
+        effective_provider_type = self._resolve_effective_provider_type(
+            provider_type, api_host, model_id
         )
-
-        if provider_type and provider_type.lower() == "openai":
-            if re.match(r"^o\d", model_lower) and is_direct_openai:
-                effective_provider_type = "openai-response"
-                logger.info(
-                    f"[PDF Chat] 检测到 OpenAI 推理模型 {model_id}（直连），切换到 openai-response 适配器"
-                )
-            elif re.match(r"^o\d", model_lower):
-                logger.info(
-                    f"[PDF Chat] 检测到推理模型 {model_id}，但通过代理 {api_host}，使用 openai-chat 适配器"
-                )
-
-        # 如果用户显式设置了 openai-response 但通过代理，降级到 openai-chat
-        if effective_provider_type and effective_provider_type.lower() == "openai-response" and not is_direct_openai:
-            logger.warning(
-                f"[PDF Chat] openai-response 适配器不兼容代理 {api_host}，降级到 openai-chat"
-            )
-            effective_provider_type = "openai"
         try:
             # 创建适配器（用户选择 openai-response 或检测到 o 系列模型则使用 /responses 端点）
             adapter = create_adapter_for_provider(
@@ -1221,7 +1534,21 @@ class PDFChatService:
             messages = []
             if system_prompt:
                 messages.append(Message(role=MessageRole.SYSTEM, content=system_prompt))
-            messages.append(Message(role=MessageRole.USER, content=user_prompt or prompt))
+
+            # 构建用户消息（支持多模态：文本 + 图片）
+            user_text = user_prompt or prompt
+            if image_urls:
+                # 多模态消息：文本 + 图片
+                content_parts = [MessageContent(type="text", text=user_text)]
+                for img in image_urls:
+                    content_parts.append(MessageContent(
+                        type="image_url",
+                        image_url=img["url"],
+                    ))
+                messages.append(Message(role=MessageRole.USER, content=content_parts))
+                logger.info(f"[PDF Chat] 构建多模态消息: text + {len(image_urls)} 张图片")
+            else:
+                messages.append(Message(role=MessageRole.USER, content=user_text))
 
             # 工具调用循环
             has_yielded_content = False
@@ -1233,15 +1560,28 @@ class PDFChatService:
                 logger.info(f"[PDF Chat] 工具调用轮次 {round_num + 1}/{max_tool_rounds}")
 
                 # 调用 LLM
+                extra_params = {}
+                if reasoning_effort and reasoning_effort != 'off':
+                    extra_params = self._build_reasoning_params(
+                        reasoning_effort, effective_provider_type, model_id
+                    )
                 request = CompletionRequest(
                     messages=messages,
                     model=model_id,
                     tools=tools,
                     tool_choice="auto",
                     max_tokens=4096,
+                    extra=extra_params,
                 )
 
                 response = await adapter.complete(request)
+
+                # Emit thinking events if reasoning content present
+                if response.thinking_content:
+                    yield {"type": "thinking_start"}
+                    yield {"type": "thinking_delta", "content": response.thinking_content}
+                    yield {"type": "thinking_complete"}
+                    has_yielded_content = True
 
                 logger.info(
                     f"[PDF Chat] LLM响应: text_length={len(response.text or '')}, "
@@ -1419,6 +1759,203 @@ class PDFChatService:
                     prompt, None, model_id, provider_type, api_host, api_key
                 ):
                     yield {"type": "chunk", "content": chunk}
+        finally:
+            if adapter:
+                await adapter.close()
+
+    def _build_reasoning_params(
+        self,
+        reasoning_effort: str,
+        provider_type: Optional[str],
+        model_id: Optional[str],
+    ) -> dict:
+        """构建推理/思维链参数（传入 CompletionRequest.extra）
+
+        根据提供商类型返回不同格式的推理参数。
+
+        Args:
+            reasoning_effort: low/medium/high
+            provider_type: 适配器类型
+            model_id: 模型ID
+
+        Returns:
+            extra params dict for CompletionRequest
+        """
+        pt = (provider_type or "").lower()
+        model_lower = (model_id or "").lower()
+
+        # Normalize effort
+        effort_raw = (reasoning_effort or "").lower()
+        if effort_raw in {"low", "medium", "high"}:
+            effort = effort_raw
+        elif effort_raw in {"very_high", "xhigh"}:
+            effort = "high"
+        elif effort_raw in {"auto"}:
+            effort = "medium"
+        else:
+            effort = "medium"
+
+        def wrap_newapi_params(params: dict) -> dict:
+            if not params or pt != "newapi":
+                return params
+            if "extra_body" in params:
+                return params
+            # Keep native OpenAI reasoning fields at top-level
+            if set(params.keys()) <= {"reasoning_effort", "reasoning", "reasoningEffort"}:
+                return params
+            return {"extra_body": params}
+
+        # Effort → budget mapping (fraction of max_tokens=4096)
+        budget_map = {"low": 1024, "medium": 4096, "high": 8192}
+        budget = budget_map.get(effort, 4096)
+
+        # Provider-specific handling first
+        if pt == "openai-response":
+            return wrap_newapi_params({
+                "reasoning": {"effort": effort, "summary": "auto"},
+            })
+
+        if pt in ("openrouter",):
+            return wrap_newapi_params({"reasoning": {"effort": effort}})
+
+        if pt in ("gemini", "google"):
+            return wrap_newapi_params({
+                "generationConfig": {
+                    "thinkingConfig": {
+                        "includeThoughts": True,
+                        "thinkingBudget": budget,
+                    }
+                }
+            })
+
+        if pt == "anthropic":
+            # Anthropic thinking
+            return wrap_newapi_params({
+                "thinking": {"type": "enabled", "budget_tokens": budget},
+            })
+
+        # Model-specific detection (these may use OpenAI-compatible APIs)
+        if "deepseek" in model_lower:
+            return wrap_newapi_params({"thinking": {"type": "enabled"}})
+        if "qwen" in model_lower:
+            return wrap_newapi_params({"enable_thinking": True, "thinking_budget": budget})
+        if "doubao" in model_lower:
+            return wrap_newapi_params({"reasoningEffort": effort})
+
+        if pt in ("openai", "openai-chat", "openai-compatible", "newapi"):
+            # OpenAI o1/o3/gpt-5 style reasoning models
+            if re.match(r"^(o1|o3|gpt-5)", model_lower):
+                effort_map = {"low": "low", "medium": "medium", "high": "high"}
+                return wrap_newapi_params({"reasoning_effort": effort_map.get(effort, "medium")})
+            # Gemini OpenAI-compatible endpoints (Gemini 3 thinking models)
+            if "gemini" in model_lower:
+                if "gemini-3" in model_lower:
+                    return wrap_newapi_params({"reasoning_effort": effort})
+                return wrap_newapi_params({
+                    "extra_body": {
+                        "google": {
+                            "thinking_config": {
+                                "thinking_budget": budget,
+                                "include_thoughts": True,
+                            }
+                        }
+                    }
+                })
+            return {}
+
+        return {}
+
+    async def _stream_with_thinking(
+        self,
+        prompt: str,
+        model_id: Optional[str],
+        provider_type: str,
+        api_host: Optional[str],
+        api_key: str,
+        system_prompt: Optional[str],
+        user_prompt: Optional[str],
+        reasoning_effort: str,
+        image_urls: Optional[list[dict]] = None,
+    ) -> AsyncGenerator[dict, None]:
+        """使用适配器流式生成（支持 thinking 事件）
+
+        当没有工具但启用了 reasoning 时使用此方法，
+        以便从 adapter.stream() 中捕获 thinking 内容。
+        """
+        from src.services.llm_adapters import (
+            create_adapter_for_provider,
+            CompletionRequest,
+            Message,
+            MessageRole,
+            MessageContent,
+        )
+
+        adapter = None
+        try:
+            effective_provider_type = self._resolve_effective_provider_type(
+                provider_type, api_host, model_id
+            )
+            adapter = create_adapter_for_provider(
+                provider_type=effective_provider_type,
+                api_key=api_key or "",
+                api_host=api_host,
+                default_model=model_id,
+            )
+
+            messages = []
+            if system_prompt:
+                messages.append(Message(role=MessageRole.SYSTEM, content=system_prompt))
+
+            # 构建用户消息（支持多模态）
+            user_text = user_prompt or prompt
+            if image_urls:
+                content_parts = [MessageContent(type="text", text=user_text)]
+                for img in image_urls:
+                    content_parts.append(MessageContent(type="image_url", image_url=img["url"]))
+                messages.append(Message(role=MessageRole.USER, content=content_parts))
+            else:
+                messages.append(Message(role=MessageRole.USER, content=user_text))
+
+            extra_params = self._build_reasoning_params(
+                reasoning_effort, effective_provider_type, model_id
+            )
+
+            request = CompletionRequest(
+                messages=messages,
+                model=model_id,
+                max_tokens=4096,
+                extra=extra_params,
+            )
+
+            thinking_started = False
+
+            async for chunk in adapter.stream(request):
+                # Emit thinking events
+                if chunk.thinking:
+                    if not thinking_started:
+                        thinking_started = True
+                        yield {"type": "thinking_start"}
+                    yield {"type": "thinking_delta", "content": chunk.thinking}
+
+                # Emit text chunks
+                if chunk.text:
+                    # Finish thinking before first text chunk
+                    if thinking_started:
+                        yield {"type": "thinking_complete"}
+                        thinking_started = False
+                    yield {"type": "chunk", "content": chunk.text}
+
+            # If thinking never completed (no text followed)
+            if thinking_started:
+                yield {"type": "thinking_complete"}
+
+        except Exception as e:
+            logger.error(f"[PDF Chat] _stream_with_thinking failed: {e}")
+            # Fallback to regular streaming
+            async for chunk in self._generate_response(
+                prompt, None, model_id, provider_type, api_host, api_key
+            ):
+                yield {"type": "chunk", "content": chunk}
         finally:
             if adapter:
                 await adapter.close()

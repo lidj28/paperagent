@@ -122,6 +122,9 @@ class CompletionResponse:
     finish_reason: str = "stop"
     model: str = ""
 
+    # Thinking/reasoning content (from models like o1/o3/DeepSeek-R1)
+    thinking_content: str = ""
+
     # 原始响应（调试用）
     raw_response: Optional[Any] = None
 
@@ -130,6 +133,7 @@ class CompletionResponse:
 class StreamChunk:
     """流式响应块"""
     text: str = ""
+    thinking: str = ""  # Reasoning/thinking content delta
     is_final: bool = False
     usage: Optional[UsageInfo] = None
     tool_calls: Optional[list[ToolCall]] = None

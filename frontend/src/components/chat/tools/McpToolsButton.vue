@@ -28,6 +28,9 @@ const emit = defineEmits<{
 const mcpStore = useMcpStore()
 const toolsStore = useToolsStore()
 
+// Server section collapsed by default
+const showServers = ref(false)
+
 // Click-outside handling
 const wrapperRef = ref<HTMLElement | null>(null)
 
@@ -163,16 +166,17 @@ function toggleMenu() {
         <!-- Server list (show for all modes when there are running servers) -->
         <template v-if="availableServers.length > 0">
           <div class="server-section">
-            <div class="server-header">
-              <span>可用服务器</span>
-              <template v-if="currentMode === 'manual'">
-                <div class="select-actions">
+            <div class="server-header" @click="showServers = !showServers">
+              <span class="material-symbols-outlined expand-icon" :class="{ expanded: showServers }">expand_more</span>
+              <span>可用服务器 ({{ availableServers.length }})</span>
+              <template v-if="currentMode === 'manual' && showServers">
+                <div class="select-actions" @click.stop>
                   <button class="action-btn" @click="selectAllServers">全选</button>
                   <button class="action-btn" @click="deselectAllServers">清空</button>
                 </div>
               </template>
             </div>
-            <div class="server-list">
+            <div v-show="showServers" class="server-list">
               <label
                 v-for="server in availableServers"
                 :key="server.name"
@@ -366,6 +370,23 @@ function toggleMenu() {
   font-size: 12px;
   font-weight: 500;
   color: var(--c-text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.server-header:hover {
+  color: var(--c-text-main);
+}
+
+.expand-icon {
+  font-size: 18px;
+  transition: transform 0.2s ease;
+  transform: rotate(-90deg);
+  margin-right: 2px;
+}
+
+.expand-icon.expanded {
+  transform: rotate(0deg);
 }
 
 .select-actions {

@@ -4,7 +4,7 @@
  * Provides abstraction over store and API with additional features
  */
 
-import { ref, computed, watch } from 'vue'
+import { ref } from 'vue'
 import { useMcpStore } from '@/stores/mcp'
 import * as mcpApi from '@/api/mcp'
 import type {

@@ -1,11 +1,14 @@
 """Database Service - SQLite数据库服务"""
 import sqlite3
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 import json
 
 from src.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class DatabaseService:
@@ -399,6 +402,101 @@ class DatabaseService:
             if 'blocks_json' not in columns:
                 cursor.execute("ALTER TABLE pdf_chat_messages ADD COLUMN blocks_json TEXT DEFAULT '[]'")
 
+            # ==================== 迁移：PDF Structure 列 + 表 ====================
+            cursor.execute("PRAGMA table_info(pdf_chat_sessions)")
+            session_cols = [col[1] for col in cursor.fetchall()]
+            if 'markdown_text' not in session_cols:
+                cursor.execute("ALTER TABLE pdf_chat_sessions ADD COLUMN markdown_text TEXT")
+            if 'structure_status' not in session_cols:
+                cursor.execute("ALTER TABLE pdf_chat_sessions ADD COLUMN structure_status TEXT DEFAULT 'pending'")
+            if 'current_parse_method' not in session_cols:
+                cursor.execute("ALTER TABLE pdf_chat_sessions ADD COLUMN current_parse_method TEXT")
+
+            # ── 迁移：pdf_structure_elements 主键修复（v2） ──
+            # 旧表主键是 id，不同 parse_method 解析同一区域会产生相同 id 导致主键冲突
+            # 新表主键改为 (session_id, parse_method, id)
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='pdf_structure_elements'")
+            old_table_exists = cursor.fetchone() is not None
+
+            if old_table_exists:
+                # 检查旧表是否是单列主键（需要迁移）
+                cols_info = cursor.execute("PRAGMA table_info(pdf_structure_elements)").fetchall()
+                pk_cols = [c for c in cols_info if c[5] > 0]  # pk > 0 表示是主键列
+                needs_migration = len(pk_cols) == 1 and pk_cols[0][1] == 'id'
+
+                if needs_migration:
+                    logger.info("[DB] 迁移 pdf_structure_elements: 单主键 id -> 复合主键 (session_id, parse_method, id)")
+                    # 1. 创建新表
+                    cursor.execute("""
+                        CREATE TABLE IF NOT EXISTS pdf_structure_elements_v2 (
+                            id TEXT NOT NULL,
+                            session_id TEXT NOT NULL,
+                            type TEXT NOT NULL,
+                            page INTEGER NOT NULL,
+                            bbox_json TEXT NOT NULL,
+                            content TEXT,
+                            html TEXT,
+                            latex TEXT,
+                            confidence REAL DEFAULT 1.0,
+                            metadata_json TEXT DEFAULT '{}',
+                            parse_method TEXT NOT NULL DEFAULT 'pymupdf',
+                            PRIMARY KEY (session_id, parse_method, id),
+                            FOREIGN KEY (session_id) REFERENCES pdf_chat_sessions(id) ON DELETE CASCADE
+                        )
+                    """)
+                    # 2. 迁移旧数据，pymupdf4llm -> pymupdf
+                    try:
+                        cursor.execute("""
+                            INSERT OR IGNORE INTO pdf_structure_elements_v2
+                                (id, session_id, type, page, bbox_json, content, html, latex,
+                                 confidence, metadata_json, parse_method)
+                            SELECT
+                                id, session_id, type, page, bbox_json, content, html, latex,
+                                confidence, metadata_json,
+                                CASE WHEN parse_method = 'pymupdf4llm' OR parse_method IS NULL
+                                     THEN 'pymupdf' ELSE parse_method END
+                            FROM pdf_structure_elements
+                        """)
+                    except Exception as mig_err:
+                        logger.warning(f"[DB] 数据迁移失败（继续使用空表）: {mig_err}")
+                    # 3. 替换旧表
+                    cursor.execute("DROP TABLE pdf_structure_elements")
+                    cursor.execute("ALTER TABLE pdf_structure_elements_v2 RENAME TO pdf_structure_elements")
+                    logger.info("[DB] pdf_structure_elements 迁移完成")
+            else:
+                # 全新安装，直接创建新表
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS pdf_structure_elements (
+                        id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        type TEXT NOT NULL,
+                        page INTEGER NOT NULL,
+                        bbox_json TEXT NOT NULL,
+                        content TEXT,
+                        html TEXT,
+                        latex TEXT,
+                        confidence REAL DEFAULT 1.0,
+                        metadata_json TEXT DEFAULT '{}',
+                        parse_method TEXT NOT NULL DEFAULT 'pymupdf',
+                        PRIMARY KEY (session_id, parse_method, id),
+                        FOREIGN KEY (session_id) REFERENCES pdf_chat_sessions(id) ON DELETE CASCADE
+                    )
+                """)
+
+            # 索引
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_structure_elements_session "
+                "ON pdf_structure_elements(session_id, page)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_structure_elements_method "
+                "ON pdf_structure_elements(session_id, parse_method)"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_structure_elements_method_page "
+                "ON pdf_structure_elements(session_id, parse_method, page)"
+            )
+
             # ==================== LLM Providers 表 ====================
             # 存储 LLM Provider 配置（跨浏览器/客户端共享）
             cursor.execute("""
@@ -441,6 +539,99 @@ class DatabaseService:
             # Provider 相关索引
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_llm_providers_type ON llm_providers(type)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_llm_providers_enabled ON llm_providers(enabled)")
+
+            # ==================== 助手与提示词管理 ====================
+
+            # 助手表
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS assistants (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    emoji TEXT DEFAULT '🤖',
+                    description TEXT DEFAULT '',
+                    system_prompt TEXT DEFAULT '',
+                    model_provider_id TEXT,
+                    model_id TEXT,
+                    settings_json TEXT NOT NULL DEFAULT '{}',
+                    mcp_mode TEXT DEFAULT 'off',
+                    mcp_servers_json TEXT DEFAULT '[]',
+                    tags_json TEXT DEFAULT '[]',
+                    is_built_in INTEGER DEFAULT 0,
+                    is_default INTEGER DEFAULT 0,
+                    sort_order INTEGER DEFAULT 0,
+                    memory_enabled INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            """)
+
+            # 话题表（助手内的对话）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS topics (
+                    id TEXT PRIMARY KEY,
+                    assistant_id TEXT NOT NULL,
+                    name TEXT DEFAULT 'New Conversation',
+                    prompt_override TEXT,
+                    pinned INTEGER DEFAULT 0,
+                    message_count INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT,
+                    FOREIGN KEY (assistant_id) REFERENCES assistants(id) ON DELETE CASCADE
+                )
+            """)
+
+            # 话题消息表
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS topic_messages (
+                    id TEXT PRIMARY KEY,
+                    topic_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    blocks_json TEXT DEFAULT '[]',
+                    timestamp TEXT NOT NULL,
+                    FOREIGN KEY (topic_id) REFERENCES topics(id) ON DELETE CASCADE
+                )
+            """)
+
+            # 全局提示词模板表
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS prompt_templates (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    category TEXT DEFAULT 'Custom',
+                    icon TEXT DEFAULT 'edit_note',
+                    is_built_in INTEGER DEFAULT 0,
+                    sort_order INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            """)
+
+            # 跨会话记忆表
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS memory_facts (
+                    id TEXT PRIMARY KEY,
+                    assistant_id TEXT,
+                    category TEXT DEFAULT 'preference',
+                    content TEXT NOT NULL,
+                    source_topic_id TEXT,
+                    source_message_id TEXT,
+                    confidence REAL DEFAULT 1.0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            """)
+
+            # 助手与提示词管理索引
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_assistants_is_default ON assistants(is_default)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_assistants_sort_order ON assistants(sort_order)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_topics_assistant ON topics(assistant_id, created_at DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_topics_pinned ON topics(assistant_id, pinned DESC, created_at DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_topic_messages_topic ON topic_messages(topic_id, timestamp)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_prompt_templates_category ON prompt_templates(category)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_memory_facts_assistant ON memory_facts(assistant_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_memory_facts_category ON memory_facts(category)")
 
             conn.commit()
 
@@ -1053,8 +1244,9 @@ class DatabaseService:
                     INSERT INTO pdf_chat_sessions (
                         id, title, filename, pdf_path, full_text,
                         page_count, text_length, indexed_chunks, index_path,
-                        created_at, updated_at, last_message_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        created_at, updated_at, last_message_at,
+                        markdown_text, structure_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     session_data['id'],
                     session_data['title'],
@@ -1067,7 +1259,9 @@ class DatabaseService:
                     session_data.get('index_path'),
                     session_data.get('created_at', datetime.now().isoformat()),
                     datetime.now().isoformat(),
-                    None
+                    None,
+                    session_data.get('markdown_text', ''),
+                    session_data.get('structure_status', 'pending'),
                 ))
                 conn.commit()
                 return True
@@ -1128,7 +1322,9 @@ class DatabaseService:
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
-                # 先删除消息
+                # 先删除结构元素
+                cursor.execute("DELETE FROM pdf_structure_elements WHERE session_id = ?", (session_id,))
+                # 删除消息
                 cursor.execute("DELETE FROM pdf_chat_messages WHERE session_id = ?", (session_id,))
                 # 删除线程
                 cursor.execute("DELETE FROM pdf_chat_threads WHERE session_id = ?", (session_id,))
@@ -1138,6 +1334,185 @@ class DatabaseService:
                 return True
         except Exception as e:
             print(f"Error deleting PDF chat session: {e}")
+            return False
+
+    # ==================== PDF Structure Elements CRUD ====================
+
+    @staticmethod
+    def _normalize_parse_method(method: str) -> str:
+        """归一化 parse_method（alias -> canonical）"""
+        if method == "pymupdf4llm" or method is None:
+            return "pymupdf"
+        return method
+
+    def save_structure_elements(self, session_id: str, elements: list[dict], parse_method: str = "pymupdf") -> bool:
+        """保存 PDF 结构化元素（按 parse_method 分组缓存，只删对应方法的旧数据）"""
+        parse_method = self._normalize_parse_method(parse_method)
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                # 只删除同一方法的旧数据，保留其他方法的缓存
+                cursor.execute(
+                    "DELETE FROM pdf_structure_elements WHERE session_id = ? AND parse_method = ?",
+                    (session_id, parse_method),
+                )
+                for elem in elements:
+                    bbox_json = elem.get("bbox_json") or json.dumps(elem.get("bbox", {}))
+                    metadata_json = elem.get("metadata_json") or json.dumps(elem.get("metadata", {}))
+                    cursor.execute("""
+                        INSERT OR REPLACE INTO pdf_structure_elements
+                            (id, session_id, type, page, bbox_json, content, html, latex, confidence, metadata_json, parse_method)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        elem["id"],
+                        session_id,
+                        elem["type"],
+                        elem["page"],
+                        bbox_json,
+                        elem.get("content", ""),
+                        elem.get("html"),
+                        elem.get("latex"),
+                        elem.get("confidence", 1.0),
+                        metadata_json,
+                        parse_method,
+                    ))
+                conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"Error saving structure elements: {e}")
+            return False
+
+    def save_structure_elements_page(
+        self, session_id: str, page: int, elements: list[dict], parse_method: str = "pymupdf"
+    ) -> bool:
+        """页级写入：仅删除并重写该页+该方法的数据"""
+        parse_method = self._normalize_parse_method(parse_method)
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "DELETE FROM pdf_structure_elements WHERE session_id = ? AND parse_method = ? AND page = ?",
+                    (session_id, parse_method, page),
+                )
+                for elem in elements:
+                    bbox_json = elem.get("bbox_json") or json.dumps(elem.get("bbox", {}))
+                    metadata_json = elem.get("metadata_json") or json.dumps(elem.get("metadata", {}))
+                    cursor.execute("""
+                        INSERT OR REPLACE INTO pdf_structure_elements
+                            (id, session_id, type, page, bbox_json, content, html, latex, confidence, metadata_json, parse_method)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        elem["id"],
+                        session_id,
+                        elem["type"],
+                        elem.get("page", page),
+                        bbox_json,
+                        elem.get("content", ""),
+                        elem.get("html"),
+                        elem.get("latex"),
+                        elem.get("confidence", 1.0),
+                        metadata_json,
+                        parse_method,
+                    ))
+                conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"Error saving structure elements (page {page}): {e}")
+            return False
+
+    def get_parsed_pages(self, session_id: str, parse_method: str) -> list[int]:
+        """查询已解析的页码列表"""
+        parse_method = self._normalize_parse_method(parse_method)
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            # 同时匹配 canonical 和 alias
+            methods = [parse_method]
+            if parse_method == "pymupdf":
+                methods.append("pymupdf4llm")
+            placeholders = ",".join("?" * len(methods))
+            cursor.execute(
+                f"SELECT DISTINCT page FROM pdf_structure_elements "
+                f"WHERE session_id = ? AND parse_method IN ({placeholders}) ORDER BY page",
+                [session_id] + methods,
+            )
+            return [row[0] for row in cursor.fetchall()]
+
+    def get_structure_elements(
+        self, session_id: str, page: int | None = None, parse_method: str | None = None
+    ) -> list[dict]:
+        """获取 PDF 结构化元素（可按 parse_method 过滤）"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+
+            conditions = ["session_id = ?"]
+            params: list = [session_id]
+
+            if page is not None:
+                conditions.append("page = ?")
+                params.append(page)
+            if parse_method is not None:
+                canonical = self._normalize_parse_method(parse_method)
+                # 同时匹配 canonical 和 alias
+                methods = [canonical]
+                if canonical == "pymupdf":
+                    methods.append("pymupdf4llm")
+                placeholders = ",".join("?" * len(methods))
+                conditions.append(f"parse_method IN ({placeholders})")
+                params.extend(methods)
+
+            where = " AND ".join(conditions)
+            cursor.execute(
+                f"SELECT * FROM pdf_structure_elements WHERE {where} ORDER BY page",
+                params,
+            )
+            rows = [dict(row) for row in cursor.fetchall()]
+            # 反序列化 JSON 字段
+            for row in rows:
+                try:
+                    row["bbox"] = json.loads(row.pop("bbox_json", "{}"))
+                except (json.JSONDecodeError, TypeError):
+                    row["bbox"] = {}
+                try:
+                    row["metadata"] = json.loads(row.pop("metadata_json", "{}"))
+                except (json.JSONDecodeError, TypeError):
+                    row["metadata"] = {}
+            return rows
+
+    def delete_structure_elements(self, session_id: str) -> bool:
+        """删除 PDF 结构化元素"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "DELETE FROM pdf_structure_elements WHERE session_id = ?",
+                    (session_id,),
+                )
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error deleting structure elements: {e}")
+            return False
+
+    def delete_structure_elements_by_method(self, session_id: str, parse_method: str) -> bool:
+        """FIX: 删除指定 session+method 的结构化元素（force 模式下清除旧数据）"""
+        parse_method = self._normalize_parse_method(parse_method)
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                methods = [parse_method]
+                if parse_method == "pymupdf":
+                    methods.append("pymupdf4llm")
+                placeholders = ",".join("?" * len(methods))
+                cursor.execute(
+                    f"DELETE FROM pdf_structure_elements WHERE session_id = ? AND parse_method IN ({placeholders})",
+                    [session_id] + methods,
+                )
+                conn.commit()
+                logger.info(f"[DB] 已删除 session={session_id} method={parse_method} 的 {cursor.rowcount} 条元素")
+                return True
+        except Exception as e:
+            logger.error(f"Error deleting structure elements by method: {e}")
             return False
 
     def add_pdf_chat_message(self, message_data: dict) -> bool:
@@ -2061,6 +2436,693 @@ class DatabaseService:
                 pass
 
         return provider
+
+    # ==================== Assistant CRUD ====================
+
+    def get_assistants(self) -> list[dict]:
+        """获取所有助手"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM assistants
+                ORDER BY sort_order ASC, created_at DESC
+            """)
+            return [self._row_to_assistant(dict(row)) for row in cursor.fetchall()]
+
+    def get_assistant(self, assistant_id: str) -> Optional[dict]:
+        """获取单个助手"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM assistants WHERE id = ?", (assistant_id,))
+            row = cursor.fetchone()
+            return self._row_to_assistant(dict(row)) if row else None
+
+    def add_assistant(self, data: dict) -> bool:
+        """添加助手"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO assistants (
+                        id, name, emoji, description, system_prompt,
+                        model_provider_id, model_id, settings_json,
+                        mcp_mode, mcp_servers_json, tags_json,
+                        is_built_in, is_default, sort_order, memory_enabled,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    data['id'],
+                    data['name'],
+                    data.get('emoji', '🤖'),
+                    data.get('description', ''),
+                    data.get('systemPrompt', ''),
+                    data.get('modelProviderId'),
+                    data.get('modelId'),
+                    json.dumps(data.get('settings', {}), ensure_ascii=False),
+                    data.get('mcpMode', 'off'),
+                    json.dumps(data.get('mcpServers', []), ensure_ascii=False),
+                    json.dumps(data.get('tags', []), ensure_ascii=False),
+                    1 if data.get('isBuiltIn') else 0,
+                    1 if data.get('isDefault') else 0,
+                    data.get('sortOrder', 0),
+                    1 if data.get('memoryEnabled') else 0,
+                    data.get('createdAt', datetime.now().isoformat()),
+                    data.get('updatedAt'),
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding assistant: {e}")
+            return False
+
+    def update_assistant(self, assistant_id: str, update_data: dict) -> bool:
+        """更新助手"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                sets = []
+                params = []
+
+                field_mapping = {
+                    'systemPrompt': 'system_prompt',
+                    'modelProviderId': 'model_provider_id',
+                    'modelId': 'model_id',
+                    'mcpMode': 'mcp_mode',
+                    'isBuiltIn': 'is_built_in',
+                    'isDefault': 'is_default',
+                    'sortOrder': 'sort_order',
+                    'memoryEnabled': 'memory_enabled',
+                }
+
+                for key, value in update_data.items():
+                    if key in ('id', 'createdAt', 'updatedAt'):
+                        continue
+
+                    db_key = field_mapping.get(key, key)
+
+                    if key == 'settings':
+                        db_key = 'settings_json'
+                        value = json.dumps(value, ensure_ascii=False)
+                    elif key == 'mcpServers':
+                        db_key = 'mcp_servers_json'
+                        value = json.dumps(value, ensure_ascii=False)
+                    elif key == 'tags':
+                        db_key = 'tags_json'
+                        value = json.dumps(value, ensure_ascii=False)
+
+                    if key in ('isBuiltIn', 'isDefault', 'memoryEnabled'):
+                        value = 1 if value else 0
+
+                    sets.append(f"{db_key} = ?")
+                    params.append(value)
+
+                sets.append("updated_at = ?")
+                params.append(datetime.now().isoformat())
+                params.append(assistant_id)
+
+                cursor.execute(f"UPDATE assistants SET {', '.join(sets)} WHERE id = ?", params)
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating assistant: {e}")
+            return False
+
+    def delete_assistant(self, assistant_id: str) -> bool:
+        """删除助手（级联删除话题和消息）"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                # 手动级联：先删消息，再删话题，最后删助手
+                cursor.execute("""
+                    DELETE FROM topic_messages WHERE topic_id IN
+                    (SELECT id FROM topics WHERE assistant_id = ?)
+                """, (assistant_id,))
+                cursor.execute("DELETE FROM topics WHERE assistant_id = ?", (assistant_id,))
+                cursor.execute("DELETE FROM memory_facts WHERE assistant_id = ?", (assistant_id,))
+                cursor.execute("DELETE FROM assistants WHERE id = ?", (assistant_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error deleting assistant: {e}")
+            return False
+
+    def set_default_assistant(self, assistant_id: str) -> bool:
+        """设置默认助手（取消其他默认）"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("UPDATE assistants SET is_default = 0 WHERE is_default = 1")
+                cursor.execute("UPDATE assistants SET is_default = 1 WHERE id = ?", (assistant_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error setting default assistant: {e}")
+            return False
+
+    def _row_to_assistant(self, row: dict) -> dict:
+        """将数据库行转换为 Assistant 字典"""
+        assistant = {
+            'id': row['id'],
+            'name': row['name'],
+            'emoji': row.get('emoji', '🤖'),
+            'description': row.get('description', ''),
+            'systemPrompt': row.get('system_prompt', ''),
+            'modelProviderId': row.get('model_provider_id'),
+            'modelId': row.get('model_id'),
+            'settings': {},
+            'mcpMode': row.get('mcp_mode', 'off'),
+            'mcpServers': [],
+            'tags': [],
+            'isBuiltIn': bool(row.get('is_built_in')),
+            'isDefault': bool(row.get('is_default')),
+            'sortOrder': row.get('sort_order', 0),
+            'memoryEnabled': bool(row.get('memory_enabled')),
+            'createdAt': row.get('created_at'),
+            'updatedAt': row.get('updated_at'),
+        }
+
+        if row.get('settings_json'):
+            try:
+                assistant['settings'] = json.loads(row['settings_json'])
+            except json.JSONDecodeError:
+                pass
+        if row.get('mcp_servers_json'):
+            try:
+                assistant['mcpServers'] = json.loads(row['mcp_servers_json'])
+            except json.JSONDecodeError:
+                pass
+        if row.get('tags_json'):
+            try:
+                assistant['tags'] = json.loads(row['tags_json'])
+            except json.JSONDecodeError:
+                pass
+
+        return assistant
+
+    # ==================== Topic CRUD ====================
+
+    def get_topics(self, assistant_id: str) -> list[dict]:
+        """获取助手的所有话题"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM topics
+                WHERE assistant_id = ?
+                ORDER BY pinned DESC, created_at DESC
+            """, (assistant_id,))
+            return [self._row_to_topic(dict(row)) for row in cursor.fetchall()]
+
+    def get_topic(self, topic_id: str) -> Optional[dict]:
+        """获取单个话题"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM topics WHERE id = ?", (topic_id,))
+            row = cursor.fetchone()
+            return self._row_to_topic(dict(row)) if row else None
+
+    def add_topic(self, data: dict) -> bool:
+        """添加话题"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO topics (
+                        id, assistant_id, name, prompt_override, pinned,
+                        message_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    data['id'],
+                    data['assistantId'],
+                    data.get('name', 'New Conversation'),
+                    data.get('promptOverride'),
+                    1 if data.get('pinned') else 0,
+                    data.get('messageCount', 0),
+                    data.get('createdAt', datetime.now().isoformat()),
+                    data.get('updatedAt'),
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding topic: {e}")
+            return False
+
+    def update_topic(self, topic_id: str, update_data: dict) -> bool:
+        """更新话题"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                sets = []
+                params = []
+
+                field_mapping = {
+                    'promptOverride': 'prompt_override',
+                    'messageCount': 'message_count',
+                }
+
+                for key, value in update_data.items():
+                    if key in ('id', 'assistantId', 'createdAt', 'updatedAt'):
+                        continue
+
+                    db_key = field_mapping.get(key, key)
+
+                    if key == 'pinned':
+                        value = 1 if value else 0
+
+                    sets.append(f"{db_key} = ?")
+                    params.append(value)
+
+                sets.append("updated_at = ?")
+                params.append(datetime.now().isoformat())
+                params.append(topic_id)
+
+                cursor.execute(f"UPDATE topics SET {', '.join(sets)} WHERE id = ?", params)
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating topic: {e}")
+            return False
+
+    def delete_topic(self, topic_id: str) -> bool:
+        """删除话题（级联删除消息）"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM topic_messages WHERE topic_id = ?", (topic_id,))
+                cursor.execute("DELETE FROM topics WHERE id = ?", (topic_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error deleting topic: {e}")
+            return False
+
+    def _row_to_topic(self, row: dict) -> dict:
+        """将数据库行转换为 Topic 字典"""
+        return {
+            'id': row['id'],
+            'assistantId': row['assistant_id'],
+            'name': row.get('name', 'New Conversation'),
+            'promptOverride': row.get('prompt_override'),
+            'pinned': bool(row.get('pinned')),
+            'messageCount': row.get('message_count', 0),
+            'createdAt': row.get('created_at'),
+            'updatedAt': row.get('updated_at'),
+        }
+
+    # ==================== Topic Message CRUD ====================
+
+    def get_topic_messages(self, topic_id: str, limit: int = 50, offset: int = 0) -> list[dict]:
+        """获取话题消息"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM topic_messages
+                WHERE topic_id = ?
+                ORDER BY timestamp ASC
+                LIMIT ? OFFSET ?
+            """, (topic_id, limit, offset))
+            return [self._row_to_topic_message(dict(row)) for row in cursor.fetchall()]
+
+    def get_topic_context_messages(self, topic_id: str, context_count: int) -> list[dict]:
+        """获取话题的上下文消息（最近 N 轮，支持 CONTEXT_CLEAR 标记）"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM topic_messages
+                WHERE topic_id = ?
+                ORDER BY timestamp ASC
+            """, (topic_id,))
+            all_messages = [self._row_to_topic_message(dict(row)) for row in cursor.fetchall()]
+
+        # 找到最后一个上下文清除标记
+        clear_idx = -1
+        for i, msg in enumerate(all_messages):
+            if msg['role'] == 'system' and msg['content'] == '__CONTEXT_CLEAR__':
+                clear_idx = i
+
+        # 只保留清除标记之后的消息
+        if clear_idx >= 0:
+            all_messages = all_messages[clear_idx + 1:]
+
+        # 过滤掉系统消息，只保留 user/assistant
+        chat_messages = [m for m in all_messages if m['role'] in ('user', 'assistant')]
+
+        # 取最后 context_count * 2 条消息（每轮包含 user + assistant）
+        max_messages = context_count * 2
+        if len(chat_messages) > max_messages:
+            chat_messages = chat_messages[-max_messages:]
+
+        return chat_messages
+
+    def add_topic_message(self, data: dict) -> bool:
+        """添加话题消息"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO topic_messages (
+                        id, topic_id, role, content, blocks_json, timestamp
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    data['id'],
+                    data['topicId'],
+                    data['role'],
+                    data['content'],
+                    json.dumps(data.get('blocks', []), ensure_ascii=False),
+                    data.get('timestamp', datetime.now().isoformat()),
+                ))
+                # 更新话题消息计数
+                cursor.execute("""
+                    UPDATE topics SET message_count = message_count + 1,
+                    updated_at = ? WHERE id = ?
+                """, (datetime.now().isoformat(), data['topicId']))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding topic message: {e}")
+            return False
+
+    def clear_topic_messages(self, topic_id: str) -> bool:
+        """清除话题所有消息"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM topic_messages WHERE topic_id = ?", (topic_id,))
+                cursor.execute("""
+                    UPDATE topics SET message_count = 0, updated_at = ? WHERE id = ?
+                """, (datetime.now().isoformat(), topic_id))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error clearing topic messages: {e}")
+            return False
+
+    def delete_topic_messages_from(self, topic_id: str, message_id: str) -> int:
+        """删除话题中某条消息及之后的所有消息，返回删除数量"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+                # 获取目标消息的时间戳
+                cursor.execute(
+                    "SELECT timestamp FROM topic_messages WHERE id = ? AND topic_id = ?",
+                    (message_id, topic_id)
+                )
+                row = cursor.fetchone()
+                if not row:
+                    return 0
+                ts = row['timestamp']
+                cursor.execute("""
+                    DELETE FROM topic_messages
+                    WHERE topic_id = ? AND timestamp >= ?
+                """, (topic_id, ts))
+                deleted = cursor.rowcount
+                # 更新消息计数
+                cursor.execute(
+                    "SELECT COUNT(*) as cnt FROM topic_messages WHERE topic_id = ?",
+                    (topic_id,)
+                )
+                count = cursor.fetchone()['cnt']
+                cursor.execute(
+                    "UPDATE topics SET message_count = ?, updated_at = ? WHERE id = ?",
+                    (count, datetime.now().isoformat(), topic_id)
+                )
+                conn.commit()
+                return deleted
+        except Exception as e:
+            print(f"Error deleting topic messages from: {e}")
+            return 0
+
+    def _row_to_topic_message(self, row: dict) -> dict:
+        """将数据库行转换为 TopicMessage 字典"""
+        msg = {
+            'id': row['id'],
+            'topicId': row['topic_id'],
+            'role': row['role'],
+            'content': row['content'],
+            'blocks': [],
+            'timestamp': row['timestamp'],
+        }
+        if row.get('blocks_json'):
+            try:
+                msg['blocks'] = json.loads(row['blocks_json'])
+            except json.JSONDecodeError:
+                pass
+        return msg
+
+    # ==================== Prompt Template CRUD ====================
+
+    def get_prompt_templates(self, category: Optional[str] = None) -> list[dict]:
+        """获取提示词模板"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            if category:
+                cursor.execute("""
+                    SELECT * FROM prompt_templates
+                    WHERE category = ?
+                    ORDER BY sort_order ASC, created_at DESC
+                """, (category,))
+            else:
+                cursor.execute("""
+                    SELECT * FROM prompt_templates
+                    ORDER BY sort_order ASC, created_at DESC
+                """)
+            return [self._row_to_prompt_template(dict(row)) for row in cursor.fetchall()]
+
+    def get_prompt_template(self, template_id: str) -> Optional[dict]:
+        """获取单个提示词模板"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM prompt_templates WHERE id = ?", (template_id,))
+            row = cursor.fetchone()
+            return self._row_to_prompt_template(dict(row)) if row else None
+
+    def add_prompt_template(self, data: dict) -> bool:
+        """添加提示词模板"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO prompt_templates (
+                        id, title, content, category, icon,
+                        is_built_in, sort_order, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    data['id'],
+                    data['title'],
+                    data['content'],
+                    data.get('category', 'Custom'),
+                    data.get('icon', 'edit_note'),
+                    1 if data.get('isBuiltIn') else 0,
+                    data.get('sortOrder', 0),
+                    data.get('createdAt', datetime.now().isoformat()),
+                    data.get('updatedAt'),
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding prompt template: {e}")
+            return False
+
+    def update_prompt_template(self, template_id: str, update_data: dict) -> bool:
+        """更新提示词模板"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                sets = []
+                params = []
+
+                field_mapping = {
+                    'isBuiltIn': 'is_built_in',
+                    'sortOrder': 'sort_order',
+                }
+
+                for key, value in update_data.items():
+                    if key in ('id', 'createdAt', 'updatedAt'):
+                        continue
+
+                    db_key = field_mapping.get(key, key)
+
+                    if key == 'isBuiltIn':
+                        value = 1 if value else 0
+
+                    sets.append(f"{db_key} = ?")
+                    params.append(value)
+
+                sets.append("updated_at = ?")
+                params.append(datetime.now().isoformat())
+                params.append(template_id)
+
+                cursor.execute(f"UPDATE prompt_templates SET {', '.join(sets)} WHERE id = ?", params)
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating prompt template: {e}")
+            return False
+
+    def delete_prompt_template(self, template_id: str) -> bool:
+        """删除提示词模板"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM prompt_templates WHERE id = ?", (template_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error deleting prompt template: {e}")
+            return False
+
+    def _row_to_prompt_template(self, row: dict) -> dict:
+        """将数据库行转换为 PromptTemplate 字典"""
+        return {
+            'id': row['id'],
+            'title': row['title'],
+            'content': row['content'],
+            'category': row.get('category', 'Custom'),
+            'icon': row.get('icon', 'edit_note'),
+            'isBuiltIn': bool(row.get('is_built_in')),
+            'sortOrder': row.get('sort_order', 0),
+            'createdAt': row.get('created_at'),
+            'updatedAt': row.get('updated_at'),
+        }
+
+    # ==================== Memory Fact CRUD ====================
+
+    def get_memory_facts(self, assistant_id: Optional[str] = None) -> list[dict]:
+        """获取记忆事实"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            if assistant_id:
+                cursor.execute("""
+                    SELECT * FROM memory_facts
+                    WHERE assistant_id = ?
+                    ORDER BY created_at DESC
+                """, (assistant_id,))
+            else:
+                cursor.execute("""
+                    SELECT * FROM memory_facts
+                    ORDER BY created_at DESC
+                """)
+            return [self._row_to_memory_fact(dict(row)) for row in cursor.fetchall()]
+
+    def get_memory_fact(self, fact_id: str) -> Optional[dict]:
+        """获取单个记忆事实"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM memory_facts WHERE id = ?", (fact_id,))
+            row = cursor.fetchone()
+            return self._row_to_memory_fact(dict(row)) if row else None
+
+    def add_memory_fact(self, data: dict) -> bool:
+        """添加记忆事实"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO memory_facts (
+                        id, assistant_id, category, content,
+                        source_topic_id, source_message_id, confidence,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    data['id'],
+                    data.get('assistantId'),
+                    data.get('category', 'preference'),
+                    data['content'],
+                    data.get('sourceTopicId'),
+                    data.get('sourceMessageId'),
+                    data.get('confidence', 1.0),
+                    data.get('createdAt', datetime.now().isoformat()),
+                    data.get('updatedAt'),
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            print(f"Error adding memory fact: {e}")
+            return False
+
+    def update_memory_fact(self, fact_id: str, update_data: dict) -> bool:
+        """更新记忆事实"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                sets = []
+                params = []
+
+                field_mapping = {
+                    'assistantId': 'assistant_id',
+                    'sourceTopicId': 'source_topic_id',
+                    'sourceMessageId': 'source_message_id',
+                }
+
+                for key, value in update_data.items():
+                    if key in ('id', 'createdAt', 'updatedAt'):
+                        continue
+                    db_key = field_mapping.get(key, key)
+                    sets.append(f"{db_key} = ?")
+                    params.append(value)
+
+                sets.append("updated_at = ?")
+                params.append(datetime.now().isoformat())
+                params.append(fact_id)
+
+                cursor.execute(f"UPDATE memory_facts SET {', '.join(sets)} WHERE id = ?", params)
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error updating memory fact: {e}")
+            return False
+
+    def delete_memory_fact(self, fact_id: str) -> bool:
+        """删除记忆事实"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM memory_facts WHERE id = ?", (fact_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            print(f"Error deleting memory fact: {e}")
+            return False
+
+    def clear_memory_facts(self, assistant_id: Optional[str] = None) -> int:
+        """清除记忆事实，返回删除数量"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                if assistant_id:
+                    cursor.execute("DELETE FROM memory_facts WHERE assistant_id = ?", (assistant_id,))
+                else:
+                    cursor.execute("DELETE FROM memory_facts")
+                deleted = cursor.rowcount
+                conn.commit()
+                return deleted
+        except Exception as e:
+            print(f"Error clearing memory facts: {e}")
+            return 0
+
+    def _row_to_memory_fact(self, row: dict) -> dict:
+        """将数据库行转换为 MemoryFact 字典"""
+        return {
+            'id': row['id'],
+            'assistantId': row.get('assistant_id'),
+            'category': row.get('category', 'preference'),
+            'content': row['content'],
+            'sourceTopicId': row.get('source_topic_id'),
+            'sourceMessageId': row.get('source_message_id'),
+            'confidence': row.get('confidence', 1.0),
+            'createdAt': row.get('created_at'),
+            'updatedAt': row.get('updated_at'),
+        }
 
 
 # 全局数据库实例

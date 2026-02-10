@@ -53,6 +53,16 @@ class SelectionContext(BaseModel):
     col: Optional[int] = Field(None, description="表格列号")
 
 
+class AttachmentData(BaseModel):
+    """附件数据"""
+    name: str = Field(..., description="文件名")
+    type: str = Field(..., description="类型: image/pdf/text")
+    mime_type: str = Field(..., description="MIME类型")
+    base64: Optional[str] = Field(None, description="Base64编码内容（小文件）")
+    server_path: Optional[str] = Field(None, description="服务端文件路径（大文件分块上传后）")
+    size: int = Field(0, description="文件大小（字节）")
+
+
 class AnswerCitation(BaseModel):
     """回答引用 - 支持回跳高亮"""
     element_id: str = Field(..., description="元素ID")
@@ -135,6 +145,15 @@ class ChatRequest(BaseModel):
     mcp_servers: Optional[list[str]] = Field(None, description="选中的MCP服务器列表（manual模式）")
     # Regenerate support
     regenerate: bool = Field(False, description="是否为重新生成（跳过创建用户消息）")
+    # Thinking/reasoning support
+    reasoning_effort: Optional[str] = Field(None, description="Thinking effort: off/low/medium/high")
+    # Assistant context management
+    assistant_id: Optional[str] = Field(None, description="助手ID（使用助手的配置覆盖默认值）")
+    context_count: Optional[int] = Field(None, description="上下文消息轮数（覆盖默认值）")
+    # PDF context control
+    enable_pdf_context: bool = Field(True, description="是否启用PDF上下文检索（RAG）")
+    # Attachments
+    attachments: Optional[list[AttachmentData]] = Field(None, description="附件列表")
 
 
 class ChatResponse(BaseModel):
@@ -154,11 +173,14 @@ class SSEEvent(BaseModel):
     - chunk: 流式文本块
     - citations: 引用列表
     - intent: 识别的查询意图
+    - thinking_start: 开始 thinking（reasoning）
+    - thinking_delta: thinking 内容增量
+    - thinking_complete: thinking 完成
     - done: 完成
     - error: 错误
     """
-    type: str = Field(..., description="事件类型: chunk/citations/intent/done/error")
-    content: Optional[str] = Field(None, description="文本内容 (chunk类型)")
+    type: str = Field(..., description="事件类型: chunk/citations/intent/thinking_start/thinking_delta/thinking_complete/done/error")
+    content: Optional[str] = Field(None, description="文本内容 (chunk/thinking_delta类型)")
     citations: list[AnswerCitation] = Field(default_factory=list, description="引用列表 (citations类型)")
     intent: Optional[QueryIntent] = Field(None, description="查询意图 (intent类型)")
     message_id: Optional[str] = Field(None, description="消息ID (done类型)")

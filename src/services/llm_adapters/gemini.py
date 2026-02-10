@@ -308,6 +308,15 @@ class GeminiAdapter(LLMAdapter):
             generation_config["maxOutputTokens"] = request.max_tokens
         if request.temperature is not None:
             generation_config["temperature"] = request.temperature
+
+        # Merge extra generationConfig / thinkingConfig if provided
+        extra = dict(request.extra) if request.extra else {}
+        extra_generation = extra.pop("generationConfig", None) or extra.pop("generation_config", None)
+        extra_thinking = extra.pop("thinkingConfig", None) or extra.pop("thinking_config", None)
+        if extra_thinking:
+            extra_generation = {**(extra_generation or {}), "thinkingConfig": extra_thinking}
+        if extra_generation:
+            generation_config.update(extra_generation)
         if generation_config:
             payload["generationConfig"] = generation_config
 
@@ -327,7 +336,7 @@ class GeminiAdapter(LLMAdapter):
                 elif request.tool_choice == "required":
                     payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
 
-        payload.update(request.extra)
+        payload.update(extra)
         endpoint = self._get_endpoint(model, stream=False)
 
         try:
@@ -342,12 +351,21 @@ class GeminiAdapter(LLMAdapter):
             parts = content.get("parts", [])
             usage_data = data.get("usageMetadata", {})
 
-            # 提取文本和工具调用
+            # 提取文本、思考内容和工具调用
             text_parts = []
+            thinking_parts = []
             tool_calls = []
             for part in parts:
                 if "text" in part:
                     text_parts.append(part["text"])
+                elif any(k in part for k in ["thought", "thoughts", "thinking", "reasoning"]):
+                    thinking_parts.append(
+                        part.get("thought")
+                        or part.get("thoughts")
+                        or part.get("thinking")
+                        or part.get("reasoning")
+                        or ""
+                    )
                 elif "functionCall" in part:
                     fc = part["functionCall"]
                     tool_calls.append(ToolCall(
@@ -376,6 +394,7 @@ class GeminiAdapter(LLMAdapter):
                 tool_calls=tool_calls,
                 finish_reason=finish_reason,
                 model=model,
+                thinking_content="".join(thinking_parts),
                 raw_response=data,
             )
         except httpx.ConnectError as e:
@@ -399,6 +418,15 @@ class GeminiAdapter(LLMAdapter):
             generation_config["maxOutputTokens"] = request.max_tokens
         if request.temperature is not None:
             generation_config["temperature"] = request.temperature
+
+        # Merge extra generationConfig / thinkingConfig if provided
+        extra = dict(request.extra) if request.extra else {}
+        extra_generation = extra.pop("generationConfig", None) or extra.pop("generation_config", None)
+        extra_thinking = extra.pop("thinkingConfig", None) or extra.pop("thinking_config", None)
+        if extra_thinking:
+            extra_generation = {**(extra_generation or {}), "thinkingConfig": extra_thinking}
+        if extra_generation:
+            generation_config.update(extra_generation)
         if generation_config:
             payload["generationConfig"] = generation_config
 
@@ -408,7 +436,7 @@ class GeminiAdapter(LLMAdapter):
         if request.tools:
             payload["tools"] = self._convert_tools(request.tools)
 
-        payload.update(request.extra)
+        payload.update(extra)
         endpoint = self._get_endpoint(model, stream=True) + "&alt=sse"
 
         try:
@@ -447,11 +475,20 @@ class GeminiAdapter(LLMAdapter):
                     parts = content.get("parts", [])
                     usage_data = data.get("usageMetadata", {})
 
-                    # 提取文本
+                    # 提取文本/思考
                     text = ""
+                    thinking = ""
                     for part in parts:
                         if "text" in part:
                             text += part["text"]
+                        elif any(k in part for k in ["thought", "thoughts", "thinking", "reasoning"]):
+                            thinking += (
+                                part.get("thought")
+                                or part.get("thoughts")
+                                or part.get("thinking")
+                                or part.get("reasoning")
+                                or ""
+                            )
                         elif "functionCall" in part:
                             fc = part["functionCall"]
                             collected_tool_calls.append(ToolCall(
@@ -482,6 +519,7 @@ class GeminiAdapter(LLMAdapter):
 
                     yield StreamChunk(
                         text=text,
+                        thinking=thinking,
                         is_final=is_final,
                         usage=last_usage if is_final else None,
                         tool_calls=collected_tool_calls if is_final and collected_tool_calls else None,

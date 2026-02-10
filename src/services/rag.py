@@ -91,7 +91,13 @@ class EmbeddingService:
         try:
             from sentence_transformers import SentenceTransformer
             device = "cuda" if self.use_gpu else "cpu"
-            self._model = SentenceTransformer(self.model_name, device=device)
+            # Use local model cache to avoid downloading from HuggingFace
+            _local_model_cache = Path(__file__).resolve().parents[2] / "models" / "bge-small-zh-v1.5"
+            self._model = SentenceTransformer(
+                self.model_name,
+                device=device,
+                cache_folder=str(_local_model_cache) if _local_model_cache.exists() else None,
+            )
             self._dimension = self._model.get_sentence_embedding_dimension()
         except ImportError:
             # 如果没有安装sentence-transformers，使用简单的fallback

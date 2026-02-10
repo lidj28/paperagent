@@ -638,7 +638,7 @@ export async function getToolPermission(serverName: string, toolName: string): P
 export async function setToolPermission(
   serverName: string,
   toolName: string,
-  permission: ToolPermission
+  permission: string
 ): Promise<{
   success: boolean
   server: string
@@ -674,6 +674,7 @@ export interface ApprovalRequest {
   resolved_at: number | null
   resolved_by: string | null
   reject_reason: string | null
+  wait_time_ms?: number | null
 }
 
 /**

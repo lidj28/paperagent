@@ -216,9 +216,9 @@ onUnmounted(() => {
               <span class="material-symbols-outlined">schedule</span>
               {{ formatTime(approval.created_at) }}
             </span>
-            <span v-if="approval.wait_time_ms !== null" class="meta-item">
+            <span v-if="approval.wait_time_ms != null" class="meta-item">
               <span class="material-symbols-outlined">timer</span>
-              {{ formatWaitTime(approval.wait_time_ms) }}
+              {{ formatWaitTime(approval.wait_time_ms!) }}
             </span>
             <span v-if="approval.reject_reason" class="meta-item reason">
               <span class="material-symbols-outlined">info</span>

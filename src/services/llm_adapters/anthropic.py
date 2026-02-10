@@ -390,12 +390,15 @@ class AnthropicAdapter(LLMAdapter):
             content = data.get("content", [])
             usage_data = data.get("usage", {})
 
-            # 提取文本和工具调用
+            # 提取文本、思考内容和工具调用
             text_parts = []
+            thinking_parts = []
             tool_calls = []
             for item in content:
                 if item.get("type") == "text":
                     text_parts.append(item.get("text", ""))
+                elif item.get("type") == "thinking":
+                    thinking_parts.append(item.get("thinking", "") or item.get("text", ""))
                 elif item.get("type") == "tool_use":
                     tool_calls.append(ToolCall(
                         id=item.get("id", ""),
@@ -412,6 +415,7 @@ class AnthropicAdapter(LLMAdapter):
                 tool_calls=tool_calls,
                 finish_reason=data.get("stop_reason", "end_turn"),
                 model=data.get("model", model),
+                thinking_content="".join(thinking_parts),
                 raw_response=data,
             )
         except httpx.ConnectError as e:
@@ -514,6 +518,10 @@ class AnthropicAdapter(LLMAdapter):
                                 "name": block.get("name", ""),
                                 "input": ""
                             }
+                        elif block.get("type") == "thinking":
+                            initial_thinking = block.get("thinking", "") or block.get("text", "")
+                            if initial_thinking:
+                                yield StreamChunk(thinking=initial_thinking, is_final=False)
                         elif block.get("type") == "text":
                             # 文本块开始，可能包含初始文本
                             initial_text = block.get("text", "")
@@ -526,6 +534,8 @@ class AnthropicAdapter(LLMAdapter):
 
                         if delta_type == "text_delta":
                             yield StreamChunk(text=delta.get("text", ""), is_final=False)
+                        elif delta_type == "thinking_delta":
+                            yield StreamChunk(thinking=delta.get("thinking", ""), is_final=False)
                         elif delta_type == "input_json_delta" and current_tool_id:
                             if current_tool_id in collected_tool_calls:
                                 collected_tool_calls[current_tool_id]["input"] += delta.get("partial_json", "")

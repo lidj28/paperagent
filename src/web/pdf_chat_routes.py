@@ -5,13 +5,19 @@
 
 from datetime import datetime
 from typing import Optional
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from pathlib import Path
+import logging
+import uuid
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 import json
 
 from src.services.pdf_chat import get_pdf_chat_service
+from src.services.database import get_database
 from src.models.pdf_chat import ChatRequest
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter()
@@ -279,6 +285,63 @@ async def rename_session(session_id: str, request: RenameRequest):
     )
 
 
+# =============================================================================
+# 附件上传
+# =============================================================================
+
+ATTACHMENT_UPLOAD_DIR = Path("data/attachments")
+MAX_ATTACHMENT_SIZES = {
+    "image": 50 * 1024 * 1024,   # 50 MB
+    "pdf": 200 * 1024 * 1024,    # 200 MB
+    "text": 10 * 1024 * 1024,    # 10 MB
+}
+
+def _detect_attachment_type(filename: str, content_type: str) -> str:
+    """检测附件类型"""
+    if content_type and content_type.startswith("image/"):
+        return "image"
+    if content_type == "application/pdf" or (filename and filename.lower().endswith(".pdf")):
+        return "pdf"
+    return "text"
+
+
+@router.post("/attachments/upload")
+async def upload_attachment(file: UploadFile = File(...)):
+    """上传附件文件（用于大文件，避免 base64 传输）
+
+    Returns:
+        server_path, name, type, mime_type, size
+    """
+    filename = file.filename or "unknown"
+    content_type = file.content_type or "application/octet-stream"
+    att_type = _detect_attachment_type(filename, content_type)
+
+    # 读取文件内容
+    content = await file.read()
+    max_size = MAX_ATTACHMENT_SIZES.get(att_type, 10 * 1024 * 1024)
+    if len(content) > max_size:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件过大，{att_type} 类型最大支持 {max_size // (1024*1024)}MB",
+        )
+
+    # 保存到磁盘
+    ATTACHMENT_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    file_id = uuid.uuid4().hex[:12]
+    safe_name = f"{file_id}_{filename}"
+    save_path = ATTACHMENT_UPLOAD_DIR / safe_name
+    save_path.write_bytes(content)
+
+    return {
+        "success": True,
+        "server_path": str(save_path),
+        "name": filename,
+        "type": att_type,
+        "mime_type": content_type,
+        "size": len(content),
+    }
+
+
 @router.post("/sessions/{session_id}/chat")
 async def chat(session_id: str, request: ChatRequest):
     """发送消息并获取流式响应
@@ -312,6 +375,11 @@ async def chat(session_id: str, request: ChatRequest):
                 mcp_mode=request.mcp_mode,
                 mcp_servers=request.mcp_servers,
                 regenerate=request.regenerate,
+                reasoning_effort=request.reasoning_effort,
+                assistant_id=request.assistant_id,
+                context_count=request.context_count,
+                enable_pdf_context=request.enable_pdf_context,
+                attachments=request.attachments,
             ):
                 # 格式化为SSE
                 data = json.dumps(chunk, ensure_ascii=False)
@@ -405,6 +473,473 @@ async def get_pdf_file(session_id: str):
             "Cache-Control": "private, max-age=3600",
         }
     )
+
+
+@router.get("/sessions/{session_id}/structure")
+async def get_pdf_structure(session_id: str, page: int = None):
+    """获取 PDF 结构化元素（从数据库缓存读取，首次请求触发懒解析）
+
+    返回每个元素的 id、页码、类型、标签、归一化边界框和内容。
+    """
+    import os
+
+    service = get_pdf_chat_service()
+    session = service.get_session(session_id)
+
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    if not session.pdf_path or not os.path.exists(session.pdf_path):
+        raise HTTPException(status_code=404, detail="PDF文件不存在")
+
+    db = get_database()
+
+    # 获取当前使用的解析方法
+    session_data = db.get_pdf_chat_session(session_id)
+    current_method = (session_data or {}).get("current_parse_method", None)
+
+    # 检查结构化状态，不再自动触发懒解析
+    structure_status = (session_data or {}).get("structure_status", "disabled")
+    structure_enabled = structure_status == "completed"
+
+    # 尝试从数据库读取缓存的元素（按当前方法过滤）
+    elements = db.get_structure_elements(session_id, page=page, parse_method=current_method) if structure_enabled else []
+
+    if not elements and not structure_enabled:
+        return {"regions": [], "structure_enabled": False}
+
+    return {"regions": elements, "structure_enabled": structure_enabled}
+
+
+@router.get("/sessions/{session_id}/markdown")
+async def get_session_markdown(session_id: str):
+    """获取 PDF 的 Markdown 转换文本"""
+    service = get_pdf_chat_service()
+    session = service.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    db = get_database()
+    session_data = db.get_pdf_chat_session(session_id)
+    markdown = (session_data or {}).get("markdown_text", "") or session.full_text or ""
+    return {"success": True, "markdown": markdown}
+
+
+# =============================================================================
+# 重解析任务管理器（防止并发重入）
+# =============================================================================
+import asyncio
+from collections import defaultdict
+
+
+class ReparseTaskManager:
+    """会话级重解析任务管理器
+
+    FIX: 增加 acquire 时间戳，支持超时自动释放陈旧锁。
+    """
+
+    STALE_TIMEOUT = 300  # 锁超过 5 分钟视为陈旧，自动释放
+
+    def __init__(self):
+        self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._cancel_flags: dict[str, bool] = {}
+        self._acquire_times: dict[str, float] = {}
+
+    async def acquire(self, session_id: str) -> asyncio.Lock | None:
+        """尝试获取会话锁。成功返回锁实例（用于安全释放），失败返回 None。"""
+        import time
+
+        lock = self._locks[session_id]
+
+        # 检查陈旧锁：如果锁被持有超过 STALE_TIMEOUT，强制释放
+        if lock.locked():
+            acquired_at = self._acquire_times.get(session_id, 0)
+            if time.time() - acquired_at > self.STALE_TIMEOUT:
+                logger.warning(f"[ReparseTaskManager] 会话 {session_id} 锁超时 ({self.STALE_TIMEOUT}s)，强制释放")
+                self._force_release(session_id)
+                lock = self._locks[session_id]
+
+        # asyncio.Lock 没有 acquire_nowait，先检查再 await
+        if lock.locked():
+            return None
+
+        await lock.acquire()
+        self._cancel_flags[session_id] = False
+        self._acquire_times[session_id] = time.time()
+        return lock
+
+    def cancel(self, session_id: str):
+        """请求取消当前进行中的解析"""
+        self._cancel_flags[session_id] = True
+
+    def is_cancelled(self, session_id: str) -> bool:
+        return self._cancel_flags.get(session_id, False)
+
+    def release(self, session_id: str, lock_instance: asyncio.Lock = None):
+        """释放会话锁。如果提供 lock_instance，只释放匹配的锁（防止释放新锁）。"""
+        current_lock = self._locks.get(session_id)
+        if lock_instance is not None and current_lock is not lock_instance:
+            # 锁已被 _force_release 替换，不要释放新锁
+            logger.info(f"[ReparseTaskManager] 会话 {session_id} 锁已被替换，跳过释放")
+            return
+        try:
+            if current_lock:
+                current_lock.release()
+        except RuntimeError:
+            pass
+        self._cancel_flags.pop(session_id, None)
+        self._acquire_times.pop(session_id, None)
+
+    def _force_release(self, session_id: str):
+        """强制释放锁（用于超时清理）"""
+        try:
+            self._locks[session_id].release()
+        except RuntimeError:
+            pass
+        # 替换为新锁，避免状态不一致
+        self._locks[session_id] = asyncio.Lock()
+        self._cancel_flags.pop(session_id, None)
+        self._acquire_times.pop(session_id, None)
+
+    def is_busy(self, session_id: str) -> bool:
+        """检查会话是否有进行中的任务"""
+        return self._locks[session_id].locked()
+
+
+_reparse_manager = ReparseTaskManager()
+
+
+# =============================================================================
+# Reparse 请求模型
+# =============================================================================
+class ReparseRequestModel(BaseModel):
+    method: str = "auto"
+    currentPage: int = 1
+    window: int = 2
+    stream: bool = False
+    force: bool = False
+
+
+@router.post("/sessions/{session_id}/reparse")
+async def reparse_pdf_structure(session_id: str, request: Request):
+    """重新解析 PDF 结构（支持 SSE 渐进解析）
+
+    请求体：
+    - method: "auto" | "pymupdf" | "pix2text" | "mineru"
+    - currentPage: 当前浏览页码（用于优先解析）
+    - window: 当前页前后各取多少页
+    - stream: 是否使用 SSE 流式返回
+    - force: 是否强制重新解析（忽略缓存）
+    """
+    import os
+
+    service = get_pdf_chat_service()
+    session = service.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if not session.pdf_path or not os.path.exists(session.pdf_path):
+        raise HTTPException(status_code=404, detail="PDF文件不存在")
+
+    # 解析请求体
+    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    req = ReparseRequestModel(**body)
+
+    # 获取结构化服务
+    from src.services.pdf_structure import get_pdf_structure_service
+    struct_service = get_pdf_structure_service()
+
+    # 规范化 method
+    resolved_method = struct_service.resolve_method(req.method)
+
+    db = get_database()
+    total_pages = session.page_count
+
+    # 检查缓存完整性
+    cached_pages = set(db.get_parsed_pages(session_id, parse_method=resolved_method))
+    all_pages = set(range(1, total_pages + 1))
+
+    if cached_pages == all_pages:
+        cache_status = "FULL_HIT"
+    elif cached_pages:
+        cache_status = "PARTIAL_HIT"
+    else:
+        cache_status = "MISS"
+
+    # FULL_HIT 且非强制：直接返回 JSON
+    if cache_status == "FULL_HIT" and not req.force:
+        elements = db.get_structure_elements(session_id, parse_method=resolved_method)
+        db.update_pdf_chat_session(session_id, {
+            "structure_status": "completed",
+            "current_parse_method": resolved_method,
+        })
+        return {
+            "success": True,
+            "method": resolved_method,
+            "element_count": len(elements),
+            "page_count": total_pages,
+            "cached": True,
+            "cache_status": cache_status,
+        }
+
+    # 非流式模式：全量解析后返回
+    if not req.stream:
+        try:
+            result = struct_service.extract_structure(
+                Path(session.pdf_path), session_id, method=resolved_method
+            )
+            if result and result.elements:
+                elem_dicts = [e.model_dump() for e in result.elements]
+                db.save_structure_elements(session_id, elem_dicts, parse_method=result.parse_method)
+                db.update_pdf_chat_session(session_id, {
+                    "structure_status": "completed",
+                    "markdown_text": result.markdown_text or "",
+                    "current_parse_method": result.parse_method,
+                })
+                return {
+                    "success": True,
+                    "method": result.parse_method,
+                    "element_count": len(result.elements),
+                    "page_count": result.page_count,
+                    "cached": False,
+                    "cache_status": cache_status,
+                }
+            else:
+                return {"success": False, "error": "解析结果为空"}
+        except ImportError as e:
+            raise HTTPException(status_code=501, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"重新解析失败: {str(e)}")
+
+    # 流式模式：SSE 渐进解析
+    # 检查是否已有进行中的任务，发取消信号并等待释放
+    if _reparse_manager.is_busy(session_id):
+        _reparse_manager.cancel(session_id)
+        # 等待锁释放（最多 5 秒 — 线程池中的批次解析完成后即释放）
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            if not _reparse_manager.is_busy(session_id):
+                break
+        else:
+            # 超时仍未释放，强制释放陈旧锁
+            logger.warning(f"[Reparse] 会话 {session_id} 等待锁释放超时，强制释放")
+            _reparse_manager._force_release(session_id)
+
+    async def _ensure_lock_released():
+        """BackgroundTask: 确保锁在 SSE 结束后一定释放（防止 async generator finally 未执行）"""
+        if _reparse_manager.is_busy(session_id):
+            logger.warning(f"[Reparse] BackgroundTask 检测到会话 {session_id} 锁未释放，强制释放")
+            _reparse_manager._force_release(session_id)
+
+    from starlette.background import BackgroundTask
+
+    return StreamingResponse(
+        _stream_reparse(
+            session_id=session_id,
+            pdf_path=session.pdf_path,
+            method=resolved_method,
+            current_page=req.currentPage,
+            window=req.window,
+            cached_pages=cached_pages,
+            total_pages=total_pages,
+            force=req.force,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+        background=BackgroundTask(_ensure_lock_released),
+    )
+
+
+async def _stream_reparse(
+    session_id: str,
+    pdf_path: str,
+    method: str,
+    current_page: int,
+    window: int,
+    cached_pages: set[int],
+    total_pages: int,
+    force: bool,
+):
+    """SSE 渐进解析生成器
+
+    FIX: 使用 asyncio.to_thread 在线程池中运行 CPU 密集型解析，
+    避免阻塞事件循环导致取消信号无法处理、客户端断连无法检测。
+    """
+    from src.services.pdf_structure import get_pdf_structure_service
+
+    struct_service = get_pdf_structure_service()
+    db = get_database()
+
+    # 获取任务锁
+    acquired_lock = await _reparse_manager.acquire(session_id)
+    if not acquired_lock:
+        yield f"data: {json.dumps({'type': 'error', 'message': '该会话已有正在进行的解析任务'})}\n\n"
+        return
+
+    try:
+        # 强制模式清空缓存
+        if force:
+            cached_pages = set()
+            db.delete_structure_elements_by_method(session_id, method)
+
+        # 生成页面调度
+        batches = struct_service.schedule_pages(current_page, window, total_pages)
+        done_count = len(cached_pages)
+
+        # Pix2Text: 预加载模型，避免逐页重复加载
+        if method == "pix2text":
+            try:
+                await asyncio.to_thread(struct_service.ensure_p2t_model)
+            except Exception as e:
+                yield f"data: {json.dumps({'type': 'error', 'message': f'Pix2Text 模型加载失败: {str(e)}'})}\n\n"
+                return
+
+        # 发送 start 事件（包含方法名供前端展示）
+        method_labels = {
+            "pymupdf": "轻量模式 (PyMuPDF)",
+            "pix2text": "标准模式 (Pix2Text)",
+            "mineru": "高级模式 (MinerU)",
+        }
+        yield f"data: {json.dumps({'type': 'start', 'method': method, 'methodLabel': method_labels.get(method, method), 'done': done_count, 'total': total_pages, 'parsedPages': sorted(cached_pages)})}\n\n"
+
+        # Pix2Text: 逐页辐射式流式，从当前页向外扩展
+        if method == "pix2text":
+            radiating_pages = struct_service.schedule_pages_radiating(current_page, total_pages)
+            for page_num in radiating_pages:
+                if _reparse_manager.is_cancelled(session_id):
+                    yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages, 'cancelled': True})}\n\n"
+                    break
+
+                if page_num in cached_pages:
+                    continue
+
+                try:
+                    await asyncio.sleep(0)
+                    result = await asyncio.to_thread(
+                        struct_service.extract_p2t_single_page,
+                        Path(pdf_path), session_id, page_num
+                    )
+
+                    if _reparse_manager.is_cancelled(session_id):
+                        yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages, 'cancelled': True})}\n\n"
+                        break
+
+                    if result and result.elements:
+                        db.save_structure_elements_page(
+                            session_id, page_num,
+                            [e.model_dump() for e in result.elements],
+                            method
+                        )
+
+                    done_count += 1
+                    cached_pages.add(page_num)
+
+                    yield f"data: {json.dumps({'type': 'pages_done', 'method': method, 'pages': [page_num], 'elements': [e.model_dump() for e in (result.elements if result else [])], 'done': done_count, 'total': total_pages})}\n\n"
+
+                except Exception as e:
+                    logger.error(f"[Reparse] p2t 单页解析失败 page={page_num}: {e}")
+                    yield f"data: {json.dumps({'type': 'error', 'message': f'页面 {page_num} 解析失败: {str(e)}'})}\n\n"
+
+        # 其他方法：批量处理
+        else:
+            for batch in batches:
+                if _reparse_manager.is_cancelled(session_id):
+                    yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages, 'cancelled': True})}\n\n"
+                    break
+
+                pages_to_parse = [p for p in batch if p not in cached_pages]
+                if not pages_to_parse:
+                    continue
+
+                try:
+                    await asyncio.sleep(0)
+                    if _reparse_manager.is_cancelled(session_id):
+                        yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages, 'cancelled': True})}\n\n"
+                        break
+
+                    result = await asyncio.to_thread(
+                        struct_service.extract_pages,
+                        Path(pdf_path), session_id, pages_to_parse, method
+                    )
+
+                    if _reparse_manager.is_cancelled(session_id):
+                        yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages, 'cancelled': True})}\n\n"
+                        break
+
+                    if result and result.elements:
+                        for page in pages_to_parse:
+                            page_elements = [e for e in result.elements if e.page == page]
+                            if page_elements:
+                                db.save_structure_elements_page(
+                                    session_id, page,
+                                    [e.model_dump() for e in page_elements],
+                                    method
+                                )
+
+                        done_count += len(pages_to_parse)
+                        cached_pages.update(pages_to_parse)
+
+                        yield f"data: {json.dumps({'type': 'pages_done', 'method': method, 'pages': pages_to_parse, 'elements': [e.model_dump() for e in result.elements], 'done': done_count, 'total': total_pages})}\n\n"
+
+                except Exception as e:
+                    logger.error(f"[Reparse] 批次解析失败 pages={pages_to_parse}: {e}")
+                    yield f"data: {json.dumps({'type': 'error', 'message': f'页面 {pages_to_parse} 解析失败: {str(e)}'})}\n\n"
+
+        # 更新会话状态
+        db.update_pdf_chat_session(session_id, {
+            "structure_status": "completed",
+            "current_parse_method": method,
+        })
+
+        # 发送 done 事件
+        if not _reparse_manager.is_cancelled(session_id):
+            yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages})}\n\n"
+
+    except Exception as e:
+        logger.error(f"[Reparse] SSE 解析失败: {e}")
+        yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+    finally:
+        _reparse_manager.release(session_id, lock_instance=acquired_lock)
+        struct_service.clear_mineru_cache(pdf_path, session_id)
+        # Pix2Text 流式模式：解析完成后卸载模型释放显存
+        if method == "pix2text":
+            struct_service._unload_models()
+
+
+@router.get("/parse-methods")
+async def get_available_parse_methods():
+    """获取可用的解析方法"""
+    from src.services.pdf_structure import get_pdf_structure_service
+    struct_service = get_pdf_structure_service()
+    
+    pix2text_available = struct_service.is_pix2text_available()
+    
+    return {
+        "methods": [
+            {
+                "id": "pymupdf",
+                "name": "轻量模式",
+                "description": "PyMuPDF4LLM — 快速解析，零额外依赖",
+                "available": True,
+            },
+            {
+                "id": "pix2text",
+                "name": "标准模式",
+                "description": "Pix2Text — 精确公式/表格/图片检测，小模型（~200-400MB）",
+                "available": pix2text_available,
+            },
+            {
+                "id": "mineru",
+                "name": "高级模式",
+                "description": "MinerU — 最精确的结构化提取，大模型（~2GB）",
+                "available": struct_service.is_mineru_available(),
+            },
+        ],
+        "auto_target": struct_service.resolve_auto_method(),
+    }
 
 
 # =============================================================================

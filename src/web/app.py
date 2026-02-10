@@ -38,6 +38,9 @@ from src.web.routes import skills as skills_routes
 from src.web.routes import llm as llm_routes
 from src.web.routes import llm_providers as llm_providers_routes
 from src.web.routes import rendering as rendering_routes
+from src.web.routes import assistants as assistants_routes
+from src.web.routes import prompt_templates as prompt_templates_routes
+from src.web.routes import memory as memory_routes
 from src.web import mcp_routes
 
 # 创建FastAPI应用
@@ -82,6 +85,10 @@ app.include_router(llm_routes.router)
 app.include_router(llm_providers_routes.router)
 app.include_router(mcp_routes.router)
 app.include_router(rendering_routes.router)
+app.include_router(assistants_routes.router)
+app.include_router(assistants_routes.topics_router)
+app.include_router(prompt_templates_routes.router)
+app.include_router(memory_routes.router)
 
 
 # ==================== MCP 生命周期 ====================
@@ -100,9 +107,18 @@ async def startup_mcp_manager():
 @app.on_event("shutdown")
 async def shutdown_mcp_manager():
     """应用关闭时关闭 MCP 管理器"""
+    import asyncio
     try:
         from src.services.mcp.manager import shutdown_mcp_manager
-        await shutdown_mcp_manager()
+        # 设置超时，避免 shutdown 卡住
+        await asyncio.wait_for(shutdown_mcp_manager(), timeout=5.0)
+    except asyncio.TimeoutError:
+        import logging
+        logging.getLogger(__name__).warning("MCP manager shutdown timed out")
+    except (asyncio.CancelledError, RuntimeError) as e:
+        # 忽略 cancel scope 错误
+        import logging
+        logging.getLogger(__name__).debug(f"MCP shutdown cancelled (expected): {e}")
     except Exception as e:
         import logging
         logging.getLogger(__name__).warning(f"Failed to shutdown MCP manager: {e}")

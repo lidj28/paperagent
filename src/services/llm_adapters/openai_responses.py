@@ -345,6 +345,7 @@ class OpenAIResponsesAdapter(LLMAdapter):
 
             # 提取文本和工具调用
             text_parts = []
+            thinking_parts = []
             function_calls = []
             for item in output:
                 if item.get("type") == "message":
@@ -353,6 +354,11 @@ class OpenAIResponsesAdapter(LLMAdapter):
                             text_parts.append(content.get("text", ""))
                 elif item.get("type") == "function_call":
                     function_calls.append(item)
+                elif item.get("type") == "reasoning":
+                    # o1/o3 reasoning output
+                    for summary in item.get("summary", []):
+                        if summary.get("type") == "summary_text":
+                            thinking_parts.append(summary.get("text", ""))
 
             # 解析所有工具调用
             tool_calls = self._parse_tool_calls(function_calls) if function_calls else []
@@ -372,6 +378,7 @@ class OpenAIResponsesAdapter(LLMAdapter):
                 tool_calls=tool_calls,
                 finish_reason=data.get("status", "completed"),
                 model=data.get("model", model),
+                thinking_content="".join(thinking_parts),
                 raw_response=data,
             )
         except httpx.ConnectError as e:
@@ -435,10 +442,18 @@ class OpenAIResponsesAdapter(LLMAdapter):
 
                     event_type = data.get("type", "")
                     text = ""
+                    thinking = ""
 
                     # 处理不同事件类型
                     if event_type == "response.output_text.delta":
                         text = data.get("delta", "")
+                    elif event_type in (
+                        "response.reasoning_summary_text.delta",
+                        "response.reasoning_text.delta",
+                        "response.reasoning.delta",
+                    ) or (event_type.startswith("response.reasoning") and event_type.endswith(".delta")):
+                        # o1/o3 reasoning/thinking content (summary or delta)
+                        thinking = data.get("delta", "")
                     elif event_type == "response.function_call_arguments.delta":
                         # 收集工具调用参数
                         pass
@@ -464,8 +479,8 @@ class OpenAIResponsesAdapter(LLMAdapter):
                         )
                         break
 
-                    if text:
-                        yield StreamChunk(text=text, is_final=False)
+                    if text or thinking:
+                        yield StreamChunk(text=text, thinking=thinking, is_final=False)
 
         except httpx.ConnectError as e:
             raise ConnectionError(

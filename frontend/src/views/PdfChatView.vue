@@ -18,7 +18,7 @@ import DocumentList from '@/components/pdf-chat/document/DocumentList.vue'
 import PromptTemplatePanel from '@/components/pdf-chat/chat/PromptTemplatePanel.vue'
 
 import { useLayoutStore, type SidePanel } from '@/stores/pdfChatLayout'
-import { getSessions, getSession, uploadPdf, renameSession, type SessionInfo, type SessionDetail } from '@/api/pdfChat'
+import { getSessions, getSession, uploadPdf, renameSession, type SessionInfo, type SessionDetail, type SelectionContext } from '@/api/pdfChat'
 
 const route = useRoute()
 const router = useRouter()
@@ -229,12 +229,27 @@ async function handleDrop(e: DragEvent) {
 
 // ── Quick Actions from PDF Viewer ──────────────────────────────────────────
 const pendingPrompt = ref<string | null>(null)
+const selectionContexts = ref<SelectionContext[]>([])
 
 function handleQuickAction(_type: string, prompt?: string) {
   if (!prompt || !currentSession.value) return
   // Switch to chat panel and set the prompt
   layout.sidePanel = 'chat'
   pendingPrompt.value = prompt
+}
+
+function handleSelectionChange(selection: SelectionContext | null) {
+  if (selection) {
+    selectionContexts.value = [...selectionContexts.value, selection]
+  }
+}
+
+function handleRemoveSelection(index: number) {
+  selectionContexts.value = selectionContexts.value.filter((_, i) => i !== index)
+}
+
+function handleClearSelections() {
+  selectionContexts.value = []
 }
 
 // ── Prompt Template Selection ───────────────────────────────────────────────
@@ -325,7 +340,7 @@ function handlePromptTemplateUse(prompt: string) {
             </div>
 
             <!-- PDF Viewer -->
-            <PdfViewer v-else :session="currentSession" @quick-action="handleQuickAction" />
+            <PdfViewer v-else :session="currentSession" :selection-contexts="selectionContexts" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
           </div>
         </template>
 
@@ -366,7 +381,10 @@ function handlePromptTemplateUse(prompt: string) {
               v-else-if="layout.sidePanel === 'chat' && currentSession"
               :session-id="currentSession.id"
               :pending-prompt="pendingPrompt"
+              :selection-contexts="selectionContexts"
               @prompt-consumed="pendingPrompt = null"
+              @remove-selection="handleRemoveSelection"
+              @clear-selections="handleClearSelections"
             />
 
             <!-- Tools Panel (placeholder) -->
@@ -422,7 +440,7 @@ function handlePromptTemplateUse(prompt: string) {
           </button>
         </div>
 
-        <PdfViewer v-else :session="currentSession" @quick-action="handleQuickAction" />
+        <PdfViewer v-else :session="currentSession" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
       </div>
     </div>
 

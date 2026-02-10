@@ -832,7 +832,7 @@ def web(
     port: int = typer.Option(8080, help="Port to listen on"),
 ):
     """Start the web interface"""
-    console.print("[bold green]🌐 Starting PaperAgent Web Interface[/bold green]")
+    console.print("[bold green][Web] Starting PaperAgent Web Interface[/bold green]")
     console.print(f"Server running at: http://{host}:{port}")
     console.print("Press Ctrl+C to stop\n")
 

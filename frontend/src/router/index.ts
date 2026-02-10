@@ -33,6 +33,11 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/PdfChatView.vue'),
   },
   {
+    path: '/assistants',
+    name: 'assistants',
+    component: () => import('@/views/AssistantsView.vue'),
+  },
+  {
     path: '/agents',
     name: 'agents',
     component: () => import('@/views/AgentsView.vue'),

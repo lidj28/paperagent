@@ -97,6 +97,11 @@ function clearCache() {
   }
 }
 
+function resetDurationWarning() {
+  localStorage.removeItem('paperagent-no-duration-warn')
+  alert('已重新启用耗时提醒')
+}
+
 async function exportData() {
   try {
     const response = await api.get('/export', { responseType: 'blob' })
@@ -431,6 +436,24 @@ async function exportData() {
         <p class="text-muted" style="font-size: 0.75rem; margin-top: 12px;">
           Export includes papers, analyses, and settings. Cache includes local storage data.
         </p>
+      </HudCard>
+
+      <!-- PDF Parse Settings -->
+      <HudCard>
+        <h3 class="section-title">
+          <span class="material-symbols-outlined text-cyan">picture_as_pdf</span>
+          PDF 解析
+        </h3>
+        <div class="form-group">
+          <label>耗时提醒</label>
+          <p class="text-muted" style="font-size: 0.75rem; margin-bottom: 8px;">
+            使用标准/高级模式解析时是否显示耗时确认对话框
+          </p>
+          <button class="btn-ghost" @click="resetDurationWarning">
+            <span class="material-symbols-outlined">notifications_active</span>
+            重新启用耗时提醒
+          </button>
+        </div>
       </HudCard>
       </div>
     </div>

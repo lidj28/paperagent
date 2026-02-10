@@ -187,33 +187,8 @@ async function setPermission(serverName: string, toolName: string, permission: s
   }
 }
 
-// Reset permission
-async function resetPermission(serverName: string, toolName: string) {
-  try {
-    await mcpApi.removeToolPermission(serverName, toolName)
-
-    // Update local state
-    if (permissions.value[serverName]) {
-      delete permissions.value[serverName][toolName]
-    }
-
-    toast.success(`已重置 ${toolName} 权限`)
-  } catch (e) {
-    console.error('Failed to reset permission:', e)
-    toast.error('重置权限失败')
-  }
-}
-
 function getPermissionLabel(permission: string): string {
   return permissionOptions.find(o => o.value === permission)?.label || permission
-}
-
-function getPermissionIcon(permission: string): string {
-  return permissionOptions.find(o => o.value === permission)?.icon || 'help'
-}
-
-function getPermissionColor(permission: string): string {
-  return permissionOptions.find(o => o.value === permission)?.color || 'gray'
 }
 
 // Check if all tools globally have the same permission

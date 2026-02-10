@@ -54,15 +54,26 @@ export interface ChatMessage {
   }>
 }
 
+export interface HighlightRect {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
 export interface SelectionContext {
   text: string
-  type?: 'TEXT' | 'BBOX' | 'TABLE_CELL' | 'ELEMENT'
+  type?: 'text' | 'bbox' | 'table_cell' | 'element'
   page?: number
   bbox?: number[]
+  /** Persistent highlight rects relative to the page element (px at capture scale) */
+  highlightRects?: HighlightRect[]
+  /** The scale factor when rects were captured, for rescaling on zoom */
+  captureScale?: number
 }
 
 export interface ChatEvent {
-  type: 'chunk' | 'citations' | 'intent' | 'done' | 'error' | 'tool_call' | 'tool_result' | 'pending_approval' | 'notice'
+  type: 'chunk' | 'citations' | 'intent' | 'done' | 'error' | 'tool_call' | 'tool_result' | 'pending_approval' | 'notice' | 'thinking_start' | 'thinking_delta' | 'thinking_complete'
   content?: string
   data?: unknown
   message_id?: string
@@ -221,6 +232,7 @@ export interface ProviderConfig {
  * @param providerConfig - Optional provider configuration for tool calling
  * @param systemPrompt - Optional system prompt override
  * @param regenerate - Whether this is a regenerate request (skip creating user message)
+ * @param reasoningEffort - Optional thinking effort: 'off' | 'low' | 'medium' | 'high'
  */
 export async function* streamChat(
   sessionId: string,
@@ -233,6 +245,11 @@ export async function* streamChat(
   providerConfig?: ProviderConfig,
   systemPrompt?: string,
   regenerate?: boolean,
+  reasoningEffort?: string,
+  assistantId?: string,
+  contextCount?: number,
+  enablePdfContext?: boolean,
+  attachments?: Array<{ name: string; type: string; mimeType: string; base64?: string; serverPath?: string; size?: number }>,
 ): AsyncGenerator<ChatEvent> {
   const response = await fetch(`/api/pdf-chat/sessions/${sessionId}/chat`, {
     method: 'POST',
@@ -250,6 +267,22 @@ export async function* streamChat(
       model_id: providerConfig?.modelId,
       system_prompt: systemPrompt,
       regenerate: regenerate || false,
+      // Thinking/reasoning support
+      reasoning_effort: reasoningEffort && reasoningEffort !== 'off' ? reasoningEffort : undefined,
+      // Assistant context management
+      assistant_id: assistantId,
+      context_count: contextCount,
+      // PDF context control
+      enable_pdf_context: enablePdfContext ?? true,
+      // Attachments
+      attachments: attachments?.map(a => ({
+        name: a.name,
+        type: a.type,
+        mime_type: a.mimeType,
+        base64: a.base64,
+        server_path: a.serverPath,
+        size: a.size || 0,
+      })),
     }),
     signal,
   })
@@ -415,5 +448,76 @@ export async function updateMessageBlocks(messageId: string, blocks: unknown[]):
   message: string
 }> {
   const response = await api.patch(`/pdf-chat/messages/${messageId}/blocks`, { blocks })
+  return response.data
+}
+
+// ==================== Structure & Parse API ====================
+
+export interface StructuredRegion {
+  id: string
+  page: number
+  type: string
+  label: string
+  bbox: { x: number; y: number; w: number; h: number }
+  content?: string
+  html?: string
+  latex?: string
+  confidence: number
+  metadata?: Record<string, unknown>
+}
+
+export interface ParseMethod {
+  id: string
+  name: string
+  description: string
+  available: boolean
+}
+
+/**
+ * Get structured elements for a session (cached)
+ */
+export async function getStructuredElements(
+  sessionId: string,
+  page?: number,
+): Promise<{ regions: StructuredRegion[] }> {
+  const params: Record<string, unknown> = {}
+  if (page !== undefined) params.page = page
+  const response = await api.get(`/pdf-chat/sessions/${sessionId}/structure`, { params })
+  return response.data
+}
+
+/**
+ * Get Markdown text for a session
+ */
+export async function getSessionMarkdown(sessionId: string): Promise<{
+  success: boolean
+  markdown: string
+}> {
+  const response = await api.get(`/pdf-chat/sessions/${sessionId}/markdown`)
+  return response.data
+}
+
+/**
+ * Re-parse PDF structure with a specific method
+ */
+export async function reparseStructure(
+  sessionId: string,
+  method: string = 'auto',
+): Promise<{
+  success: boolean
+  method?: string
+  element_count?: number
+  page_count?: number
+  error?: string
+}> {
+  const response = await api.post(`/pdf-chat/sessions/${sessionId}/reparse`, { method })
+  return response.data
+}
+
+/**
+ * Get available parse methods
+ */
+export async function getParseMethods(): Promise<{ methods: ParseMethod[] }> {
+  const response = await api.get('/pdf-chat/parse-methods')
   return response.data
 }
