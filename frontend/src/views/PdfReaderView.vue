@@ -100,8 +100,10 @@ async function processUpload(file: File) {
   uploading.value = true
   try {
     const result = await uploadPdf(file)
-    await loadSessions()
+    // Navigate immediately to new session for faster UX
     router.push(`/pdf-reader/${result.session_id}`)
+    // Refresh sessions list in background (non-blocking)
+    loadSessions()
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Upload failed'
   } finally {

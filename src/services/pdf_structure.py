@@ -461,6 +461,7 @@ class PDFStructureService:
 
         doc.close()
         elements = self._remove_overlapping_text(elements)
+        elements = self._associate_captions(elements)
 
         logger.info(f"[PDFStructure] PyMuPDF 页级解析: pages={pages}, elements={len(elements)}")
 
@@ -545,6 +546,26 @@ class PDFStructureService:
                     continue
 
                 content = elem.text or ""
+
+                # FIX: 对于 text/heading 类型，优先使用 PDF 原生文字层，避免 OCR 误识别
+                if elem_type in ("text", "heading"):
+                    try:
+                        # 将归一化 bbox 转回 PDF 点坐标
+                        clip_rect = fitz.Rect(
+                            bbox["x"] * pw_pt,
+                            bbox["y"] * ph_pt,
+                            (bbox["x"] + bbox["w"]) * pw_pt,
+                            (bbox["y"] + bbox["h"]) * ph_pt,
+                        )
+                        native_text = page.get_text("text", clip=clip_rect).strip()
+                        # 只有当原生文本长度合理时才使用（避免空白或残缺）
+                        # 使用更宽松的判断：原生文本非空且长度至少为 OCR 结果的 30%
+                        ocr_len = len(content.strip()) if content else 0
+                        if native_text and len(native_text) >= max(3, ocr_len * 0.3):
+                            content = native_text
+                    except Exception as _e:
+                        logger.debug(f"[PDFStructure] 原生文字层提取失败: {_e}")
+
                 elem_id = self._make_id(session_id, page_num, elem_type, bbox, content)
                 elements.append(StructuredElement(
                     id=elem_id,
@@ -558,6 +579,9 @@ class PDFStructureService:
                 ))
 
         doc.close()
+
+        # 关联 caption 到 figure/table
+        elements = self._associate_captions(elements)
 
         logger.info(f"[PDFStructure] pix2text 页级解析: pages={pages}, elements={len(elements)}")
 
@@ -719,6 +743,8 @@ class PDFStructureService:
 
         # 去重: 移除与表格区域重叠的文本块
         elements = self._remove_overlapping_text(elements)
+        # 关联 caption 到 figure/table
+        elements = self._associate_captions(elements)
 
         logger.info(
             f"[PDFStructure] PyMuPDF 解析完成: {page_count} 页, "
@@ -858,6 +884,28 @@ class PDFStructureService:
                 latex = None
                 html = None
 
+                # 文本区域：优先使用 PDF 原生文字层，避免 OCR 误识别
+                if elem_type in ("text", "heading"):
+                    try:
+                        import fitz as _fitz
+                        _fdoc = _fitz.open(str(pdf_path))
+                        _fpage = _fdoc[page_idx]
+                        # 将归一化 bbox 转回 PDF 点坐标
+                        pw_pt, ph_pt = page_sizes.get(page_idx, (612, 792))
+                        clip_rect = _fitz.Rect(
+                            bbox["x"] * pw_pt,
+                            bbox["y"] * ph_pt,
+                            (bbox["x"] + bbox["w"]) * pw_pt,
+                            (bbox["y"] + bbox["h"]) * ph_pt,
+                        )
+                        native_text = _fpage.get_text("text", clip=clip_rect).strip()
+                        _fdoc.close()
+                        # 优先使用原生文本，只要长度合理（>5字符）
+                        if native_text and len(native_text) > 5:
+                            content = native_text
+                    except Exception as _e:
+                        logger.debug(f"[PDFStructure] 原生文字层提取失败: {_e}")
+
                 # 公式：P2T 直接输出 LaTeX
                 if elem_type == "formula":
                     latex = content
@@ -886,6 +934,9 @@ class PDFStructureService:
                     confidence=confidence,
                     metadata={"p2t_type": elem.type.name if hasattr(elem.type, 'name') else str(elem.type)},
                 ))
+
+        # 关联 caption 到 figure/table
+        elements = self._associate_captions(elements)
 
         # 生成 Markdown
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1003,6 +1054,9 @@ class PDFStructureService:
         logger.info(
             f"[PDFStructure] pdfplumber 降级解析完成: {page_count} 页, {len(elements)} 元素"
         )
+
+        # 关联 caption 到 figure/table
+        elements = self._associate_captions(elements)
 
         return StructureResult(
             elements=elements,
@@ -1151,7 +1205,7 @@ class PDFStructureService:
             # 公式：MinerU 把 LaTeX 放在 text 字段
             latex = content if elem_type == "formula" else None
 
-            # 表格：HTML 可能是字符串或列表
+            # 表格：HTML 可能是字符串或列表，转换为 markdown 作为 content
             html = None
             if elem_type == "table":
                 raw_html = item.get("html", None)
@@ -1159,6 +1213,19 @@ class PDFStructureService:
                     html = "\n".join(raw_html)
                 elif isinstance(raw_html, str):
                     html = raw_html
+
+                # 尝试把 LaTeX 表格也当备选
+                raw_latex = item.get("latex", None)
+
+                # 将 HTML/LaTeX 转换为 markdown 文本
+                if html:
+                    content = self._html_table_to_markdown(html) or content
+                elif raw_latex and isinstance(raw_latex, str):
+                    content = raw_latex  # LaTeX 表格直接作为内容
+
+                # 如果 content 仍为空或占位符，用 HTML 原文
+                if not content or content.startswith("[Table"):
+                    content = html or content or f"[Table on page {page_num}]"
 
             elem_id = self._make_id(session_id, page_num, elem_type, bbox, content)
 
@@ -1174,6 +1241,9 @@ class PDFStructureService:
                 metadata={"mineru_type": item_type},
             ))
 
+        # 关联 caption 到 figure/table
+        elements = self._associate_captions(elements)
+
         logger.info(
             f"[PDFStructure] MinerU 解析完成: {page_count} 页, {len(elements)} 元素 "
             f"(text={sum(1 for e in elements if e.type in ('text','heading'))}, "
@@ -1188,6 +1258,44 @@ class PDFStructureService:
             page_count=page_count,
             parse_method="mineru",
         )
+
+    @staticmethod
+    def _html_table_to_markdown(html: str) -> str:
+        """将 HTML 表格转换为 Markdown 格式"""
+        try:
+            import pandas as pd
+            # pandas can read HTML tables directly
+            dfs = pd.read_html(html)
+            if dfs:
+                return dfs[0].to_markdown(index=False)
+        except Exception:
+            pass
+
+        # Fallback: simple regex-based extraction
+        try:
+            rows = re.findall(r'<tr[^>]*>(.*?)</tr>', html, re.DOTALL | re.IGNORECASE)
+            if not rows:
+                return ""
+            table_data: list[list[str]] = []
+            for row in rows:
+                cells = re.findall(r'<t[dh][^>]*>(.*?)</t[dh]>', row, re.DOTALL | re.IGNORECASE)
+                # Strip HTML tags from cell content
+                clean_cells = [re.sub(r'<[^>]+>', '', c).strip() for c in cells]
+                if clean_cells:
+                    table_data.append(clean_cells)
+            if not table_data:
+                return ""
+            # Build markdown table
+            col_count = max(len(r) for r in table_data)
+            lines = []
+            for i, row in enumerate(table_data):
+                padded = row + [''] * (col_count - len(row))
+                lines.append('| ' + ' | '.join(padded) + ' |')
+                if i == 0:
+                    lines.append('| ' + ' | '.join(['---'] * col_count) + ' |')
+            return '\n'.join(lines)
+        except Exception:
+            return ""
 
     @staticmethod
     def _map_mineru_type(mineru_type: str) -> str:
@@ -1345,6 +1453,60 @@ class PDFStructureService:
         """生成稳定的元素 ID（FIX: 加入 bbox w/h 提高唯一性，避免同位置同内容前缀的元素碰撞）"""
         raw = f"{session_id}:{page}:{elem_type}:{bbox.get('x',0):.4f}:{bbox.get('y',0):.4f}:{bbox.get('w',0):.4f}:{bbox.get('h',0):.4f}:{content[:80]}"
         return hashlib.sha1(raw.encode()).hexdigest()[:12]
+
+    @staticmethod
+    def _associate_captions(elements: list[StructuredElement]) -> list[StructuredElement]:
+        """将 caption 元素的文本关联到最近的 figure/table 元素。
+
+        对于 figure 元素，如果 content 只是占位符（如 "[Figure]"），
+        则用关联的 caption 文本替换。
+        对于 table 元素，caption 文本追加到 metadata 中。
+        """
+        # 按页分组
+        from collections import defaultdict
+        pages: dict[int, list[StructuredElement]] = defaultdict(list)
+        for e in elements:
+            pages[e.page].append(e)
+
+        # 对每页，匹配 caption → 最近的 figure/table
+        for page_num, page_elems in pages.items():
+            captions = [e for e in page_elems if e.type == "caption"]
+            targets = [e for e in page_elems if e.type in ("figure", "table")]
+            if not captions or not targets:
+                continue
+
+            for cap in captions:
+                cap_cy = cap.bbox.get("y", 0) + cap.bbox.get("h", 0) / 2
+                cap_cx = cap.bbox.get("x", 0) + cap.bbox.get("w", 0) / 2
+
+                # Find nearest figure/table by vertical distance (captions are usually just above/below)
+                best = None
+                best_dist = float("inf")
+                for t in targets:
+                    t_cy = t.bbox.get("y", 0) + t.bbox.get("h", 0) / 2
+                    t_cx = t.bbox.get("x", 0) + t.bbox.get("w", 0) / 2
+                    dist = abs(cap_cy - t_cy) + abs(cap_cx - t_cx) * 0.3  # weight vertical more
+                    if dist < best_dist:
+                        best_dist = dist
+                        best = t
+
+                if best and best_dist < 0.3:  # reasonable proximity threshold
+                    cap_text = cap.content.strip()
+                    if best.type == "figure":
+                        # Replace placeholder content with caption
+                        if best.content in ("", "[Figure]", "[Image]") or best.content.startswith("[Figure"):
+                            best.content = cap_text
+                        else:
+                            # Append caption if figure already has some content
+                            if cap_text and cap_text not in best.content:
+                                best.content = best.content + "\n" + cap_text
+                    elif best.type == "table":
+                        # For tables, store caption in metadata and prepend to content if content is placeholder
+                        best.metadata["caption"] = cap_text
+                        if best.content.startswith("[Table"):
+                            best.content = cap_text
+
+        return elements
 
     @staticmethod
     def _remove_overlapping_text(elements: list[StructuredElement]) -> list[StructuredElement]:

@@ -53,6 +53,7 @@ const emit = defineEmits<{
   removeSelection: [index: number]
   clearSelections: []
   updateSelection: [index: number, text: string]
+  locateSelection: [index: number]
 }>()
 
 // Thread management state
@@ -474,7 +475,28 @@ async function handleSend() {
 
     // Consume selection contexts if present — merge multiple into one
     let currentSelection: SelectionContext | undefined
+    // Collect figure images from selections as additional attachments
+    const selectionImageAttachments: Array<{ name: string; type: string; mimeType: string; base64?: string; serverPath?: string; size?: number }> = []
+
     if (props.selectionContexts && props.selectionContexts.length > 0) {
+      // Extract region images from figure selections
+      for (let i = 0; i < props.selectionContexts.length; i++) {
+        const ctx = props.selectionContexts[i]
+        if (ctx.regionImageBase64) {
+          // Strip data URL prefix for the base64 payload
+          const base64Data = ctx.regionImageBase64.includes(',')
+            ? ctx.regionImageBase64
+            : `data:image/png;base64,${ctx.regionImageBase64}`
+          selectionImageAttachments.push({
+            name: `figure_p${(ctx.page ?? 0) + 1}.png`,
+            type: 'image',
+            mimeType: 'image/png',
+            base64: base64Data,
+            size: 0,
+          })
+        }
+      }
+
       if (props.selectionContexts.length === 1) {
         currentSelection = props.selectionContexts[0]
       } else {
@@ -493,6 +515,13 @@ async function handleSend() {
       emit('clearSelections')
     }
 
+    // Merge selection image attachments with regular attachments
+    const allAttachments = [
+      ...(pendingAttachments || []),
+      ...selectionImageAttachments,
+    ]
+    const finalAttachments = allAttachments.length > 0 ? allAttachments : undefined
+
     const generator = streamChat(
       props.sessionId,
       text,
@@ -508,7 +537,7 @@ async function handleSend() {
       selectedAssistantId.value || undefined,
       selectedAssistant.value?.settings?.contextCount,
       enablePdfContext.value,
-      pendingAttachments,
+      finalAttachments,
     )
 
     for await (const event of generator) {
@@ -1356,8 +1385,12 @@ async function handleDeleteMessage(messageId: string) {
           <div v-for="(ctx, idx) in selectionContexts" :key="idx" class="selection-item" :class="{ expanded: expandedQuoteIdx === idx }">
             <!-- Collapsed view -->
             <div class="selection-item-header" @click="expandedQuoteIdx = expandedQuoteIdx === idx ? null : idx; editingQuoteIdx = null">
+              <span v-if="ctx.regionImageBase64" class="material-symbols-outlined selection-img-icon" title="已附带图片">image</span>
               <span class="selection-text">{{ ctx.text.slice(0, 60) }}{{ ctx.text.length > 60 ? '...' : '' }}</span>
               <span class="selection-page" v-if="ctx.page != null">p.{{ ctx.page + 1 }}</span>
+              <button class="selection-locate" title="定位到原文" @click.stop="emit('locateSelection', idx)">
+                <span class="material-symbols-outlined">my_location</span>
+              </button>
               <span class="material-symbols-outlined expand-icon">{{ expandedQuoteIdx === idx ? 'expand_less' : 'expand_more' }}</span>
               <button class="selection-remove" title="移除此引用" @click.stop="emit('removeSelection', idx); if (expandedQuoteIdx === idx) expandedQuoteIdx = null">
                 <span class="material-symbols-outlined">close</span>
@@ -1365,6 +1398,8 @@ async function handleDeleteMessage(messageId: string) {
             </div>
             <!-- Expanded view -->
             <div v-if="expandedQuoteIdx === idx" class="selection-expanded">
+              <!-- Figure image preview -->
+              <img v-if="ctx.regionImageBase64" :src="ctx.regionImageBase64" class="quote-region-image" alt="Figure preview" />
               <template v-if="editingQuoteIdx === idx">
                 <textarea
                   class="quote-edit-textarea"
@@ -1852,7 +1887,7 @@ async function handleDeleteMessage(messageId: string) {
 }
 
 .selection-items {
-  max-height: 120px;
+  max-height: 200px;
   overflow-y: auto;
   padding: 0 12px 6px;
   display: flex;
@@ -1862,12 +1897,123 @@ async function handleDeleteMessage(messageId: string) {
 
 .selection-item {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  flex-direction: column;
+  gap: 0;
   padding: 3px 8px;
-  background: rgba(0, 0, 0, 0.15);
+  background: var(--bg-card, rgba(0, 0, 0, 0.15));
+  border: 1px solid var(--c-border, rgba(255, 255, 255, 0.08));
   border-radius: 4px;
   color: var(--c-text-main);
+}
+
+.selection-item.expanded {
+  background: var(--bg-card, rgba(0, 0, 0, 0.22));
+}
+
+.selection-item-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.selection-page {
+  font-size: 0.65rem;
+  color: var(--c-text-muted);
+  flex-shrink: 0;
+}
+
+.expand-icon {
+  font-size: 16px;
+  color: var(--c-text-muted);
+  flex-shrink: 0;
+}
+
+.selection-expanded {
+  padding: 6px 0 4px;
+  border-top: 1px solid var(--c-border, rgba(255, 255, 255, 0.06));
+  margin-top: 4px;
+}
+
+.quote-full-text {
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--c-text-main);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow-y: auto;
+  margin-bottom: 4px;
+}
+
+.quote-edit-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.7rem;
+  color: var(--c-primary);
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+
+.quote-edit-trigger:hover {
+  background: rgba(0, 242, 255, 0.1);
+}
+
+.quote-edit-trigger .material-symbols-outlined {
+  font-size: 13px;
+}
+
+.quote-edit-textarea {
+  width: 100%;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--c-text-main);
+  background: var(--bg-main, rgba(0, 0, 0, 0.2));
+  border: 1px solid var(--c-border, rgba(255, 255, 255, 0.15));
+  border-radius: 4px;
+  padding: 6px;
+  resize: vertical;
+  font-family: inherit;
+}
+
+.quote-edit-textarea:focus {
+  outline: none;
+  border-color: var(--c-primary);
+}
+
+.quote-edit-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.quote-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.7rem;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: none;
+  cursor: pointer;
+}
+
+.quote-edit-btn .material-symbols-outlined {
+  font-size: 13px;
+}
+
+.quote-edit-btn.save {
+  background: var(--c-primary);
+  color: #000;
+}
+
+.quote-edit-btn.cancel {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--c-text-muted);
 }
 
 .selection-header .material-symbols-outlined {
@@ -1884,6 +2030,45 @@ async function handleDeleteMessage(messageId: string) {
 }
 
 .selection-clear,
+.selection-locate {
+  width: 18px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--c-text-muted);
+  cursor: pointer;
+  border-radius: 50%;
+  flex-shrink: 0;
+  transition: all 0.12s ease;
+}
+
+.selection-locate:hover {
+  background: rgba(0, 200, 255, 0.15);
+  color: var(--c-primary, #00c8ff);
+}
+
+.selection-locate .material-symbols-outlined {
+  font-size: 12px;
+}
+
+.selection-img-icon {
+  font-size: 14px;
+  color: var(--c-primary);
+  flex-shrink: 0;
+}
+
+.quote-region-image {
+  max-width: 100%;
+  max-height: 150px;
+  border-radius: 4px;
+  border: 1px solid var(--c-border);
+  margin-bottom: 6px;
+  object-fit: contain;
+}
+
 .selection-remove {
   width: 18px;
   height: 18px;

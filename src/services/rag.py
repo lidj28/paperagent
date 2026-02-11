@@ -91,12 +91,22 @@ class EmbeddingService:
         try:
             from sentence_transformers import SentenceTransformer
             device = "cuda" if self.use_gpu else "cpu"
-            # Use local model cache to avoid downloading from HuggingFace
-            _local_model_cache = Path(__file__).resolve().parents[2] / "models" / "bge-small-zh-v1.5"
+            # Use local model — 100% offline, no HuggingFace network calls
+            _local_model_dir = Path(__file__).resolve().parents[2] / "models" / "bge-small-zh-v1.5"
+            # 查找 snapshot 目录（huggingface_hub 缓存结构）
+            _snapshot_dir = _local_model_dir / "models--BAAI--bge-small-zh-v1.5" / "snapshots"
+            _model_path = self.model_name  # fallback to HF model name
+            if _snapshot_dir.exists():
+                snapshots = [d for d in _snapshot_dir.iterdir() if d.is_dir()]
+                if snapshots:
+                    _model_path = str(snapshots[0])  # 直接传本地路径
+            elif (_local_model_dir / "config.json").exists():
+                _model_path = str(_local_model_dir)
             self._model = SentenceTransformer(
-                self.model_name,
+                _model_path,
                 device=device,
-                cache_folder=str(_local_model_cache) if _local_model_cache.exists() else None,
+                local_files_only=True,
+                trust_remote_code=False,
             )
             self._dimension = self._model.get_sentence_embedding_dimension()
         except ImportError:

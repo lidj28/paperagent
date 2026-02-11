@@ -103,10 +103,24 @@ onDeactivated(() => {
   isViewActive.value = false
 })
 
-watch(currentSessionId, async (newId) => {
+watch(currentSessionId, async (newId, oldId) => {
   // KeepAlive 场景：导航离开 PdfChatView 时，route.path 不再是 /pdf-reader
   // 此时不要清除 currentSession，保持组件树（含 ChatPanel）存活
   if (!route.path.startsWith('/pdf-reader')) return
+
+  // 切换 session 时保存/恢复引用（每个 session 独立）
+  if (newId !== oldId) {
+    // Save current quotes to cache before switching
+    if (oldId && selectionContexts.value.length > 0) {
+      selectionContextsCache.set(oldId, [...selectionContexts.value])
+    }
+    // Restore quotes from cache for new session, or start fresh
+    if (newId && selectionContextsCache.has(newId)) {
+      selectionContexts.value = [...selectionContextsCache.get(newId)!]
+    } else {
+      selectionContexts.value = []
+    }
+  }
 
   if (newId) {
     // 如果已经是同一个 session，不重复加载
@@ -146,6 +160,8 @@ function selectSession(session: SessionInfo) {
 
 function handleDocumentDeleted(documentId: string) {
   sessions.value = sessions.value.filter(s => s.id !== documentId)
+  // Clean up cached quotes for deleted document
+  selectionContextsCache.delete(documentId)
   if (currentSessionId.value === documentId) {
     router.push('/pdf-reader')
   }
@@ -198,8 +214,10 @@ async function processUpload(file: File) {
   uploading.value = true
   try {
     const result = await uploadPdf(file)
-    await loadSessions()
+    // Navigate immediately to new session for faster UX
     router.push(`/pdf-reader/${result.session_id}`)
+    // Refresh sessions list in background (non-blocking)
+    loadSessions()
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Upload failed'
   } finally {
@@ -230,6 +248,11 @@ async function handleDrop(e: DragEvent) {
 // ── Quick Actions from PDF Viewer ──────────────────────────────────────────
 const pendingPrompt = ref<string | null>(null)
 const selectionContexts = ref<SelectionContext[]>([])
+const pdfViewerRef = ref<InstanceType<typeof PdfViewer> | null>(null)
+
+// ── Quote/Selection Persistence per Session ─────────────────────────────────
+// Cache selectionContexts per session_id so they persist when switching sessions
+const selectionContextsCache = new Map<string, SelectionContext[]>()
 
 function handleQuickAction(_type: string, prompt?: string) {
   if (!prompt || !currentSession.value) return
@@ -240,16 +263,56 @@ function handleQuickAction(_type: string, prompt?: string) {
 
 function handleSelectionChange(selection: SelectionContext | null) {
   if (selection) {
-    selectionContexts.value = [...selectionContexts.value, selection]
+    // Deduplicate: skip if same text on same page already quoted
+    const isDuplicate = selectionContexts.value.some(
+      ctx => ctx.text === selection.text && ctx.page === selection.page
+    )
+    if (!isDuplicate) {
+      selectionContexts.value = [...selectionContexts.value, selection]
+      // Update cache for current session
+      if (currentSessionId.value) {
+        selectionContextsCache.set(currentSessionId.value, [...selectionContexts.value])
+      }
+    }
   }
 }
 
 function handleRemoveSelection(index: number) {
   selectionContexts.value = selectionContexts.value.filter((_, i) => i !== index)
+  // Update cache for current session
+  if (currentSessionId.value) {
+    if (selectionContexts.value.length > 0) {
+      selectionContextsCache.set(currentSessionId.value, [...selectionContexts.value])
+    } else {
+      selectionContextsCache.delete(currentSessionId.value)
+    }
+  }
 }
 
 function handleClearSelections() {
   selectionContexts.value = []
+  // Also clear from cache for current session
+  if (currentSessionId.value) {
+    selectionContextsCache.delete(currentSessionId.value)
+  }
+}
+
+function handleUpdateSelection(index: number, text: string) {
+  const updated = [...selectionContexts.value]
+  if (updated[index]) {
+    updated[index] = { ...updated[index], text }
+    selectionContexts.value = updated
+    // Update cache for current session
+    if (currentSessionId.value) {
+      selectionContextsCache.set(currentSessionId.value, [...selectionContexts.value])
+    }
+  }
+}
+
+function handleLocateSelection(index: number) {
+  const ctx = selectionContexts.value[index]
+  if (!ctx || ctx.page == null) return
+  pdfViewerRef.value?.scrollToHighlight(ctx.page, ctx.highlightRects, ctx.captureScale)
 }
 
 // ── Prompt Template Selection ───────────────────────────────────────────────
@@ -340,7 +403,7 @@ function handlePromptTemplateUse(prompt: string) {
             </div>
 
             <!-- PDF Viewer -->
-            <PdfViewer v-else :session="currentSession" :selection-contexts="selectionContexts" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
+            <PdfViewer ref="pdfViewerRef" v-else :session="currentSession" :selection-contexts="selectionContexts" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
           </div>
         </template>
 
@@ -385,6 +448,8 @@ function handlePromptTemplateUse(prompt: string) {
               @prompt-consumed="pendingPrompt = null"
               @remove-selection="handleRemoveSelection"
               @clear-selections="handleClearSelections"
+              @update-selection="handleUpdateSelection"
+              @locate-selection="handleLocateSelection"
             />
 
             <!-- Tools Panel (placeholder) -->
@@ -440,7 +505,7 @@ function handlePromptTemplateUse(prompt: string) {
           </button>
         </div>
 
-        <PdfViewer v-else :session="currentSession" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
+        <PdfViewer ref="pdfViewerRef" v-else :session="currentSession" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
       </div>
     </div>
 

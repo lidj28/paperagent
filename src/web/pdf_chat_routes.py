@@ -447,6 +447,87 @@ async def clear_messages(session_id: str):
     )
 
 
+@router.get("/sessions/{session_id}/region-image")
+async def get_region_image(
+    session_id: str,
+    page: int,
+    bbox: str,
+    dpi: int = 200,
+):
+    """裁剪 PDF 页面指定区域为 PNG 图片
+
+    Args:
+        session_id: 会话 ID
+        page: 页码 (1-indexed)
+        bbox: 边界框 "x0,y0,x1,y1" (归一化 0-1)
+        dpi: 渲染 DPI (默认 200)
+
+    Returns:
+        PNG 图片
+    """
+    import fitz
+    import io
+    import os
+
+    service = get_pdf_chat_service()
+    session = service.get_session(session_id)
+
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if not session.pdf_path or not os.path.exists(session.pdf_path):
+        raise HTTPException(status_code=404, detail="PDF文件不存在")
+
+    # Parse bbox
+    try:
+        parts = [float(x) for x in bbox.split(",")]
+        if len(parts) != 4:
+            raise ValueError
+        x0, y0, x1, y1 = parts
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="bbox 格式错误，应为 x0,y0,x1,y1 (归一化 0-1)")
+
+    try:
+        doc = fitz.open(session.pdf_path)
+        if page < 1 or page > len(doc):
+            doc.close()
+            raise HTTPException(status_code=400, detail=f"页码超范围 (1-{len(doc)})")
+
+        pdf_page = doc[page - 1]
+        pw, ph = pdf_page.rect.width, pdf_page.rect.height
+
+        # Convert normalized bbox to absolute coordinates
+        clip_rect = fitz.Rect(x0 * pw, y0 * ph, x1 * pw, y1 * ph)
+
+        # Add small padding (2% of dimensions)
+        pad_x = pw * 0.01
+        pad_y = ph * 0.01
+        clip_rect = fitz.Rect(
+            max(0, clip_rect.x0 - pad_x),
+            max(0, clip_rect.y0 - pad_y),
+            min(pw, clip_rect.x1 + pad_x),
+            min(ph, clip_rect.y1 + pad_y),
+        )
+
+        mat = fitz.Matrix(dpi / 72.0, dpi / 72.0)
+        pix = pdf_page.get_pixmap(matrix=mat, clip=clip_rect)
+        img_bytes = pix.tobytes("png")
+        doc.close()
+
+        from fastapi.responses import Response
+        return Response(
+            content=img_bytes,
+            media_type="image/png",
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "Content-Disposition": f'inline; filename="region_p{page}.png"',
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"裁剪失败: {str(e)}")
+
+
 @router.get("/sessions/{session_id}/pdf")
 async def get_pdf_file(session_id: str):
     """获取会话的PDF文件
@@ -498,17 +579,24 @@ async def get_pdf_structure(session_id: str, page: int = None):
     session_data = db.get_pdf_chat_session(session_id)
     current_method = (session_data or {}).get("current_parse_method", None)
 
-    # 检查结构化状态，不再自动触发懒解析
+    # FIX: 检查结构化状态，允许 "parsing" 状态下也返回已解析的部分数据
+    # 这样刷新页面时能保留中途解析的结果
     structure_status = (session_data or {}).get("structure_status", "disabled")
-    structure_enabled = structure_status == "completed"
+    structure_enabled = structure_status in ("completed", "parsing")
 
     # 尝试从数据库读取缓存的元素（按当前方法过滤）
-    elements = db.get_structure_elements(session_id, page=page, parse_method=current_method) if structure_enabled else []
+    # FIX: 即使 status 不是 completed，只要有 current_method 就尝试读取
+    elements = []
+    if current_method:
+        elements = db.get_structure_elements(session_id, page=page, parse_method=current_method)
+    elif structure_enabled:
+        # 如果没有记录 current_method 但状态是已解析，尝试读取所有元素
+        elements = db.get_structure_elements(session_id, page=page, parse_method=None)
 
     if not elements and not structure_enabled:
-        return {"regions": [], "structure_enabled": False}
+        return {"regions": [], "structure_enabled": False, "current_parse_method": None}
 
-    return {"regions": elements, "structure_enabled": structure_enabled}
+    return {"regions": elements, "structure_enabled": structure_enabled or len(elements) > 0, "current_parse_method": current_method}
 
 
 @router.get("/sessions/{session_id}/markdown")
@@ -803,6 +891,13 @@ async def _stream_reparse(
             "pix2text": "标准模式 (Pix2Text)",
             "mineru": "高级模式 (MinerU)",
         }
+
+        # FIX: 在解析开始时设置状态为 "parsing"，这样刷新页面时能返回已解析的部分结果
+        db.update_pdf_chat_session(session_id, {
+            "structure_status": "parsing",
+            "current_parse_method": method,
+        })
+
         yield f"data: {json.dumps({'type': 'start', 'method': method, 'methodLabel': method_labels.get(method, method), 'done': done_count, 'total': total_pages, 'parsedPages': sorted(cached_pages)})}\n\n"
 
         # Pix2Text: 逐页辐射式流式，从当前页向外扩展

@@ -70,6 +70,8 @@ export interface SelectionContext {
   highlightRects?: HighlightRect[]
   /** The scale factor when rects were captured, for rescaling on zoom */
   captureScale?: number
+  /** Base64 data URL of cropped region image (for figure elements) */
+  regionImageBase64?: string
 }
 
 export interface ChatEvent {
@@ -449,6 +451,43 @@ export async function updateMessageBlocks(messageId: string, blocks: unknown[]):
 }> {
   const response = await api.patch(`/pdf-chat/messages/${messageId}/blocks`, { blocks })
   return response.data
+}
+
+/**
+ * Get URL for a cropped region image from a PDF page
+ * @param sessionId - Session ID
+ * @param page - Page number (1-indexed)
+ * @param bbox - Normalized bbox [x0, y0, x1, y1] (0-1)
+ * @param dpi - Render DPI (default 200)
+ */
+export function getRegionImageUrl(
+  sessionId: string,
+  page: number,
+  bbox: number[],
+  dpi = 200,
+): string {
+  return `/api/pdf-chat/sessions/${sessionId}/region-image?page=${page}&bbox=${bbox.join(',')}&dpi=${dpi}`
+}
+
+/**
+ * Fetch a cropped region image as base64
+ */
+export async function fetchRegionImageBase64(
+  sessionId: string,
+  page: number,
+  bbox: number[],
+  dpi = 200,
+): Promise<string> {
+  const url = getRegionImageUrl(sessionId, page, bbox, dpi)
+  const resp = await fetch(url)
+  if (!resp.ok) throw new Error(`Failed to fetch region image: ${resp.status}`)
+  const blob = await resp.blob()
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onloadend = () => resolve(reader.result as string)
+    reader.onerror = reject
+    reader.readAsDataURL(blob)
+  })
 }
 
 // ==================== Structure & Parse API ====================

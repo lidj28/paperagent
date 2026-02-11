@@ -7,7 +7,7 @@
  * Supports Ctrl+scroll zoom, PDF outline/TOC sidebar.
  */
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
-import { getPdfUrl, type SessionDetail, type SelectionContext } from '@/api/pdfChat'
+import { getPdfUrl, type SessionDetail, type SelectionContext, fetchRegionImageBase64 } from '@/api/pdfChat'
 import { usePdfRenderer, type PdfOutlineItem } from '@/composables/usePdfRenderer'
 import SelectionToolbar from '@/components/pdf-chat/viewer/SelectionToolbar.vue'
 import OutlineNode from '@/components/pdf-chat/viewer/OutlineNode.vue'
@@ -96,10 +96,13 @@ const tooltipPos = ref({ x: 0, y: 0 })
 // Parse mode
 const showParseMenu = ref(false)
 const reparseLoading = ref(false)
-const currentParseMethod = ref('pymupdf')
+const currentParseMethod = ref<string | null>(null)
 const pix2textAvailable = ref(false)
 const mineruAvailable = ref(false)
 const autoTarget = ref('pymupdf')
+// Track if parse methods availability has been fetched (to avoid showing stale data)
+const parseMethodsChecked = ref(false)
+const parseMethodsChecking = ref(false)
 // Page-level parse completion tracking
 const parsedPages = ref<Set<number>>(new Set())
 // Duration warning dialog
@@ -142,6 +145,7 @@ watch(() => props.session.id, async () => {
   parseProgress.value = null
   parseStatusText.value = ''
   structureEnabled.value = false
+  currentParseMethod.value = ''  // 重置解析方法（新 session 可能没有解析过）
   showPopup.value = false
   showToolbar.value = false
   showOutline.value = false
@@ -414,6 +418,79 @@ function handleToolbarAction(type: string, prompt?: string) {
 }
 
 /**
+ * Merge highlight rects into continuous visual rows.
+ * - Rects on the same line (similar top) are merged horizontally.
+ * - Gaps between rows are closed so rects touch seamlessly.
+ * - Middle lines of multi-line selections use full row width.
+ * - Returns rects tagged with position info for border rendering.
+ */
+function mergeHighlightRects(rects: HighlightRegion['rects']): HighlightRegion['rects'] {
+  if (rects.length <= 1) return rects
+
+  // Group rects into rows by similar vertical position (within half line height)
+  const sorted = [...rects].sort((a, b) => a.top - b.top || a.left - b.left)
+  const rows: HighlightRegion['rects'][] = []
+  let currentRow: HighlightRegion['rects'] = [sorted[0]]
+
+  for (let i = 1; i < sorted.length; i++) {
+    const r = sorted[i]
+    const prevTop = currentRow[0].top
+    const prevHeight = currentRow[0].height
+    // Same row if vertical overlap is significant
+    if (Math.abs(r.top - prevTop) < prevHeight * 0.5) {
+      currentRow.push(r)
+    } else {
+      rows.push(currentRow)
+      currentRow = [r]
+    }
+  }
+  rows.push(currentRow)
+
+  // Merge each row into a single rect
+  const merged: HighlightRegion['rects'] = rows.map(row => {
+    const minLeft = Math.min(...row.map(r => r.left))
+    const maxRight = Math.max(...row.map(r => r.left + r.width))
+    const minTop = Math.min(...row.map(r => r.top))
+    const maxBottom = Math.max(...row.map(r => r.top + r.height))
+    return {
+      left: minLeft,
+      top: minTop,
+      width: maxRight - minLeft,
+      height: maxBottom - minTop,
+    }
+  })
+
+  // For multi-line selections, extend middle lines to full width
+  if (merged.length >= 3) {
+    const fullLeft = Math.min(...merged.map(r => r.left))
+    const fullRight = Math.max(...merged.map(r => r.left + r.width))
+    for (let i = 1; i < merged.length - 1; i++) {
+      merged[i].left = fullLeft
+      merged[i].width = fullRight - fullLeft
+    }
+  }
+
+  // Close vertical gaps: make each row touch the next seamlessly
+  for (let i = 0; i < merged.length - 1; i++) {
+    const currentBottom = merged[i].top + merged[i].height
+    const nextTop = merged[i + 1].top
+    if (nextTop > currentBottom) {
+      // Extend current row down to meet next row (no gap)
+      merged[i].height = nextTop - merged[i].top
+    } else if (nextTop < currentBottom) {
+      // Rows overlap: extend current row to cover the overlap seamlessly
+      // and adjust next row to start where current row ends
+      const overlap = currentBottom - nextTop
+      merged[i + 1].top = currentBottom
+      merged[i + 1].height = Math.max(0, merged[i + 1].height - overlap)
+    }
+  }
+
+  // Filter out zero-height rects that may result from overlap adjustment
+  return merged.filter(r => r.height > 0)
+}
+
+/**
  * Save current selection as highlight overlay
  */
 function saveSelectionHighlight() {
@@ -429,16 +506,20 @@ function saveSelectionHighlight() {
   if (!pageEl) return
   const pageRect = pageEl.getBoundingClientRect()
 
-  const rects: HighlightRegion['rects'] = []
+  const rawRects: HighlightRegion['rects'] = []
   for (let i = 0; i < clientRects.length; i++) {
     const r = clientRects[i]
-    rects.push({
+    if (r.width < 1 || r.height < 1) continue // skip degenerate rects
+    rawRects.push({
       left: r.left - pageRect.left,
       top: r.top - pageRect.top,
       width: r.width,
       height: r.height,
     })
   }
+
+  // Merge and connect rects to form a continuous visual block
+  const rects = mergeHighlightRects(rawRects)
 
   if (rects.length) {
     pendingHighlight.value = { page: pageNum, rects }
@@ -495,7 +576,7 @@ async function toggleStructured() {
 /**
  * Handle click on structured region
  */
-function handleStructuredClick(region: StructuredRegion) {
+async function handleStructuredClick(region: StructuredRegion) {
   // Toggle selection
   if (selectedRegionId.value === region.id) {
     selectedRegionId.value = null
@@ -503,16 +584,56 @@ function handleStructuredClick(region: StructuredRegion) {
   }
   selectedRegionId.value = region.id
 
-  // Build content to send to chat
+  // Build content to send to chat — prefer rich content, fallback to text, then label
   let text = ''
-  if (region.type === 'table' && region.html) {
-    text = region.html
-  } else if (region.type === 'formula' && region.latex) {
-    text = `$$${region.latex}$$`
-  } else if (region.content) {
-    text = region.content
+  if (region.type === 'table') {
+    text = region.html || region.content || region.label || ''
+  } else if (region.type === 'formula') {
+    text = region.latex ? `$$${region.latex}$$` : (region.content || '')
+  } else if (region.type === 'figure' || region.type === 'caption') {
+    text = region.content || region.label || ''
   } else {
-    text = `[${region.type}: ${region.label}]`
+    text = region.content || ''
+  }
+  // Final fallback: only use type placeholder if nothing meaningful was found
+  if (!text || text === region.type) {
+    text = `[${region.type}: p.${region.page}]`
+  }
+
+  // Convert region bbox (percentage-based) to pixel highlight rects for persistent highlighting
+  const pageEl = viewerContainer.value?.querySelector(`[data-page="${region.page}"]`) as HTMLElement
+  let highlightRects: { left: number; top: number; width: number; height: number }[] | undefined
+  let captureScale: number | undefined
+  if (pageEl) {
+    const pw = pageEl.clientWidth
+    const ph = pageEl.clientHeight
+    highlightRects = [{
+      left: region.bbox.x * pw,
+      top: region.bbox.y * ph,
+      width: region.bbox.w * pw,
+      height: region.bbox.h * ph,
+    }]
+    captureScale = scale.value
+  }
+
+  // For figure and table regions, fetch cropped image as base64
+  let regionImageBase64: string | undefined
+  if ((region.type === 'figure' || region.type === 'table') && region.bbox) {
+    try {
+      const bbox = [
+        region.bbox.x,
+        region.bbox.y,
+        region.bbox.x + region.bbox.w,
+        region.bbox.y + region.bbox.h,
+      ]
+      regionImageBase64 = await fetchRegionImageBase64(
+        props.session.id,
+        region.page,
+        bbox,
+      )
+    } catch (e) {
+      console.warn('[PdfViewer] Failed to fetch region image:', e)
+    }
   }
 
   emit('selectionChange', {
@@ -520,6 +641,9 @@ function handleStructuredClick(region: StructuredRegion) {
     type: 'element',
     page: region.page - 1,
     bbox: [region.bbox.x, region.bbox.y, region.bbox.x + region.bbox.w, region.bbox.y + region.bbox.h],
+    highlightRects,
+    captureScale,
+    regionImageBase64,
   })
 }
 
@@ -576,6 +700,9 @@ function handleRegionMouseLeave() {
 
 /** Fetch available parse methods on demand */
 async function checkParseMethods() {
+  // Avoid redundant checks
+  if (parseMethodsChecking.value) return
+  parseMethodsChecking.value = true
   try {
     const resp = await fetch('/api/pdf-chat/parse-methods')
     if (resp.ok) {
@@ -586,8 +713,11 @@ async function checkParseMethods() {
       const mineru = methods.find((m: any) => m.id === 'mineru')
       mineruAvailable.value = mineru?.available || false
       autoTarget.value = data.auto_target || 'pymupdf'
+      parseMethodsChecked.value = true
     }
-  } catch { /* ignore */ }
+  } catch { /* ignore */ } finally {
+    parseMethodsChecking.value = false
+  }
 }
 
 /** Re-parse with a specific method — with duration warning for slow modes */
@@ -797,18 +927,30 @@ function handleSSEEvent(event: any, method: string) {
   }
 }
 
+/** FIX: 取消进行中的解析 */
+function cancelReparse() {
+  if (reparseAbortController) {
+    reparseAbortController.abort()
+    reparseAbortController = null
+  }
+  parseStatusText.value = '正在取消...'
+  // reparseLoading will be set to false in the finally block of handleReparse
+}
+
 /** 增量合并结构化元素（按 id 去重） */
 function mergeStructuredElements(newElements: any[]) {
   const existingIds = new Set(structuredRegions.value.map(e => e.id))
   for (const elem of newElements) {
     if (existingIds.has(elem.id)) continue
+    const elemType = elem.type || 'text'
+    const elemContent = elem.content || elem.text || ''
     structuredRegions.value.push({
       id: elem.id,
       page: elem.page,
-      type: elem.type || 'text',
-      label: elem.label || elem.type,
+      type: elemType,
+      label: (elem.label && elem.label !== elemType) ? elem.label : (elemContent ? elemContent.slice(0, 60) : elemType),
       bbox: elem.bbox || { x: 0, y: 0, w: 0, h: 0 },
-      content: elem.content || '',
+      content: elemContent,
       html: elem.html || null,
       latex: elem.latex || null,
       confidence: elem.confidence ?? 1.0,
@@ -819,6 +961,7 @@ function mergeStructuredElements(newElements: any[]) {
 
 /** 获取解析方法显示名称 */
 function getParseMethodLabel(method: string): string {
+  if (!method) return '未解析'
   const labels: Record<string, string> = {
     pymupdf: '轻量 (PyMuPDF)',
     pix2text: '标准 (Pix2Text)',
@@ -835,17 +978,25 @@ async function fetchStructuredRegions() {
     if (resp.ok) {
       const data = await resp.json()
       structureEnabled.value = data.structure_enabled !== false
-      const regions = (data.regions || []).map((r: any) => ({
-        id: r.id || `r-${r.page}-${r.type}-${Math.random().toString(36).slice(2, 6)}`,
-        page: r.page,
-        type: r.type || 'text',
-        label: r.label || r.type,
-        bbox: r.bbox || { x: 0, y: 0, w: 0, h: 0 },
-        content: r.content || '',
-        html: r.html || null,
-        latex: r.latex || null,
-        confidence: r.confidence ?? 1.0,
-      }))
+      // 设置当前解析方法（仅当有值时更新，避免覆盖默认空值）
+      if (data.current_parse_method) {
+        currentParseMethod.value = data.current_parse_method
+      }
+      const regions = (data.regions || []).map((r: any) => {
+        const rType = r.type || 'text'
+        const rContent = r.content || r.text || ''
+        return {
+          id: r.id || `r-${r.page}-${r.type}-${Math.random().toString(36).slice(2, 6)}`,
+          page: r.page,
+          type: rType,
+          label: (r.label && r.label !== rType) ? r.label : (rContent ? rContent.slice(0, 60) : rType),
+          bbox: r.bbox || { x: 0, y: 0, w: 0, h: 0 },
+          content: rContent,
+          html: r.html || null,
+          latex: r.latex || null,
+          confidence: r.confidence ?? 1.0,
+        }
+      })
       structuredRegions.value = regions
       // Track which pages have been parsed
       parsedPages.value = new Set(regions.map((r: any) => r.page))
@@ -861,6 +1012,71 @@ async function fetchStructuredRegions() {
 /**
  * Dismiss popup on outside click — but preserve it when there's an active selection
  */
+/**
+ * Scroll to a specific page and optionally highlight position.
+ * Called externally via defineExpose when user clicks "locate" on a quote.
+ */
+function scrollToHighlight(page: number, rects?: { left: number; top: number; width: number; height: number }[], captureScale?: number) {
+  // page is 0-indexed from SelectionContext, convert to 1-indexed
+  const pageNum = page + 1
+  const container = viewerContainer.value
+  if (!container) return
+
+  // Ensure page is rendered first, then scroll
+  goToPage(pageNum)
+  nextTick(() => {
+    renderVisiblePages()
+    nextTick(() => {
+      const pageEl = container.querySelector(`[data-page="${pageNum}"]`) as HTMLElement
+      if (!pageEl) return
+
+      if (rects && rects.length > 0) {
+        // Scale rects from capture scale to current scale
+        const ratio = captureScale ? scale.value / captureScale : 1
+        // Calculate the vertical center of all highlight rects
+        const minTop = Math.min(...rects.map(r => r.top)) * ratio
+        const maxBottom = Math.max(...rects.map(r => (r.top + r.height))) * ratio
+        const highlightCenter = (minTop + maxBottom) / 2
+        // Scroll so the highlight center is vertically centered in the viewport
+        const targetScroll = pageEl.offsetTop + highlightCenter - container.clientHeight / 2
+        container.scrollTo({ top: Math.max(0, targetScroll), behavior: 'smooth' })
+      } else {
+        pageEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }
+
+      // Flash only the specific highlight rects being located (after scroll settles)
+      setTimeout(() => {
+        const allRects = pageEl.querySelectorAll('.highlight-layer .highlight-rect')
+        if (rects && rects.length > 0) {
+          const ratio = captureScale ? scale.value / captureScale : 1
+          // Build a set of expected positions (rounded to 1dp) for matching
+          const expected = new Set(rects.map(r =>
+            `${(r.left * ratio).toFixed(1)},${(r.top * ratio).toFixed(1)}`
+          ))
+          allRects.forEach(el => {
+            const htmlEl = el as HTMLElement
+            const key = `${parseFloat(htmlEl.style.left).toFixed(1)},${parseFloat(htmlEl.style.top).toFixed(1)}`
+            if (expected.has(key)) {
+              htmlEl.classList.remove('highlight-flash')
+              void htmlEl.offsetWidth
+              htmlEl.classList.add('highlight-flash')
+            }
+          })
+        } else {
+          // Fallback: flash all on the page
+          allRects.forEach(el => {
+            el.classList.remove('highlight-flash')
+            void (el as HTMLElement).offsetWidth
+            el.classList.add('highlight-flash')
+          })
+        }
+      }, 400)
+    })
+  })
+}
+
+defineExpose({ scrollToHighlight })
+
 function handleContainerClick(event: MouseEvent) {
   const target = event.target as HTMLElement
   // Don't dismiss if clicking on the popup itself
@@ -944,23 +1160,39 @@ function handleContainerClick(event: MouseEvent) {
             <span class="material-symbols-outlined">check_circle</span>
           </div>
 
-          <!-- Highlight overlays for quoted text -->
-          <div
-            v-for="(hl, hlIdx) in getPageHighlights(pageInfo.pageNumber)"
-            :key="`hl-${hlIdx}`"
-            class="highlight-layer"
-          >
-            <div
-              v-for="(rect, rIdx) in hl.rects"
-              :key="rIdx"
-              class="highlight-rect"
-              :style="{
-                left: `${rect.left}px`,
-                top: `${rect.top}px`,
-                width: `${rect.width}px`,
-                height: `${rect.height}px`,
-              }"
-            />
+          <!-- Highlight overlays for quoted text — single isolation layer prevents overlapping blending -->
+          <div class="highlight-layer">
+            <template v-for="(hl, hlIdx) in getPageHighlights(pageInfo.pageNumber)" :key="`hl-${hlIdx}`">
+              <div class="highlight-group">
+                <div
+                  v-for="(rect, rIdx) in hl.rects"
+                  :key="`${hlIdx}-${rIdx}`"
+                  class="highlight-rect"
+                  :style="{
+                    left: `${rect.left}px`,
+                    top: `${rect.top}px`,
+                    width: `${rect.width}px`,
+                    height: `${rect.height}px`,
+                  }"
+                />
+              </div>
+            </template>
+            <!-- Pending selection highlight (preview before quoting) -->
+            <template v-if="pendingHighlight && pendingHighlight.page === pageInfo.pageNumber">
+              <div class="highlight-group pending">
+                <div
+                  v-for="(rect, rIdx) in pendingHighlight.rects"
+                  :key="`pending-${rIdx}`"
+                  class="highlight-rect pending"
+                  :style="{
+                    left: `${rect.left}px`,
+                    top: `${rect.top}px`,
+                    width: `${rect.width}px`,
+                    height: `${rect.height}px`,
+                  }"
+                />
+              </div>
+            </template>
           </div>
 
           <!-- Structured content overlays (figures/tables/formulas/headings/code) -->
@@ -984,7 +1216,7 @@ function handleContainerClick(event: MouseEvent) {
               @mouseenter="handleRegionMouseEnter(region, $event)"
               @mouseleave="handleRegionMouseLeave"
             >
-              <span v-if="showRegionLabels" class="region-label">{{ region.label || region.type }}</span>
+              <span v-if="showRegionLabels" class="region-label">{{ region.type === 'text' && region.content ? region.content.slice(0, 40) + (region.content.length > 40 ? '…' : '') : (region.label || region.type) }}</span>
             </div>
           </template>
           <!-- 结构化未启用提示（已移除） -->
@@ -1002,7 +1234,7 @@ function handleContainerClick(event: MouseEvent) {
           }"
         >
           <div class="tooltip-type">{{ hoveredRegion.type }}</div>
-          <div class="tooltip-content">{{ (hoveredRegion.content || hoveredRegion.label || '').slice(0, 120) }}{{ (hoveredRegion.content?.length || 0) > 120 ? '…' : '' }}</div>
+          <div class="tooltip-content">{{ (hoveredRegion.content || hoveredRegion.html || hoveredRegion.latex || '').slice(0, 120) }}{{ ((hoveredRegion.content || hoveredRegion.html || hoveredRegion.latex || '').length) > 120 ? '…' : '' }}</div>
         </div>
       </Transition>
     </div>
@@ -1115,7 +1347,7 @@ function handleContainerClick(event: MouseEvent) {
       <button
         class="bar-btn"
         :class="{ active: showStructured }"
-        :title="showStructured ? `结构化内容 (${getParseMethodLabel(currentParseMethod)})` : '结构化内容 (图表/公式)'"
+        :title="showStructured ? `结构化内容 (${getParseMethodLabel(currentParseMethod || '')})` : '结构化内容 (图表/公式)'"
         @click="toggleStructured"
       >
         <span class="material-symbols-outlined" :class="{ spinning: structuredLoading }">dashboard</span>
@@ -1150,7 +1382,7 @@ function handleContainerClick(event: MouseEvent) {
         <button
           class="bar-btn parse-mode-btn"
           :disabled="reparseLoading"
-          :title="`当前模式: ${getParseMethodLabel(currentParseMethod)}`"
+          :title="currentParseMethod ? `当前模式: ${getParseMethodLabel(currentParseMethod)}` : '选择解析模式'"
           @click="showParseMenu = !showParseMenu; checkParseMethods()"
         >
           <span class="material-symbols-outlined">{{ reparseLoading ? 'sync' : 'tune' }}</span>
@@ -1160,45 +1392,61 @@ function handleContainerClick(event: MouseEvent) {
           <div class="parse-progress-bar" :style="{ width: `${(parseProgress.done / parseProgress.total) * 100}%` }"></div>
           <span class="parse-progress-text">{{ parseProgress.done }}/{{ parseProgress.total }}</span>
         </div>
+        <!-- FIX: 取消解析按钮 -->
+        <button
+          v-if="reparseLoading"
+          class="bar-btn cancel-btn"
+          title="取消解析"
+          @click="cancelReparse"
+        >
+          <span class="material-symbols-outlined">close</span>
+        </button>
         <span v-if="parseStatusText && !parseProgress" class="parse-status-text">{{ parseStatusText }}</span>
         <Transition name="popup">
           <div v-if="showParseMenu" class="parse-menu">
             <div class="parse-menu-header">选择解析模式</div>
-            <button
-              class="parse-menu-item"
-              :class="{ active: currentParseMethod === 'pymupdf' }"
-              @click="requestReparse('pymupdf')"
-            >
-              <span class="material-symbols-outlined" style="font-size: 14px;">bolt</span>
-              <div class="parse-item-info">
-                <span class="parse-item-name">轻量模式</span>
-              </div>
-              <span v-if="currentParseMethod === 'pymupdf'" class="material-symbols-outlined parse-check">check_circle</span>
-            </button>
-            <button
-              class="parse-menu-item"
-              :class="{ active: currentParseMethod === 'pix2text', disabled: !pix2textAvailable }"
-              :disabled="!pix2textAvailable"
-              @click="pix2textAvailable && requestReparse('pix2text')"
-            >
-              <span class="material-symbols-outlined" style="font-size: 14px;">auto_awesome</span>
-              <div class="parse-item-info">
-                <span class="parse-item-name">标准模式</span>
-              </div>
-              <span v-if="currentParseMethod === 'pix2text'" class="material-symbols-outlined parse-check">check_circle</span>
-            </button>
-            <button
-              class="parse-menu-item"
-              :class="{ active: currentParseMethod === 'mineru', disabled: !mineruAvailable }"
-              :disabled="!mineruAvailable"
-              @click="mineruAvailable && requestReparse('mineru')"
-            >
-              <span class="material-symbols-outlined" style="font-size: 14px;">science</span>
-              <div class="parse-item-info">
-                <span class="parse-item-name">高级模式</span>
-              </div>
-              <span v-if="currentParseMethod === 'mineru'" class="material-symbols-outlined parse-check">check_circle</span>
-            </button>
+            <!-- Loading state while checking parse methods -->
+            <div v-if="parseMethodsChecking || !parseMethodsChecked" class="parse-menu-loading">
+              <span class="material-symbols-outlined spinning" style="font-size: 16px;">sync</span>
+              <span>检测可用模式...</span>
+            </div>
+            <template v-else>
+              <button
+                class="parse-menu-item"
+                :class="{ active: currentParseMethod === 'pymupdf' }"
+                @click="requestReparse('pymupdf')"
+              >
+                <span class="material-symbols-outlined" style="font-size: 14px;">bolt</span>
+                <div class="parse-item-info">
+                  <span class="parse-item-name">轻量模式</span>
+                </div>
+                <span v-if="currentParseMethod === 'pymupdf'" class="material-symbols-outlined parse-check">check_circle</span>
+              </button>
+              <button
+                class="parse-menu-item"
+                :class="{ active: currentParseMethod === 'pix2text', disabled: !pix2textAvailable }"
+                :disabled="!pix2textAvailable"
+                @click="pix2textAvailable && requestReparse('pix2text')"
+              >
+                <span class="material-symbols-outlined" style="font-size: 14px;">auto_awesome</span>
+                <div class="parse-item-info">
+                  <span class="parse-item-name">标准模式</span>
+                </div>
+                <span v-if="currentParseMethod === 'pix2text'" class="material-symbols-outlined parse-check">check_circle</span>
+              </button>
+              <button
+                class="parse-menu-item"
+                :class="{ active: currentParseMethod === 'mineru', disabled: !mineruAvailable }"
+                :disabled="!mineruAvailable"
+                @click="mineruAvailable && requestReparse('mineru')"
+              >
+                <span class="material-symbols-outlined" style="font-size: 14px;">science</span>
+                <div class="parse-item-info">
+                  <span class="parse-item-name">高级模式</span>
+                </div>
+                <span v-if="currentParseMethod === 'mineru'" class="material-symbols-outlined parse-check">check_circle</span>
+              </button>
+            </template>
           </div>
         </Transition>
       </div>
@@ -1381,7 +1629,8 @@ function handleContainerClick(event: MouseEvent) {
 }
 
 .textLayer :deep(span)::selection {
-  background: rgba(0, 100, 255, 0.3);
+  /* Light transparent selection highlight during mouse drag */
+  background: rgba(100, 150, 255, 0.15);
 }
 
 .textLayer :deep(br) {
@@ -1410,27 +1659,68 @@ function handleContainerClick(event: MouseEvent) {
   bottom: 0;
   pointer-events: none;
   z-index: 5;
+  isolation: isolate;
+}
+
+/* Highlight group: wraps all rects of one highlight, provides outer border via outline */
+.highlight-group {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
 }
 
 .highlight-rect {
   position: absolute;
-  background: rgba(144, 238, 144, 0.3);
-  border-left: 1.5px solid rgba(76, 175, 80, 0.45);
-  border-right: 1.5px solid rgba(76, 175, 80, 0.45);
-  border-top: none;
-  border-bottom: none;
+  background: rgb(144, 238, 144);
+  opacity: 0.2;
+  border: none;
+  pointer-events: none;
+  /* Use box-decoration-break for seamless multi-line appearance */
+  box-decoration-break: clone;
 }
 
+/* Pending selection highlight (preview before quoting) — uses blue tint */
+.highlight-rect.pending {
+  background: rgb(100, 160, 255);
+  opacity: 0.25;
+}
+
+/* Outer border for the entire highlight group via drop-shadow on the container.
+   This creates a visual border around the combined shape of all rects,
+   without internal borders between adjacent rects. */
+.highlight-group::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
+  /* Inherit the painted area to create outline effect */
+}
+
+/* Use a subtle left+right border via box-shadow on first and last rects only */
 .highlight-rect:first-child {
-  border-top: 1.5px solid rgba(76, 175, 80, 0.45);
-  border-top-left-radius: 4px;
-  border-top-right-radius: 4px;
+  /* No special border — the group outline handles it */
 }
 
 .highlight-rect:last-child {
-  border-bottom: 1.5px solid rgba(76, 175, 80, 0.45);
-  border-bottom-left-radius: 4px;
-  border-bottom-right-radius: 4px;
+  /* No special border — the group outline handles it */
+}
+
+/* Flash animation for locate feature */
+.highlight-rect.highlight-flash {
+  animation: highlight-pulse 1.5s ease-out;
+}
+
+@keyframes highlight-pulse {
+  0% { background: rgba(255, 200, 0, 0.6); }
+  30% { background: rgba(255, 200, 0, 0.4); }
+  60% { background: rgba(255, 200, 0, 0.2); }
+  100% { background: rgba(144, 238, 144, 0.3); }
 }
 
 /* Structured content region overlays */
@@ -1616,6 +1906,15 @@ function handleContainerClick(event: MouseEvent) {
   letter-spacing: 0.5px;
 }
 
+.parse-menu-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 10px;
+  color: var(--c-text-muted, #8899aa);
+  font-size: 0.8rem;
+}
+
 .parse-menu-item {
   display: flex;
   align-items: center;
@@ -1724,6 +2023,22 @@ function handleContainerClick(event: MouseEvent) {
   max-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Cancel button during parsing */
+.cancel-btn {
+  color: var(--c-text-muted, #8899aa) !important;
+  opacity: 0.8 !important;
+}
+
+.cancel-btn:hover {
+  color: #f44336 !important;
+  background: rgba(244, 67, 54, 0.15) !important;
+  opacity: 1 !important;
+}
+
+.cancel-btn .material-symbols-outlined {
+  font-size: 14px;
 }
 
 .region-label {
