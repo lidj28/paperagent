@@ -587,7 +587,8 @@ async function handleStructuredClick(region: StructuredRegion) {
   // Build content to send to chat — prefer rich content, fallback to text, then label
   let text = ''
   if (region.type === 'table') {
-    text = region.html || region.content || region.label || ''
+    // Prefer markdown content for table references
+    text = region.content || region.html || region.label || ''
   } else if (region.type === 'formula') {
     text = region.latex ? `$$${region.latex}$$` : (region.content || '')
   } else if (region.type === 'figure' || region.type === 'caption') {
@@ -616,23 +617,28 @@ async function handleStructuredClick(region: StructuredRegion) {
     captureScale = scale.value
   }
 
-  // For figure and table regions, fetch cropped image as base64
+  // For figure regions, fetch cropped image as base64
+  // For table regions in standard mode, use markdown text directly (no screenshot)
   let regionImageBase64: string | undefined
-  if ((region.type === 'figure' || region.type === 'table') && region.bbox) {
-    try {
-      const bbox = [
-        region.bbox.x,
-        region.bbox.y,
-        region.bbox.x + region.bbox.w,
-        region.bbox.y + region.bbox.h,
-      ]
-      regionImageBase64 = await fetchRegionImageBase64(
-        props.session.id,
-        region.page,
-        bbox,
-      )
-    } catch (e) {
-      console.warn('[PdfViewer] Failed to fetch region image:', e)
+  const isTable = region.type === 'table'
+  if ((region.type === 'figure' || (isTable)) && region.bbox) {
+    // Tables: skip image fetch, use markdown content directly
+    if (!isTable) {
+      try {
+        const bbox = [
+          region.bbox.x,
+          region.bbox.y,
+          region.bbox.x + region.bbox.w,
+          region.bbox.y + region.bbox.h,
+        ]
+        regionImageBase64 = await fetchRegionImageBase64(
+          props.session.id,
+          region.page,
+          bbox,
+        )
+      } catch (e) {
+        console.warn('[PdfViewer] Failed to fetch region image:', e)
+      }
     }
   }
 
@@ -644,6 +650,7 @@ async function handleStructuredClick(region: StructuredRegion) {
     highlightRects,
     captureScale,
     regionImageBase64,
+    elementType: region.type,
   })
 }
 

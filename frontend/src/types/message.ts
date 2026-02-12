@@ -227,6 +227,14 @@ export interface Message {
   createdAt: string
   /** Updated timestamp */
   updatedAt?: string
+  /** Quoted selections from PDF */
+  selections?: Array<{
+    text: string
+    type?: string
+    page?: number
+    bbox?: number[]
+    regionImageBase64?: string
+  }>
 }
 
 export interface TokenUsage {

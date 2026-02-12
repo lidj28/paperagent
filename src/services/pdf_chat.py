@@ -287,6 +287,8 @@ class PDFChatService:
         context_count: Optional[int] = None,
         enable_pdf_context: bool = True,
         attachments: Optional[list] = None,
+        selections: Optional[list[dict]] = None,
+        context_range: Optional[int] = None,
     ) -> AsyncGenerator[dict, None]:
         """执行问答（流式输出）
 
@@ -332,6 +334,7 @@ class PDFChatService:
                 role="user",
                 content=message,
                 selection=selection,
+                selections=selections,
                 intent=intent,
             )
             user_msg_data = user_message.model_dump()
@@ -345,10 +348,54 @@ class PDFChatService:
 
         # 构建上下文（考虑选区）- 如果禁用 PDF 上下文则跳过检索
         if enable_pdf_context:
-            context, relevant_chunks = self._build_context_with_selection(
-                message, selection, index, chunks, intent
-            )
-            logger.info(f"[PDF Chat] RAG检索: relevant_chunks={len(relevant_chunks)}, context_len={len(context)}")
+            # context_range: -1/None=全文, 1/2/3/5=引用页±N页, 0=仅RAG
+            effective_range = context_range if context_range is not None else -1  # 默认全文
+            if effective_range == -1:
+                # 全文模式
+                page_context = await self._extract_page_range_text(session_data, 1, None)
+                if page_context:
+                    pinned = f"[用户选中的内容]\n{selection.text}\n\n" if selection and selection.text else ""
+                    context = f"{pinned}[论文全文]\n{page_context}"
+                    relevant_chunks = []
+                    logger.info(f"[PDF Chat] 全文上下文: context_len={len(context)}, has_selection={bool(pinned)}")
+                else:
+                    context, relevant_chunks = self._build_context_with_selection(
+                        message, selection, index, chunks, intent
+                    )
+            elif context_range is not None and context_range > 0 and selection:
+                # 引用页±N页模式：从 selection 中获取页码
+                ref_page_0 = selection.page_index if selection.page_index is not None else (selection.page if selection.page is not None else None)
+                if ref_page_0 is not None:
+                    ref_page_1 = ref_page_0 + 1  # convert 0-indexed to 1-indexed
+                    ps = max(1, ref_page_1 - context_range)
+                    pe = ref_page_1 + context_range  # _extract_page_range_text will clamp
+                    page_context = await self._extract_page_range_text(session_data, ps, pe)
+                    if page_context:
+                        # Also include the pinned selection text
+                        pinned = f"[用户选中的内容]\n{selection.text}\n\n" if selection.text else ""
+                        context = f"{pinned}[引用周围页面 (第{ps}-{pe}页)]\n{page_context}"
+                        relevant_chunks = []
+                        logger.info(f"[PDF Chat] 引用±{context_range}页上下文: ref_page={ref_page_1}, range={ps}-{pe}, context_len={len(context)}")
+                    else:
+                        context, relevant_chunks = self._build_context_with_selection(
+                            message, selection, index, chunks, intent
+                        )
+                else:
+                    # No page info on selection, fall back to RAG
+                    context, relevant_chunks = self._build_context_with_selection(
+                        message, selection, index, chunks, intent
+                    )
+            elif context_range is not None and context_range > 0 and not selection:
+                # context_range > 0 but no selection — can't determine reference page, use RAG
+                context, relevant_chunks = self._build_context_with_selection(
+                    message, selection, index, chunks, intent
+                )
+                logger.info(f"[PDF Chat] context_range={context_range} 但无引用，回退RAG")
+            else:
+                context, relevant_chunks = self._build_context_with_selection(
+                    message, selection, index, chunks, intent
+                )
+                logger.info(f"[PDF Chat] RAG检索: relevant_chunks={len(relevant_chunks)}, context_len={len(context)}")
         else:
             context, relevant_chunks = "", []
             logger.info("[PDF Chat] PDF上下文已禁用，跳过RAG检索")
@@ -720,6 +767,16 @@ class PDFChatService:
             base_system_prompt = getattr(self.settings.llm, "default_system_prompt", "") or ""
         else:
             base_system_prompt = system_prompt_override or ""
+
+        # 如果没有自定义系统提示且有 PDF 上下文，使用默认的 PDF 分析提示
+        if not base_system_prompt.strip() and context:
+            base_system_prompt = (
+                "你是一个专业的论文/文档分析助手。用户已上传一篇 PDF 文档，系统已自动提取文档内容并提供给你。"
+                "下方【文档相关内容】中的信息即为文档的相关内容，请直接基于这些内容回答用户的问题。"
+                "不要询问用户是否需要提供更多内容，不要质疑内容的完整性，直接根据已有信息给出专业、准确的回答。"
+                "如果已有内容不足以完整回答问题，可以说明并给出基于现有信息的最佳回答。"
+            )
+
         intent_hint = intent_prompts.get(intent, "")
         system_prompt = "\n".join(
             p for p in [base_system_prompt.strip(), intent_hint.strip()] if p
@@ -734,6 +791,14 @@ class PDFChatService:
                 selection_hint = f"用户点击了表格单元格（行{selection.row}, 列{selection.col}），请解释该数据。"
             elif selection.type == SelectionType.BBOX:
                 selection_hint = "用户框选了PDF中的一个区域，请分析该区域内容。"
+            elif selection.type == SelectionType.ELEMENT:
+                el_type = getattr(selection, 'element_type', None) or ''
+                if el_type == 'table':
+                    selection_hint = "用户选中了一个表格，请围绕该表格内容回答。"
+                elif el_type == 'figure':
+                    selection_hint = "用户选中了一个图片/图表，请分析该图片内容。"
+                else:
+                    selection_hint = "用户选中了文档中的一个结构化元素，请分析该内容。"
 
         # 构建对话历史
         history_text = ""
@@ -896,6 +961,69 @@ class PDFChatService:
         # 限制长度
         name = name[:50]
         return f"{name}.pdf"
+
+    async def _extract_page_range_text(
+        self,
+        session_data: dict,
+        page_start: Optional[int],
+        page_end: Optional[int],
+    ) -> str:
+        """从 PDF 中提取指定页码范围的文本
+
+        Args:
+            session_data: 会话数据
+            page_start: 起始页码 (1-indexed)，None 表示从第 1 页
+            page_end: 结束页码 (1-indexed, inclusive)，None 表示到最后一页
+
+        Returns:
+            提取的文本，失败返回空字符串
+        """
+        pdf_path = session_data.get("pdf_path", "")
+        if not pdf_path or not Path(pdf_path).exists():
+            return ""
+
+        page_start = max(1, page_start or 1)
+        page_count = session_data.get("page_count", 0)
+        page_end = min(page_end or page_count or 9999, page_count) if page_count else (page_end or 9999)
+
+        try:
+            import pdfplumber
+            doc = pdfplumber.open(str(pdf_path))
+            texts = []
+            for i, page in enumerate(doc.pages):
+                page_num = i + 1  # 1-indexed
+                if page_num < page_start:
+                    continue
+                if page_num > page_end:
+                    break
+                t = page.extract_text()
+                if t and t.strip():
+                    texts.append(f"--- 第 {page_num} 页 ---\n{t}")
+            doc.close()
+            if texts:
+                return "\n\n".join(texts)
+        except Exception as e:
+            logger.warning(f"pdfplumber 页范围提取失败: {e}")
+
+        try:
+            import fitz
+            doc = fitz.open(str(pdf_path))
+            texts = []
+            for i in range(len(doc)):
+                page_num = i + 1
+                if page_num < page_start:
+                    continue
+                if page_num > page_end:
+                    break
+                text = doc[i].get_text()
+                if text.strip():
+                    texts.append(f"--- 第 {page_num} 页 ---\n{text}")
+            doc.close()
+            return "\n\n".join(texts)
+        except Exception as e:
+            logger.warning(f"fitz 页范围提取失败: {e}")
+
+        return ""
 
     def _extract_structure(self, pdf_path: Path, session_id: str):
         """提取 PDF 结构化元素和 Markdown 文本

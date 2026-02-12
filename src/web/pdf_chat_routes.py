@@ -75,6 +75,7 @@ class Message(BaseModel):
     references: list[str] = []
     timestamp: str
     blocks: list[dict] = []
+    selections: list[dict] | None = None
 
 
 class MessageListResponse(BaseModel):
@@ -380,6 +381,8 @@ async def chat(session_id: str, request: ChatRequest):
                 context_count=request.context_count,
                 enable_pdf_context=request.enable_pdf_context,
                 attachments=request.attachments,
+                selections=request.selections,
+                context_range=request.context_range,
             ):
                 # 格式化为SSE
                 data = json.dumps(chunk, ensure_ascii=False)
@@ -424,6 +427,7 @@ async def get_messages(
                 references=m.references,
                 timestamp=m.timestamp.isoformat() if isinstance(m.timestamp, datetime) else m.timestamp,
                 blocks=m.blocks if hasattr(m, 'blocks') else [],
+                selections=m.selections if hasattr(m, 'selections') else None,
             )
             for m in messages
         ],
@@ -1172,6 +1176,7 @@ async def get_thread_messages(
                 references=m.references,
                 timestamp=m.timestamp.isoformat() if isinstance(m.timestamp, datetime) else m.timestamp,
                 blocks=m.blocks if hasattr(m, 'blocks') else [],
+                selections=m.selections if hasattr(m, 'selections') else None,
             )
             for m in messages
         ],

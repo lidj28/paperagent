@@ -1261,7 +1261,17 @@ class PDFStructureService:
 
     @staticmethod
     def _html_table_to_markdown(html: str) -> str:
-        """将 HTML 表格转换为 Markdown 格式"""
+        """将 HTML 表格转换为 Markdown 格式
+        
+        如果表格包含 colspan/rowspan（合并单元格），直接返回原始 HTML，
+        因为 Markdown 无法表达合并单元格，强制转换会导致列错位。
+        """
+        # 检测合并单元格 - 如果存在则保留原始 HTML
+        if re.search(r'(?:colspan|rowspan)\s*=\s*["\']?\d', html, re.IGNORECASE):
+            # 清理 HTML：移除多余空白，保留结构
+            cleaned = re.sub(r'\s+', ' ', html).strip()
+            return cleaned
+
         try:
             import pandas as pd
             # pandas can read HTML tables directly

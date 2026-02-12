@@ -402,6 +402,10 @@ class DatabaseService:
             if 'blocks_json' not in columns:
                 cursor.execute("ALTER TABLE pdf_chat_messages ADD COLUMN blocks_json TEXT DEFAULT '[]'")
 
+            # ==================== 迁移：PDF Chat Messages selections_json ====================
+            if 'selections_json' not in columns:
+                cursor.execute("ALTER TABLE pdf_chat_messages ADD COLUMN selections_json TEXT")
+
             # ==================== 迁移：PDF Structure 列 + 表 ====================
             cursor.execute("PRAGMA table_info(pdf_chat_sessions)")
             session_cols = [col[1] for col in cursor.fetchall()]
@@ -1522,10 +1526,12 @@ class DatabaseService:
                 cursor = conn.cursor()
                 thread_id = message_data.get('thread_id')
                 blocks = message_data.get('blocks', [])
+                selections = message_data.get('selections')
+                selections_json = json.dumps(selections, ensure_ascii=False) if selections else None
                 cursor.execute("""
                     INSERT INTO pdf_chat_messages (
-                        id, session_id, thread_id, role, content, ref_chunks, blocks_json, timestamp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        id, session_id, thread_id, role, content, ref_chunks, blocks_json, selections_json, timestamp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     message_data['id'],
                     message_data['session_id'],
@@ -1534,6 +1540,7 @@ class DatabaseService:
                     message_data['content'],
                     json.dumps(message_data.get('references', []), ensure_ascii=False),
                     json.dumps(blocks, ensure_ascii=False),
+                    selections_json,
                     message_data.get('timestamp', datetime.now().isoformat())
                 ))
                 # 更新会话的 last_message_at
@@ -1578,6 +1585,19 @@ class DatabaseService:
                     del d['ref_chunks']
                 else:
                     d['references'] = []
+                # Load blocks
+                if d.get('blocks_json'):
+                    d['blocks'] = json.loads(d['blocks_json'])
+                    del d['blocks_json']
+                else:
+                    d['blocks'] = []
+                # Load selections
+                if d.get('selections_json'):
+                    d['selections'] = json.loads(d['selections_json'])
+                    del d['selections_json']
+                else:
+                    d['selections'] = None
+                    d.pop('selections_json', None)
                 messages.append(d)
             return messages
 
@@ -1718,6 +1738,13 @@ class DatabaseService:
                     del d['blocks_json']
                 else:
                     d['blocks'] = []
+                # Load selections
+                if d.get('selections_json'):
+                    d['selections'] = json.loads(d['selections_json'])
+                    del d['selections_json']
+                else:
+                    d['selections'] = None
+                    d.pop('selections_json', None)
                 messages.append(d)
             return messages
 

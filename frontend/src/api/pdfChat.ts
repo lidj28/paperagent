@@ -72,6 +72,8 @@ export interface SelectionContext {
   captureScale?: number
   /** Base64 data URL of cropped region image (for figure elements) */
   regionImageBase64?: string
+  /** Original element type (e.g. 'table', 'figure') for rendering hints */
+  elementType?: string
 }
 
 export interface ChatEvent {
@@ -252,6 +254,8 @@ export async function* streamChat(
   contextCount?: number,
   enablePdfContext?: boolean,
   attachments?: Array<{ name: string; type: string; mimeType: string; base64?: string; serverPath?: string; size?: number }>,
+  selections?: SelectionContext[],
+  contextRange?: number,
 ): AsyncGenerator<ChatEvent> {
   const response = await fetch(`/api/pdf-chat/sessions/${sessionId}/chat`, {
     method: 'POST',
@@ -285,6 +289,17 @@ export async function* streamChat(
         server_path: a.serverPath,
         size: a.size || 0,
       })),
+      // Selections (quoted text contexts for history rendering)
+      selections: selections?.map(s => ({
+        text: s.text,
+        type: s.type,
+        page: s.page,
+        bbox: s.bbox,
+        regionImageBase64: s.regionImageBase64,
+        elementType: s.elementType,
+      })),
+      // Context range around quoted selections
+      context_range: contextRange,
     }),
     signal,
   })

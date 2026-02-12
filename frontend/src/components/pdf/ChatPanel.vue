@@ -13,6 +13,7 @@ import { useMessagesStore } from '@/stores/messages'
 import { useSettingsStore } from '@/stores/settings'
 import {
   getSessionText,
+  getSession,
   getThreads,
   createThread,
   getThreadMessages,
@@ -39,6 +40,7 @@ import type { Message, ToolCallBlock } from '@/types/message'
 import { MessageBlockType } from '@/types/message'
 
 import type { SelectionContext } from '@/api/pdfChat'
+import { fetchRegionImageBase64 } from '@/api/pdfChat'
 
 const props = defineProps<{
   sessionId: string
@@ -101,6 +103,7 @@ const messagesContainer = ref<HTMLDivElement | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const documentText = ref<string>('')
 const documentTextLoading = ref(false)
+const sessionPageCount = ref<number>(0)
 
 // Message editing state
 const editingMessageId = ref<string | null>(null)
@@ -201,6 +204,7 @@ async function selectThread(thread: ThreadInfo) {
           blocks: (msg as any).blocks || [],
           status: 'complete',
           createdAt: msg.timestamp,
+          selections: (msg as any).selections || undefined,
         })
       }
     }
@@ -242,12 +246,162 @@ const selectedMcpServers = computed({
 })
 const thinkingEffort = ref<ReasoningEffort>('off')
 const selectedKnowledgeBases = ref<string[]>([])
-const enablePdfContext = ref(true)  // PDF 上下文检索开关
+// Context range: -2=off (no PDF context), -3=RAG, N>=0=±N pages, -1=full PDF (default)
+// Persist per session in localStorage
+function getStoredContextRange(sid: string): number {
+  try {
+    const v = localStorage.getItem(`pdf-context-range-${sid}`)
+    if (v !== null) return Number(v)
+  } catch {}
+  return -1
+}
+const contextRange = ref<number>(getStoredContextRange(props.sessionId))
+watch(contextRange, (v) => {
+  try { localStorage.setItem(`pdf-context-range-${props.sessionId}`, String(v)) } catch {}
+})
+// Also reload when sessionId changes
+watch(() => props.sessionId, (sid) => {
+  contextRange.value = getStoredContextRange(sid)
+})
+const contextRangeInput = ref<string>(contextRange.value >= 0 ? String(contextRange.value) : '0')
+const showContextMenu = ref(false)
+const contextDropdownRef = ref<HTMLElement | null>(null)
+const contextRangeInputEl = ref<HTMLInputElement | null>(null)
+const contextMenuRef = ref<HTMLElement | null>(null)
+const contextMenuStyle = ref<Record<string, string>>({})
+const contextBtnRef = ref<HTMLElement | null>(null)
+
+const contextRangeLabel = computed(() => {
+  if (contextRange.value === -2) return '关闭'
+  if (contextRange.value === -3) return 'RAG'
+  if (contextRange.value === -1) return '全文'
+  // ±N pages: compute actual page range from selection contexts
+  const range = contextRange.value
+  const pages = (props.selectionContexts || [])
+    .map(s => s.page)
+    .filter((p): p is number => p != null)
+  const totalPages = sessionPageCount.value || 1
+  if (pages.length === 0) {
+    // No selection: show full document range
+    const startPage = Math.max(1, 1 - range)
+    const endPage = Math.min(totalPages, 1 + range)
+    return range === 0 ? `±0页` : `第${startPage}-${endPage}页`
+  }
+  const minPage = Math.min(...pages)
+  const maxPage = Math.max(...pages)
+  // pages are 0-indexed, display as 1-indexed
+  const startPage = Math.max(1, minPage + 1 - range)
+  const endPage = Math.min(totalPages, maxPage + 1 + range)
+  return `第${startPage}-${endPage}页`
+})
+
+const contextRangeIcon = computed(() => {
+  if (contextRange.value === -2) return 'block'
+  if (contextRange.value === -3) return 'search'
+  if (contextRange.value === -1) return 'article'
+  return 'swap_horiz'
+})
+
+// Close context menu on outside click
+function onDocClick(e: MouseEvent) {
+  if (!showContextMenu.value) return
+  const target = e.target as Node
+  if (contextDropdownRef.value?.contains(target)) return
+  if (contextMenuRef.value?.contains(target)) return
+  showContextMenu.value = false
+}
+
+function openContextMenu() {
+  if (showContextMenu.value) {
+    showContextMenu.value = false
+    return
+  }
+  // Calculate position using fixed positioning
+  const btn = contextBtnRef.value
+  if (!btn) return
+  const rect = btn.getBoundingClientRect()
+  const menuW = 200
+  const menuH = 220 // approximate
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  let left = rect.left
+  let top: number | undefined
+  let bottom: number | undefined
+  // Prefer above button
+  if (rect.top > menuH + 8) {
+    bottom = vh - rect.top + 6
+  } else {
+    top = rect.bottom + 6
+  }
+  // Clamp horizontal
+  if (left + menuW > vw - 8) left = vw - menuW - 8
+  if (left < 8) left = 8
+  const style: Record<string, string> = { left: left + 'px' }
+  if (bottom !== undefined) style.bottom = bottom + 'px'
+  else if (top !== undefined) style.top = top + 'px'
+  contextMenuStyle.value = style
+  showContextMenu.value = true
+}
+
+function incrementContextRange() {
+  const n = contextRange.value >= 0 ? contextRange.value : 0
+  contextRange.value = n + 1
+  contextRangeInput.value = String(contextRange.value)
+}
+
+function decrementContextRange() {
+  const n = contextRange.value >= 0 ? contextRange.value : 0
+  if (n > 0) {
+    contextRange.value = n - 1
+    contextRangeInput.value = String(contextRange.value)
+  }
+}
+onMounted(async () => {
+  document.addEventListener('click', onDocClick)
+})
+onUnmounted(() => {
+  document.removeEventListener('click', onDocClick)
+})
+
+function onContextRangeInput() {
+  const n = Number(contextRangeInput.value)
+  if (contextRangeInput.value !== '' && Number.isFinite(n) && n >= 0) {
+    contextRange.value = n
+  }
+}
 
 // Quote view/edit state
 const expandedQuoteIdx = ref<number | null>(null)
 const editingQuoteIdx = ref<number | null>(null)
 const editingQuoteText = ref('')
+
+// Crop table as image fallback
+async function cropTableAsImage(idx: number) {
+  const ctx = props.selectionContexts?.[idx]
+  if (!ctx || !ctx.bbox) return
+  try {
+    const base64 = await fetchRegionImageBase64(
+      props.sessionId,
+      (ctx.page ?? 0) + 1,
+      ctx.bbox,
+    )
+    if (base64) {
+      // Update the selection to use image instead of markdown
+      ctx.regionImageBase64 = base64
+      // Clear text so only the image is shown
+      ctx.text = ''
+    }
+  } catch (e) {
+    console.warn('[ChatPanel] Failed to crop table as image:', e)
+  }
+}
+
+// Check if text looks like a markdown table
+function isMarkdownTable(text?: string): boolean {
+  if (!text) return false
+  const lines = text.trim().split('\n')
+  return lines.length >= 2 && lines[0].includes('|') && /\|[\s-]+\|/.test(lines[1])
+}
 
 // Input height drag state
 const inputHeight = ref(36)
@@ -325,8 +479,12 @@ async function loadDocumentText() {
   if (!props.sessionId) return
   try {
     documentTextLoading.value = true
-    const result = await getSessionText(props.sessionId)
-    documentText.value = result.text
+    const [textResult, sessionResult] = await Promise.all([
+      getSessionText(props.sessionId),
+      getSession(props.sessionId),
+    ])
+    documentText.value = textResult.text
+    sessionPageCount.value = sessionResult.session?.page_count ?? 0
   } catch (e) {
     console.error('Failed to load document text:', e)
     documentText.value = ''
@@ -415,7 +573,19 @@ async function handleSend() {
     createdAt: Date.now(),
   }))
 
-  // Add user message to local store
+  // Save selections for history rendering (before clearing)
+  const savedSelections = props.selectionContexts && props.selectionContexts.length > 0
+    ? props.selectionContexts.map(s => ({
+        text: s.text,
+        type: s.type,
+        page: s.page,
+        bbox: s.bbox,
+        regionImageBase64: s.regionImageBase64,
+        elementType: s.elementType,
+      }))
+    : undefined
+
+  // Add user message to local store (with selections for rendering)
   const userMsgId = crypto.randomUUID()
   messagesStore.addMessage({
     id: userMsgId,
@@ -425,6 +595,7 @@ async function handleSend() {
     blocks: fileBlocks,
     status: 'complete',
     createdAt: new Date().toISOString(),
+    selections: savedSelections,
   })
 
   // Start streaming response
@@ -536,8 +707,10 @@ async function handleSend() {
       thinkingEffort.value !== 'off' ? thinkingEffort.value : undefined,
       selectedAssistantId.value || undefined,
       selectedAssistant.value?.settings?.contextCount,
-      enablePdfContext.value,
+      contextRange.value !== -2,
       finalAttachments,
+      savedSelections,
+      contextRange.value >= 0 ? contextRange.value : contextRange.value === -1 ? -1 : undefined,
     )
 
     for await (const event of generator) {
@@ -958,7 +1131,10 @@ async function handleRegenerate(originalAssistantMsgId: string) {
       thinkingEffort.value !== 'off' ? thinkingEffort.value : undefined,
       selectedAssistantId.value || undefined,
       selectedAssistant.value?.settings?.contextCount,
-      enablePdfContext.value,
+      contextRange.value !== -2,
+      undefined, // attachments
+      undefined, // selections
+      contextRange.value >= 0 ? contextRange.value : contextRange.value === -1 ? -1 : undefined,
     )
 
     for await (const event of generator) {
@@ -1232,8 +1408,18 @@ async function handleDeleteMessage(messageId: string) {
             @cancel="cancelEditing"
           />
 
+          <!-- Quoted selections from PDF -->
+          <div v-if="msg.selections && msg.selections.length > 0 && msg.role === 'user'" class="message-selections">
+            <div v-for="(sel, sIdx) in msg.selections" :key="sIdx" class="message-selection-item" @click="emit('locateSelection', sIdx)">
+              <span class="selection-page-badge">p.{{ (sel.page ?? 0) + 1 }}</span>
+              <img v-if="sel.regionImageBase64" :src="sel.regionImageBase64" class="selection-thumbnail" />
+              <MarkdownRenderer v-else-if="isMarkdownTable(sel.text)" :content="sel.text || ''" class="selection-markdown-preview" />
+              <span v-else class="selection-preview">{{ sel.text?.slice(0, 80) }}{{ (sel.text?.length ?? 0) > 80 ? '...' : '' }}</span>
+            </div>
+          </div>
+
           <!-- Message content: use BlockRenderer for blocks, fallback to MarkdownRenderer -->
-          <div v-else class="message-content" :class="{ 'markdown-body': msg.role === 'assistant' }">
+          <div v-if="editingMessageId !== msg.id || msg.role !== 'user'" class="message-content" :class="{ 'markdown-body': msg.role === 'assistant' }">
             <template v-if="msg.role === 'assistant' && hasBlocks(msg)">
               <!-- Render tool call blocks -->
               <BlockRenderer
@@ -1333,6 +1519,8 @@ async function handleDeleteMessage(messageId: string) {
         :disabled="state.isStreaming"
       />
 
+      <!-- Context range dropdown (integrated into input row below) -->
+
       <!-- Command panel -->
       <div v-if="showCommandPanel" class="command-panel">
         <div class="command-header">
@@ -1418,10 +1606,16 @@ async function handleDeleteMessage(messageId: string) {
                 </div>
               </template>
               <template v-else>
-                <div class="quote-full-text">{{ ctx.text }}</div>
-                <button class="quote-edit-trigger" @click.stop="editingQuoteIdx = idx; editingQuoteText = ctx.text">
-                  <span class="material-symbols-outlined">edit</span> 编辑
-                </button>
+                <MarkdownRenderer v-if="ctx.elementType === 'table' && !ctx.regionImageBase64" :content="ctx.text" class="quote-full-text quote-markdown-table" />
+                <div v-else class="quote-full-text">{{ ctx.text }}</div>
+                <div class="quote-action-row">
+                  <button v-if="ctx.elementType === 'table' && !ctx.regionImageBase64" class="quote-edit-trigger" @click.stop="cropTableAsImage(idx)" title="表格识别有误？裁剪为图片">
+                    <span class="material-symbols-outlined">crop</span> 裁剪为图片
+                  </button>
+                  <button class="quote-edit-trigger" @click.stop="editingQuoteIdx = idx; editingQuoteText = ctx.text">
+                    <span class="material-symbols-outlined">edit</span> 编辑
+                  </button>
+                </div>
               </template>
             </div>
           </div>
@@ -1437,15 +1631,73 @@ async function handleDeleteMessage(messageId: string) {
         >
           <span class="material-symbols-outlined">attach_file</span>
         </button>
-        <button
-          class="attach-btn"
-          :class="{ active: enablePdfContext }"
-          :title="enablePdfContext ? 'PDF 引用：开启' : 'PDF 引用：关闭'"
-          :disabled="state.isStreaming"
-          @click="enablePdfContext = !enablePdfContext"
-        >
-          <span class="material-symbols-outlined">{{ enablePdfContext ? 'description' : 'hide_source' }}</span>
-        </button>
+        <!-- Context range dropdown button -->
+        <div class="context-dropdown-wrap" ref="contextDropdownRef">
+          <button
+            ref="contextBtnRef"
+            class="attach-btn"
+            :class="{ active: contextRange !== -2 }"
+            :title="'上下文: ' + contextRangeLabel"
+            :disabled="state.isStreaming"
+            @click="openContextMenu"
+          >
+            <span class="material-symbols-outlined">{{ contextRangeIcon }}</span>
+          </button>
+          <Teleport to="body">
+          <Transition name="ctx-menu">
+            <div v-if="showContextMenu" class="context-menu" :style="contextMenuStyle" ref="contextMenuRef">
+              <div
+                class="context-menu-item"
+                :class="{ active: contextRange === -2 }"
+                @click="contextRange = -2; contextRangeInput = ''; showContextMenu = false"
+              >
+                <span class="material-symbols-outlined">block</span>
+                <span>关闭</span>
+              </div>
+              <div
+                class="context-menu-item"
+                :class="{ active: contextRange === -3 }"
+                @click="contextRange = -3; contextRangeInput = ''; showContextMenu = false"
+              >
+                <span class="material-symbols-outlined">search</span>
+                <span>RAG</span>
+              </div>
+              <div
+                class="context-menu-item has-input"
+                :class="{ active: contextRange >= 0 }"
+                @click.stop="contextRangeInputEl?.focus()"
+              >
+                <span class="material-symbols-outlined">swap_horiz</span>
+                <span>±</span>
+                <input
+                  ref="contextRangeInputEl"
+                  type="number"
+                  min="0"
+                  class="ctx-page-input"
+                  v-model="contextRangeInput"
+                  placeholder="N"
+                  @input="onContextRangeInput"
+                  @keydown.enter="contextRange >= 0 ? showContextMenu = false : null"
+                />
+                <div class="ctx-arrow-btns">
+                  <button class="ctx-arrow-btn" @click.stop="incrementContextRange" title="+1">▲</button>
+                  <button class="ctx-arrow-btn" @click.stop="decrementContextRange" title="-1">▼</button>
+                </div>
+                <span>页</span>
+                <span v-if="contextRange >= 0" class="ctx-range-hint">（{{ contextRangeLabel }}）</span>
+              </div>
+              <div
+                class="context-menu-item"
+                :class="{ active: contextRange === -1 }"
+                @click="contextRange = -1; contextRangeInput = ''; showContextMenu = false"
+              >
+                <span class="material-symbols-outlined">article</span>
+                <span>全文</span>
+              </div>
+            </div>
+          </Transition>
+          </Teleport>
+        </div>
         <textarea
           v-model="inputText"
           placeholder="Ask about this PDF... (输入 / 查看命令)"
@@ -1946,6 +2198,47 @@ async function handleDeleteMessage(messageId: string) {
   margin-bottom: 4px;
 }
 
+.quote-markdown-table {
+  white-space: normal;
+  max-height: 200px;
+}
+
+.quote-markdown-table :deep(table) {
+  font-size: 0.7rem;
+  border-collapse: collapse;
+  width: 100%;
+}
+.quote-markdown-table :deep(th),
+.quote-markdown-table :deep(td) {
+  border: 1px solid var(--c-border);
+  padding: 2px 6px;
+  font-size: 0.7rem;
+}
+.quote-markdown-table :deep(th) {
+  background: rgba(255,255,255,0.05);
+}
+
+.quote-action-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.selection-markdown-preview {
+  font-size: 0.7rem;
+  max-height: 60px;
+  overflow: hidden;
+}
+.selection-markdown-preview :deep(table) {
+  font-size: 0.65rem;
+  border-collapse: collapse;
+}
+.selection-markdown-preview :deep(th),
+.selection-markdown-preview :deep(td) {
+  border: 1px solid var(--c-border);
+  padding: 1px 4px;
+}
+
 .quote-edit-trigger {
   display: inline-flex;
   align-items: center;
@@ -2103,11 +2396,13 @@ async function handleDeleteMessage(messageId: string) {
 }
 
 .attach-btn {
-  width: 32px;
-  height: 32px;
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 2px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0 4px;
   background: transparent;
   border: none;
   color: var(--c-text-muted);
@@ -2460,6 +2755,52 @@ async function handleDeleteMessage(messageId: string) {
 .modal-leave-to .clear-dialog {
   transform: scale(0.95);
 }
+
+/* Message selections rendering */
+.message-selections {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.message-selection-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-panel, rgba(20, 26, 35, 0.7));
+  border-left: 3px solid var(--c-primary, #00F2FF);
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.2s;
+}
+
+.message-selection-item:hover {
+  background: var(--bg-panel-hover, rgba(30, 40, 50, 0.85));
+}
+
+.selection-page-badge {
+  font-size: 0.65rem;
+  font-weight: 600;
+  color: var(--c-primary, #00F2FF);
+  white-space: nowrap;
+}
+
+.selection-preview {
+  font-size: 0.75rem;
+  color: var(--c-text-muted, #94A3B8);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.selection-thumbnail {
+  max-width: 120px;
+  max-height: 60px;
+  border-radius: 4px;
+  border: 1px solid var(--c-border, rgba(255,255,255,0.15));
+}
 </style>
 
 <!-- Global styles for theme handling -->
@@ -2502,5 +2843,160 @@ async function handleDeleteMessage(messageId: string) {
   padding-top: 0;
   padding-bottom: 0;
   overflow: hidden;
+}
+
+/* Context dropdown button */
+.context-dropdown-wrap {
+  position: relative;
+}
+
+.context-menu {
+  position: fixed;
+  background: var(--bg-card, #1a1e26);
+  border: 1px solid var(--c-border, rgba(255,255,255,0.12));
+  border-radius: 8px;
+  padding: 4px;
+  min-width: 150px;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+  z-index: 10002;
+}
+
+.context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 5px;
+  font-size: 0.8rem;
+  color: var(--c-text-main, #e6e6e6);
+  cursor: pointer;
+  transition: background 0.12s ease;
+  white-space: nowrap;
+}
+
+.context-menu-item:hover {
+  background: var(--c-primary-dim, rgba(0,242,255,0.08));
+}
+
+.context-menu-item.active {
+  background: var(--c-primary-dim, rgba(0,242,255,0.12));
+  color: var(--c-primary, #00f2ff);
+}
+
+.context-menu-item .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.context-menu-item.has-input {
+  cursor: default;
+}
+
+.ctx-page-input {
+  width: 3em;
+  padding: 2px 4px;
+  border: 1px solid var(--c-border, rgba(255,255,255,0.15));
+  border-radius: 6px;
+  background: transparent;
+  color: var(--c-text-main, #eee);
+  font-size: 0.8rem;
+  text-align: center;
+  outline: none;
+  -moz-appearance: textfield;
+}
+
+.ctx-page-input::-webkit-inner-spin-button,
+.ctx-page-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.ctx-page-input:focus {
+  border-color: var(--c-primary, #00f2ff);
+}
+
+.ctx-range-hint {
+  font-size: 0.7rem;
+  color: var(--c-text-muted, #888);
+  white-space: nowrap;
+}
+
+.ctx-arrow-btns {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin-left: -2px;
+}
+
+.ctx-arrow-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 12px;
+  font-size: 8px;
+  line-height: 1;
+  background: transparent;
+  border: 1px solid var(--c-border, rgba(255,255,255,0.15));
+  color: var(--c-text-muted, #888);
+  cursor: pointer;
+  padding: 0;
+  border-radius: 2px;
+  transition: all 0.1s ease;
+}
+
+.ctx-arrow-btn:hover {
+  background: var(--c-primary-dim, rgba(0,242,255,0.12));
+  color: var(--c-primary, #00f2ff);
+  border-color: var(--c-primary, #00f2ff);
+}
+
+/* Context menu transitions */
+.ctx-menu-enter-active {
+  transition: all 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.ctx-menu-leave-active {
+  transition: all 0.1s cubic-bezier(0.4, 0, 1, 1);
+}
+.ctx-menu-enter-from,
+.ctx-menu-leave-to {
+  opacity: 0;
+  transform: translateY(4px) scale(0.95);
+}
+
+/* Light theme fixes for context menu and dropdown */
+[data-theme="light"] .context-menu {
+  background: #ffffff;
+  border: 1px solid #d1d5db;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+[data-theme="light"] .context-menu-item {
+  color: #1f2937;
+}
+
+[data-theme="light"] .context-menu-item:hover {
+  background: #f3f4f6;
+}
+
+[data-theme="light"] .context-menu-item.active {
+  background: #e0f2fe;
+  color: #0284c7;
+}
+
+[data-theme="light"] .ctx-page-input {
+  border-color: #d1d5db;
+  color: #1f2937;
+}
+
+[data-theme="light"] .ctx-page-input:focus {
+  border-color: #0284c7;
+}
+
+[data-theme="light"] .ctx-range-hint {
+  color: #6b7280;
+}
+
+[data-theme="light"] .context-dropdown-wrap .attach-btn.active {
+  color: #0284c7;
 }
 </style>

@@ -10,8 +10,8 @@ v2.0增强:
 
 from datetime import datetime
 from enum import Enum
-from typing import Optional
-from pydantic import BaseModel, Field
+from typing import Any, Optional
+from pydantic import BaseModel, Field, model_validator
 import uuid
 
 
@@ -44,13 +44,30 @@ class QueryIntent(str, Enum):
 
 class SelectionContext(BaseModel):
     """选区上下文"""
+    model_config = {"extra": "ignore"}
+
     type: SelectionType = Field(..., description="选区类型")
     text: Optional[str] = Field(None, description="选中的文本")
     page_index: Optional[int] = Field(None, description="页码 (0-indexed)")
-    bbox: Optional[dict] = Field(None, description="边界框 {x0, y0, x1, y1}")
+    page: Optional[int] = Field(None, description="页码 (0-indexed, frontend alias)")
+    bbox: Optional[Any] = Field(None, description="边界框，支持 dict {x0,y0,x1,y1} 或 list [x0,y0,x1,y1]")
     element_id: Optional[str] = Field(None, description="元素ID")
+    element_type: Optional[str] = Field(None, description="元素类型 (table/figure 等)")
     row: Optional[int] = Field(None, description="表格行号")
     col: Optional[int] = Field(None, description="表格列号")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_fields(cls, values: Any) -> Any:
+        """Normalize frontend field names to backend conventions."""
+        if isinstance(values, dict):
+            # Map 'page' -> 'page_index' if page_index not provided
+            if "page" in values and "page_index" not in values:
+                values["page_index"] = values["page"]
+            # Map 'elementType' (camelCase from frontend) -> 'element_type'
+            if "elementType" in values and "element_type" not in values:
+                values["element_type"] = values["elementType"]
+        return values
 
 
 class AttachmentData(BaseModel):
@@ -105,6 +122,7 @@ class PDFChatMessage(BaseModel):
     citations: list[AnswerCitation] = Field(default_factory=list, description="回答引用")
     references: list[str] = Field(default_factory=list, description="引用的文档片段 (legacy)")
     blocks: list[dict] = Field(default_factory=list, description="工具调用块")
+    selections: Optional[list[dict]] = Field(None, description="引用选区列表")
     timestamp: datetime = Field(default_factory=datetime.now)
 
     class Config:
@@ -154,6 +172,10 @@ class ChatRequest(BaseModel):
     enable_pdf_context: bool = Field(True, description="是否启用PDF上下文检索（RAG）")
     # Attachments
     attachments: Optional[list[AttachmentData]] = Field(None, description="附件列表")
+    # Selections (quoted text contexts from PDF viewer)
+    selections: Optional[list[dict]] = Field(None, description="引用选区列表 [{text, type, page, bbox, ...}]")
+    # Context range around quoted selections
+    context_range: Optional[int] = Field(None, description="引用上下文范围: 0=仅引用, 1/2/3/5=±N页, -1=全文")
 
 
 class ChatResponse(BaseModel):
