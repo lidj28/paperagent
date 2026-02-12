@@ -711,6 +711,7 @@ async function handleSend() {
       finalAttachments,
       savedSelections,
       contextRange.value >= 0 ? contextRange.value : contextRange.value === -1 ? -1 : undefined,
+      knowledgeEnabled.value && selectedKnowledgeBases.value.length > 0 ? selectedKnowledgeBases.value : undefined,
     )
 
     for await (const event of generator) {
@@ -791,6 +792,14 @@ async function handleSend() {
             arguments: event.args || {},
             callId: event.call_id || '',
           }
+        }
+      } else if (event.type === 'kb_citations' && event.kb_citations) {
+        // Store KB citations on the assistant message for rendering
+        const currentMsg = messagesStore.getMessage(assistantMsgId)
+        if (currentMsg) {
+          messagesStore.updateMessage(assistantMsgId, {
+            kbCitations: event.kb_citations,
+          } as any)
         }
       } else if (event.type === 'done') {
         const newMessageId = event.message_id
@@ -1135,6 +1144,7 @@ async function handleRegenerate(originalAssistantMsgId: string) {
       undefined, // attachments
       undefined, // selections
       contextRange.value >= 0 ? contextRange.value : contextRange.value === -1 ? -1 : undefined,
+      knowledgeEnabled.value && selectedKnowledgeBases.value.length > 0 ? selectedKnowledgeBases.value : undefined,
     )
 
     for await (const event of generator) {
@@ -1191,6 +1201,13 @@ async function handleRegenerate(originalAssistantMsgId: string) {
               updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
             })
           }
+        }
+      } else if (event.type === 'kb_citations' && event.kb_citations) {
+        const currentMsg = messagesStore.getMessage(assistantMsgId)
+        if (currentMsg) {
+          messagesStore.updateMessage(assistantMsgId, {
+            kbCitations: event.kb_citations,
+          } as any)
         }
       } else if (event.type === 'done') {
         // Backend created a new message, sync the ID
@@ -1459,6 +1476,23 @@ async function handleDeleteMessage(messageId: string) {
                 </div>
               </div>
             </template>
+          </div>
+
+          <!-- Knowledge Base Citations -->
+          <div v-if="msg.role === 'assistant' && (msg as any).kbCitations?.length" class="kb-citations">
+            <div class="kb-citations-header">
+              <span class="material-symbols-outlined">menu_book</span>
+              <span>知识库引用</span>
+            </div>
+            <div v-for="(cite, cIdx) in (msg as any).kbCitations" :key="cIdx" class="kb-citation-item">
+              <div class="kb-cite-source">
+                <span class="material-symbols-outlined">description</span>
+                <span>{{ cite.source }}</span>
+                <span v-if="cite.page != null" class="kb-cite-page">第{{ cite.page }}页</span>
+                <span class="kb-cite-score">{{ (cite.score * 100).toFixed(0) }}%</span>
+              </div>
+              <div class="kb-cite-snippet">{{ cite.snippet }}</div>
+            </div>
           </div>
 
           <!-- Message actions (only show when not editing) -->
@@ -2800,6 +2834,79 @@ async function handleDeleteMessage(messageId: string) {
   max-height: 60px;
   border-radius: 4px;
   border: 1px solid var(--c-border, rgba(255,255,255,0.15));
+}
+
+/* Knowledge Base Citations */
+.kb-citations {
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: var(--bg-panel, rgba(255,255,255,0.03));
+  border: 1px solid var(--c-border, rgba(255,255,255,0.1));
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.kb-citations-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-weight: 600;
+  color: var(--c-text-secondary);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.kb-citations-header .material-symbols-outlined {
+  font-size: 14px;
+}
+
+.kb-citation-item {
+  padding: 6px 0;
+  border-top: 1px solid var(--c-border, rgba(255,255,255,0.06));
+}
+
+.kb-citation-item:first-of-type {
+  border-top: none;
+}
+
+.kb-cite-source {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--c-text-main);
+  font-weight: 500;
+  margin-bottom: 2px;
+}
+
+.kb-cite-source .material-symbols-outlined {
+  font-size: 14px;
+  color: var(--c-text-muted);
+}
+
+.kb-cite-page {
+  color: var(--c-text-muted);
+  font-size: 11px;
+}
+
+.kb-cite-score {
+  margin-left: auto;
+  color: var(--c-primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.kb-cite-snippet {
+  color: var(--c-text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+  max-height: 40px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
 }
 </style>
 

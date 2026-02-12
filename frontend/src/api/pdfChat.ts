@@ -77,7 +77,7 @@ export interface SelectionContext {
 }
 
 export interface ChatEvent {
-  type: 'chunk' | 'citations' | 'intent' | 'done' | 'error' | 'tool_call' | 'tool_result' | 'pending_approval' | 'notice' | 'thinking_start' | 'thinking_delta' | 'thinking_complete'
+  type: 'chunk' | 'citations' | 'kb_citations' | 'intent' | 'done' | 'error' | 'tool_call' | 'tool_result' | 'pending_approval' | 'notice' | 'thinking_start' | 'thinking_delta' | 'thinking_complete'
   content?: string
   data?: unknown
   message_id?: string
@@ -88,6 +88,15 @@ export interface ChatEvent {
   call_id?: string
   /** Request ID for pending approval */
   request_id?: string
+  /** KB citation results */
+  kb_citations?: Array<{
+    source: string
+    page?: number
+    snippet: string
+    score: number
+    item_id: string
+    kb_id: string
+  }>
 }
 
 // ==================== Thread Types ====================
@@ -256,6 +265,7 @@ export async function* streamChat(
   attachments?: Array<{ name: string; type: string; mimeType: string; base64?: string; serverPath?: string; size?: number }>,
   selections?: SelectionContext[],
   contextRange?: number,
+  knowledgeBaseIds?: string[],
 ): AsyncGenerator<ChatEvent> {
   const response = await fetch(`/api/pdf-chat/sessions/${sessionId}/chat`, {
     method: 'POST',
@@ -300,6 +310,8 @@ export async function* streamChat(
       })),
       // Context range around quoted selections
       context_range: contextRange,
+      // Knowledge base IDs
+      knowledge_base_ids: knowledgeBaseIds,
     }),
     signal,
   })

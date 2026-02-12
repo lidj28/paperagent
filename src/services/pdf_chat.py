@@ -289,6 +289,7 @@ class PDFChatService:
         attachments: Optional[list] = None,
         selections: Optional[list[dict]] = None,
         context_range: Optional[int] = None,
+        knowledge_base_ids: Optional[list[str]] = None,
     ) -> AsyncGenerator[dict, None]:
         """执行问答（流式输出）
 
@@ -399,6 +400,38 @@ class PDFChatService:
         else:
             context, relevant_chunks = "", []
             logger.info("[PDF Chat] PDF上下文已禁用，跳过RAG检索")
+
+        # 知识库上下文注入
+        kb_search_results = []
+        if knowledge_base_ids:
+            try:
+                from src.services.knowledge_base import get_knowledge_base_service
+                kb_service = get_knowledge_base_service()
+                kb_context_parts = []
+                for kb_id in knowledge_base_ids:
+                    results = await kb_service.search(kb_id, message, top_k=3)
+                    for r in results:
+                        # 获取文档条目以获取文件名
+                        item = kb_service.get_item(r.get('item_id', ''))
+                        source_name = item.get('filename', '未知来源') if item else '未知来源'
+                        page_info = f", 第{r['page']}页" if r.get('page') is not None else ""
+                        kb_context_parts.append(
+                            f"[来源: {source_name}{page_info}]\n{r['content']}"
+                        )
+                        kb_search_results.append({
+                            'source': source_name,
+                            'page': r.get('page'),
+                            'snippet': r['content'][:200],
+                            'score': r.get('score', 0),
+                            'item_id': r.get('item_id', ''),
+                            'kb_id': kb_id,
+                        })
+                if kb_context_parts:
+                    kb_context_text = "[知识库参考]\n" + "\n\n".join(kb_context_parts)
+                    context = context + "\n\n" + kb_context_text if context else kb_context_text
+                    logger.info(f"[PDF Chat] 知识库上下文注入: {len(kb_context_parts)} 条结果")
+            except Exception as e:
+                logger.warning(f"[PDF Chat] 知识库检索失败: {e}")
 
         # 获取历史消息 (如果有 thread_id 则使用线程消息)
         # context_count 覆盖 max_history
@@ -521,6 +554,10 @@ class PDFChatService:
             citations = self._generate_citations(relevant_chunks, assistant_content)
             if citations:
                 yield {"type": "citations", "citations": [c.model_dump() for c in citations]}
+
+            # 知识库引用
+            if kb_search_results:
+                yield {"type": "kb_citations", "citations": kb_search_results}
 
             yield {"type": "done", "message_id": assistant_message.id}
         except GeneratorExit:

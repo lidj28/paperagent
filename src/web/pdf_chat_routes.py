@@ -383,6 +383,7 @@ async def chat(session_id: str, request: ChatRequest):
                 attachments=request.attachments,
                 selections=request.selections,
                 context_range=request.context_range,
+                knowledge_base_ids=request.knowledge_base_ids,
             ):
                 # 格式化为SSE
                 data = json.dumps(chunk, ensure_ascii=False)

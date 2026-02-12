@@ -176,6 +176,8 @@ class ChatRequest(BaseModel):
     selections: Optional[list[dict]] = Field(None, description="引用选区列表 [{text, type, page, bbox, ...}]")
     # Context range around quoted selections
     context_range: Optional[int] = Field(None, description="引用上下文范围: 0=仅引用, 1/2/3/5=±N页, -1=全文")
+    # Knowledge base integration
+    knowledge_base_ids: Optional[list[str]] = Field(None, description="关联的知识库ID列表（用于跨文档检索）")
 
 
 class ChatResponse(BaseModel):
