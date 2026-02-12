@@ -1,11 +1,12 @@
 <script setup lang="ts">
 /**
  * Knowledge Base Detail Component
- * 详情视图：拖拽上传、条目管理、URL/笔记添加
+ * Professional detail view with tabs for documents, search test, and settings
  */
 import { ref, computed, watch, onMounted } from 'vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import type { KnowledgeBase, KnowledgeItem } from '@/types/knowledge'
+import * as kbApi from '@/api/knowledgeBase'
 
 const props = defineProps<{
   base: KnowledgeBase
@@ -17,7 +18,7 @@ const emit = defineEmits<{
 
 const knowledgeStore = useKnowledgeStore()
 
-const activeTab = ref<'documents' | 'settings'>('documents')
+const activeTab = ref<'documents' | 'search' | 'settings'>('documents')
 const isEditing = ref(false)
 const editName = ref('')
 const editDescription = ref('')
@@ -32,20 +33,52 @@ const showNoteInput = ref(false)
 const noteTitle = ref('')
 const noteContent = ref('')
 
+// Search test
+const searchQuery = ref('')
+const searchResults = ref<any[]>([])
+const isSearching = ref(false)
+const searchTime = ref(0)
+
 // Drag & drop
 const isDragOver = ref(false)
 const isUploading = ref(false)
 const uploadCount = ref(0)
 const uploadTotal = ref(0)
 
+// Item filter
+const itemFilter = ref<'all' | 'completed' | 'processing' | 'failed'>('all')
+
 // Items by status
-const completedItems = computed(() => props.base.items?.filter(i => i.status === 'completed') || [])
-const processingItems = computed(() => props.base.items?.filter(i => i.status === 'processing' || i.status === 'pending') || [])
-const failedItems = computed(() => props.base.items?.filter(i => i.status === 'failed') || [])
+const allItems = computed(() => props.base.items || [])
+const completedItems = computed(() => allItems.value.filter(i => i.status === 'completed'))
+const processingItems = computed(() => allItems.value.filter(i => i.status === 'processing' || i.status === 'pending'))
+const failedItems = computed(() => allItems.value.filter(i => i.status === 'failed'))
+
+const filteredItems = computed(() => {
+  switch (itemFilter.value) {
+    case 'completed': return completedItems.value
+    case 'processing': return processingItems.value
+    case 'failed': return failedItems.value
+    default: return allItems.value
+  }
+})
+
+// Stats
+const totalChunks = computed(() =>
+  completedItems.value.reduce((sum, i) => sum + (i.chunkCount || 0), 0)
+)
+const totalSize = computed(() =>
+  allItems.value.reduce((sum, i) => sum + (i.fileSize || 0), 0)
+)
 
 // Load detail when base changes
 watch(() => props.base.id, (id) => {
-  if (id) knowledgeStore.fetchBaseDetail(id)
+  if (id) {
+    knowledgeStore.fetchBaseDetail(id)
+    activeTab.value = 'documents'
+    searchQuery.value = ''
+    searchResults.value = []
+  }
 }, { immediate: true })
 
 // Editing
@@ -140,6 +173,23 @@ async function addNote() {
   }
 }
 
+// Search test
+async function handleSearch() {
+  if (!searchQuery.value.trim()) return
+  isSearching.value = true
+  const start = Date.now()
+  try {
+    const res = await kbApi.search(searchQuery.value.trim(), [props.base.id], props.base.topK, props.base.threshold)
+    searchResults.value = res.results || []
+    searchTime.value = Date.now() - start
+  } catch (e: any) {
+    console.error('Search failed:', e)
+    searchResults.value = []
+  } finally {
+    isSearching.value = false
+  }
+}
+
 // Item actions
 async function removeItem(itemId: string) {
   if (confirm('确定要删除这个条目吗？')) {
@@ -155,22 +205,37 @@ async function retryItem(itemId: string) {
 function getItemIcon(item: KnowledgeItem): string {
   switch (item.type) {
     case 'file': return 'description'
-    case 'url': return 'link'
-    case 'note': return 'note'
+    case 'url': return 'language'
+    case 'note': return 'sticky_note_2'
     default: return 'article'
   }
 }
 
-// On mount / base change: fetch detail to recover state after refresh
+function getItemTypeLabel(item: KnowledgeItem): string {
+  switch (item.type) {
+    case 'file': return '文件'
+    case 'url': return '网页'
+    case 'note': return '笔记'
+    default: return '文档'
+  }
+}
+
+function getStatusLabel(status: string): string {
+  switch (status) {
+    case 'completed': return '已完成'
+    case 'processing': return '处理中'
+    case 'pending': return '等待中'
+    case 'failed': return '失败'
+    default: return status
+  }
+}
+
 onMounted(() => {
   knowledgeStore.fetchBaseDetail(props.base.id)
 })
-watch(() => props.base.id, (newId) => {
-  if (newId) knowledgeStore.fetchBaseDetail(newId)
-})
 
 function formatSize(bytes?: number): string {
-  if (!bytes) return ''
+  if (!bytes) return '-'
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
@@ -191,35 +256,55 @@ function formatDate(timestamp: number | string): string {
   <div class="knowledge-detail">
     <!-- Header -->
     <div class="detail-header">
-      <div v-if="!isEditing" class="header-info">
-        <h2>{{ base.name }}</h2>
-        <p v-if="base.description" class="description">{{ base.description }}</p>
-        <button class="edit-btn" @click="startEditing">
-          <span class="material-symbols-outlined">edit</span>
-          编辑
-        </button>
-      </div>
-      <div v-else class="header-edit">
-        <input v-model="editName" type="text" class="name-input" placeholder="知识库名称" />
-        <textarea v-model="editDescription" class="desc-input" placeholder="描述（可选）" rows="2" />
-        <div class="edit-actions">
-          <button class="cancel-btn" @click="cancelEditing">取消</button>
-          <button class="save-btn" @click="saveEditing">保存</button>
+      <div class="header-main">
+        <div v-if="!isEditing" class="header-info">
+          <div class="title-row">
+            <h2>{{ base.name }}</h2>
+            <button class="icon-btn" @click="startEditing" title="编辑">
+              <span class="material-symbols-outlined">edit</span>
+            </button>
+          </div>
+          <p v-if="base.description" class="description">{{ base.description }}</p>
+        </div>
+        <div v-else class="header-edit">
+          <input v-model="editName" type="text" class="name-input" placeholder="知识库名称" autofocus />
+          <textarea v-model="editDescription" class="desc-input" placeholder="描述（可选）" rows="2" />
+          <div class="edit-actions">
+            <button class="btn-secondary" @click="cancelEditing">取消</button>
+            <button class="btn-primary" @click="saveEditing">保存</button>
+          </div>
         </div>
       </div>
 
-      <div class="header-stats">
-        <div class="stat">
-          <span class="stat-value">{{ base.documentCount }}</span>
-          <span class="stat-label">文档</span>
+      <!-- Stats Cards -->
+      <div class="stats-row">
+        <div class="stat-card">
+          <span class="material-symbols-outlined stat-icon">description</span>
+          <div class="stat-content">
+            <span class="stat-value">{{ base.documentCount }}</span>
+            <span class="stat-label">文档</span>
+          </div>
         </div>
-        <div class="stat">
-          <span class="stat-value">{{ completedItems.length }}</span>
-          <span class="stat-label">已完成</span>
+        <div class="stat-card">
+          <span class="material-symbols-outlined stat-icon">data_object</span>
+          <div class="stat-content">
+            <span class="stat-value">{{ totalChunks }}</span>
+            <span class="stat-label">分块</span>
+          </div>
         </div>
-        <div v-if="processingItems.length > 0" class="stat processing">
-          <span class="stat-value">{{ processingItems.length }}</span>
-          <span class="stat-label">处理中</span>
+        <div class="stat-card">
+          <span class="material-symbols-outlined stat-icon">hard_drive</span>
+          <div class="stat-content">
+            <span class="stat-value">{{ formatSize(totalSize) }}</span>
+            <span class="stat-label">大小</span>
+          </div>
+        </div>
+        <div v-if="processingItems.length > 0" class="stat-card processing">
+          <span class="material-symbols-outlined stat-icon spinning">progress_activity</span>
+          <div class="stat-content">
+            <span class="stat-value">{{ processingItems.length }}</span>
+            <span class="stat-label">处理中</span>
+          </div>
         </div>
       </div>
     </div>
@@ -227,11 +312,16 @@ function formatDate(timestamp: number | string): string {
     <!-- Tabs -->
     <div class="tabs">
       <button class="tab" :class="{ active: activeTab === 'documents' }" @click="activeTab = 'documents'">
-        <span class="material-symbols-outlined">description</span>
+        <span class="material-symbols-outlined">folder</span>
         文档
+        <span class="tab-count" v-if="allItems.length">{{ allItems.length }}</span>
+      </button>
+      <button class="tab" :class="{ active: activeTab === 'search' }" @click="activeTab = 'search'">
+        <span class="material-symbols-outlined">search</span>
+        检索测试
       </button>
       <button class="tab" :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'">
-        <span class="material-symbols-outlined">settings</span>
+        <span class="material-symbols-outlined">tune</span>
         设置
       </button>
     </div>
@@ -241,7 +331,7 @@ function formatDate(timestamp: number | string): string {
       <!-- Drag & Drop Upload Zone -->
       <div
         class="drop-zone"
-        :class="{ 'drag-over': isDragOver }"
+        :class="{ 'drag-over': isDragOver, uploading: isUploading }"
         @dragover="onDragOver"
         @dragleave="onDragLeave"
         @drop="onDrop"
@@ -255,10 +345,14 @@ function formatDate(timestamp: number | string): string {
           style="display: none"
           @change="handleFileSelect"
         />
-        <span class="material-symbols-outlined drop-icon">cloud_upload</span>
-        <p v-if="isUploading" class="drop-text">正在上传 {{ uploadCount }}/{{ uploadTotal }}...</p>
-        <p v-else class="drop-text">拖拽文件到此处，或点击选择文件</p>
-        <p class="drop-hint">支持 PDF、TXT、Markdown、Word、CSV、JSON 等格式</p>
+        <div class="drop-content">
+          <span class="material-symbols-outlined drop-icon">{{ isUploading ? 'cloud_sync' : 'cloud_upload' }}</span>
+          <div class="drop-text">
+            <p v-if="isUploading" class="drop-title">正在上传 {{ uploadCount }}/{{ uploadTotal }}...</p>
+            <p v-else class="drop-title">拖拽文件到此处上传</p>
+            <p class="drop-subtitle">或点击选择文件 · 支持 PDF、TXT、Markdown、Word 等格式</p>
+          </div>
+        </div>
         <div v-if="isUploading" class="upload-progress-bar">
           <div class="upload-progress" :style="{ width: `${uploadTotal ? (uploadCount / uploadTotal * 100) : 0}%` }"></div>
         </div>
@@ -266,157 +360,264 @@ function formatDate(timestamp: number | string): string {
 
       <!-- Add Actions -->
       <div class="add-actions">
-        <button class="add-btn" @click="showUrlInput = !showUrlInput">
-          <span class="material-symbols-outlined">link</span>
-          添加网址
+        <button class="action-chip" @click="showUrlInput = !showUrlInput" :class="{ active: showUrlInput }">
+          <span class="material-symbols-outlined">language</span>
+          网址
         </button>
-        <button class="add-btn" @click="showNoteInput = !showNoteInput">
-          <span class="material-symbols-outlined">note_add</span>
-          添加笔记
+        <button class="action-chip" @click="showNoteInput = !showNoteInput" :class="{ active: showNoteInput }">
+          <span class="material-symbols-outlined">edit_note</span>
+          笔记
         </button>
       </div>
 
       <!-- URL Input -->
-      <div v-if="showUrlInput" class="input-form">
-        <input v-model="urlInput" type="url" placeholder="输入网址 https://..." @keyup.enter="addUrl" />
-        <div class="form-actions">
-          <button class="confirm-btn" @click="addUrl">添加</button>
-          <button class="cancel-btn" @click="showUrlInput = false">取消</button>
+      <Transition name="slide">
+        <div v-if="showUrlInput" class="input-card">
+          <div class="input-card-header">
+            <span class="material-symbols-outlined">language</span>
+            添加网页
+          </div>
+          <input v-model="urlInput" type="url" placeholder="https://example.com" @keyup.enter="addUrl" />
+          <div class="input-card-actions">
+            <button class="btn-secondary sm" @click="showUrlInput = false">取消</button>
+            <button class="btn-primary sm" @click="addUrl" :disabled="!urlInput.trim()">添加</button>
+          </div>
         </div>
-      </div>
+      </Transition>
 
       <!-- Note Input -->
-      <div v-if="showNoteInput" class="input-form">
-        <input v-model="noteTitle" type="text" placeholder="标题（可选）" />
-        <textarea v-model="noteContent" placeholder="输入笔记内容..." rows="4" />
-        <div class="form-actions">
-          <button class="confirm-btn" @click="addNote">添加</button>
-          <button class="cancel-btn" @click="showNoteInput = false">取消</button>
+      <Transition name="slide">
+        <div v-if="showNoteInput" class="input-card">
+          <div class="input-card-header">
+            <span class="material-symbols-outlined">edit_note</span>
+            添加笔记
+          </div>
+          <input v-model="noteTitle" type="text" placeholder="标题（可选）" />
+          <textarea v-model="noteContent" placeholder="输入笔记内容..." rows="4" />
+          <div class="input-card-actions">
+            <button class="btn-secondary sm" @click="showNoteInput = false">取消</button>
+            <button class="btn-primary sm" @click="addNote" :disabled="!noteContent.trim()">添加</button>
+          </div>
         </div>
+      </Transition>
+
+      <!-- Item Filters -->
+      <div v-if="allItems.length > 0" class="item-filters">
+        <button
+          v-for="f in [
+            { key: 'all', label: '全部', count: allItems.length },
+            { key: 'completed', label: '已完成', count: completedItems.length },
+            { key: 'processing', label: '处理中', count: processingItems.length },
+            { key: 'failed', label: '失败', count: failedItems.length },
+          ]"
+          :key="f.key"
+          class="filter-chip"
+          :class="{ active: itemFilter === f.key }"
+          @click="itemFilter = f.key as any"
+          v-show="f.count > 0 || f.key === 'all'"
+        >
+          {{ f.label }}
+          <span class="chip-count">{{ f.count }}</span>
+        </button>
       </div>
 
       <!-- Items List -->
       <div class="items-list">
-        <!-- Processing Items -->
-        <div v-if="processingItems.length > 0" class="items-section">
-          <h4>处理中</h4>
-          <div v-for="item in processingItems" :key="item.id" class="item processing">
-            <span class="material-symbols-outlined item-icon">{{ getItemIcon(item) }}</span>
-            <div class="item-info">
-              <span class="item-name">{{ item.filename || item.content }}</span>
-              <div class="item-meta">
-                <span v-if="item.fileSize">{{ formatSize(item.fileSize) }}</span>
-                <span class="status-text">{{ item.status === 'pending' ? '等待处理' : '处理中' }}</span>
+        <TransitionGroup name="item" tag="div">
+          <div
+            v-for="item in filteredItems"
+            :key="item.id"
+            class="item-card"
+            :class="item.status"
+          >
+            <div class="item-icon-wrap" :class="item.type">
+              <span class="material-symbols-outlined">{{ getItemIcon(item) }}</span>
+            </div>
+            <div class="item-body">
+              <div class="item-name">{{ item.filename || item.content }}</div>
+              <div class="item-tags">
+                <span class="item-tag type">{{ getItemTypeLabel(item) }}</span>
+                <span class="item-tag status" :class="item.status">
+                  {{ getStatusLabel(item.status) }}
+                </span>
+                <span v-if="item.fileSize" class="item-tag">{{ formatSize(item.fileSize) }}</span>
+                <span v-if="item.chunkCount" class="item-tag">{{ item.chunkCount }} 块</span>
+                <span class="item-tag date">{{ formatDate(item.createdAt) }}</span>
               </div>
-              <div class="progress-bar">
-                <div class="progress" :style="{ width: `${item.progress || 0}%` }"></div>
+              <div v-if="item.status === 'processing' || item.status === 'pending'" class="item-progress">
+                <div class="progress-bar">
+                  <div class="progress-fill" :style="{ width: `${item.progress || (item.status === 'pending' ? 0 : 30)}%` }"></div>
+                </div>
+              </div>
+              <div v-if="item.status === 'failed' && item.error" class="item-error">
+                <span class="material-symbols-outlined">error</span>
+                {{ item.error }}
               </div>
             </div>
-            <span class="material-symbols-outlined status-icon spinning">sync</span>
-          </div>
-        </div>
-
-        <!-- Completed Items -->
-        <div v-if="completedItems.length > 0" class="items-section">
-          <h4>已完成 ({{ completedItems.length }})</h4>
-          <div v-for="item in completedItems" :key="item.id" class="item">
-            <span class="material-symbols-outlined item-icon">{{ getItemIcon(item) }}</span>
-            <div class="item-info">
-              <span class="item-name">{{ item.filename || item.content }}</span>
-              <span class="item-meta">
-                <span v-if="item.fileSize">{{ formatSize(item.fileSize) }}</span>
-                <span v-if="item.chunkCount">{{ item.chunkCount }} 块</span>
-                <span>{{ formatDate(item.createdAt) }}</span>
-              </span>
+            <div class="item-actions">
+              <button v-if="item.status === 'failed'" class="icon-btn sm" @click="retryItem(item.id)" title="重试">
+                <span class="material-symbols-outlined">refresh</span>
+              </button>
+              <button class="icon-btn sm danger" @click="removeItem(item.id)" title="删除">
+                <span class="material-symbols-outlined">delete</span>
+              </button>
             </div>
-            <span class="material-symbols-outlined status-icon success">check_circle</span>
-            <button class="remove-btn" @click="removeItem(item.id)">
-              <span class="material-symbols-outlined">delete</span>
-            </button>
           </div>
-        </div>
-
-        <!-- Failed Items -->
-        <div v-if="failedItems.length > 0" class="items-section">
-          <h4>失败 ({{ failedItems.length }})</h4>
-          <div v-for="item in failedItems" :key="item.id" class="item failed">
-            <span class="material-symbols-outlined item-icon">{{ getItemIcon(item) }}</span>
-            <div class="item-info">
-              <span class="item-name">{{ item.filename || item.content }}</span>
-              <span class="item-error">{{ item.error || '处理失败' }}</span>
-            </div>
-            <button class="retry-btn" @click="retryItem(item.id)" title="重试">
-              <span class="material-symbols-outlined">refresh</span>
-            </button>
-            <button class="remove-btn" @click="removeItem(item.id)">
-              <span class="material-symbols-outlined">delete</span>
-            </button>
-          </div>
-        </div>
+        </TransitionGroup>
 
         <!-- Empty State -->
-        <div v-if="!base.items || base.items.length === 0" class="empty-items">
-          <span class="material-symbols-outlined">folder_open</span>
-          <p>暂无文档</p>
-          <p class="hint">拖拽文件到上方区域，或添加网址/笔记来构建知识库</p>
+        <div v-if="allItems.length === 0" class="empty-items">
+          <span class="material-symbols-outlined">note_stack</span>
+          <p class="empty-title">暂无文档</p>
+          <p class="empty-hint">拖拽文件到上方区域，或添加网址/笔记来构建知识库</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Search Test Tab -->
+    <div v-if="activeTab === 'search'" class="tab-content">
+      <div class="search-test">
+        <div class="search-input-wrap">
+          <span class="material-symbols-outlined">search</span>
+          <input
+            v-model="searchQuery"
+            type="text"
+            placeholder="输入查询内容测试检索效果..."
+            @keyup.enter="handleSearch"
+          />
+          <button class="btn-primary sm" @click="handleSearch" :disabled="!searchQuery.trim() || isSearching">
+            {{ isSearching ? '搜索中...' : '搜索' }}
+          </button>
+        </div>
+
+        <div v-if="isSearching" class="search-loading">
+          <span class="material-symbols-outlined spinning">progress_activity</span>
+          <span>正在检索...</span>
+        </div>
+
+        <div v-else-if="searchResults.length > 0" class="search-results">
+          <div class="results-header">
+            找到 {{ searchResults.length }} 条结果
+          </div>
+          <div v-for="(result, idx) in searchResults" :key="idx" class="result-card">
+            <div class="result-header">
+              <span class="result-rank">#{{ idx + 1 }}</span>
+              <span v-if="result.score" class="result-score">
+                相似度: {{ (result.score * 100).toFixed(1) }}%
+              </span>
+              <span v-if="result.source" class="result-source">{{ result.source }}</span>
+            </div>
+            <div class="result-content">{{ result.content || result.text }}</div>
+          </div>
+        </div>
+
+        <div v-else-if="searchQuery && !isSearching" class="search-empty">
+          <span class="material-symbols-outlined">search_off</span>
+          <p>未找到相关结果</p>
+          <p class="hint">尝试使用不同的关键词或调整检索设置</p>
+        </div>
+
+        <div v-else class="search-placeholder">
+          <span class="material-symbols-outlined">quiz</span>
+          <p>输入问题测试知识库检索效果</p>
+          <p class="hint">结果将按相似度排序，显示匹配的文档片段</p>
         </div>
       </div>
     </div>
 
     <!-- Settings Tab -->
-    <div v-if="activeTab === 'settings'" class="tab-content settings-content">
-      <div class="settings-section">
-        <h4>检索设置</h4>
-        <div class="setting-row">
-          <label>Top K</label>
-          <input
-            type="number"
-            :value="base.topK"
-            min="1"
-            max="20"
-            @change="emit('update', { topK: Number(($event.target as HTMLInputElement).value) })"
-          />
-          <span class="hint">返回最相关的文档数量</span>
+    <div v-if="activeTab === 'settings'" class="tab-content">
+      <div class="settings-content">
+        <div class="settings-section">
+          <div class="section-header">
+            <span class="material-symbols-outlined">manage_search</span>
+            <div>
+              <h4>检索设置</h4>
+              <p class="section-desc">控制知识库检索时的行为参数</p>
+            </div>
+          </div>
+          <div class="setting-item">
+            <div class="setting-label">
+              <label>Top K</label>
+              <span class="setting-hint">返回最相关的文档数量</span>
+            </div>
+            <div class="setting-control">
+              <input
+                type="range"
+                :value="base.topK"
+                min="1"
+                max="20"
+                step="1"
+                class="range-input"
+                @change="emit('update', { topK: Number(($event.target as HTMLInputElement).value) })"
+              />
+              <span class="range-value">{{ base.topK }}</span>
+            </div>
+          </div>
+          <div class="setting-item">
+            <div class="setting-label">
+              <label>相似度阈值</label>
+              <span class="setting-hint">最低相似度分数 (0-1)</span>
+            </div>
+            <div class="setting-control">
+              <input
+                type="range"
+                :value="base.threshold"
+                min="0"
+                max="1"
+                step="0.05"
+                class="range-input"
+                @change="emit('update', { threshold: Number(($event.target as HTMLInputElement).value) })"
+              />
+              <span class="range-value">{{ base.threshold }}</span>
+            </div>
+          </div>
         </div>
-        <div class="setting-row">
-          <label>相似度阈值</label>
-          <input
-            type="number"
-            :value="base.threshold"
-            min="0"
-            max="1"
-            step="0.1"
-            @change="emit('update', { threshold: Number(($event.target as HTMLInputElement).value) })"
-          />
-          <span class="hint">最低相似度分数 (0-1)</span>
-        </div>
-      </div>
 
-      <div class="settings-section">
-        <h4>分块设置</h4>
-        <div class="setting-row">
-          <label>块大小</label>
-          <input
-            type="number"
-            :value="base.chunkSize"
-            min="100"
-            max="4000"
-            step="100"
-            @change="emit('update', { chunkSize: Number(($event.target as HTMLInputElement).value) })"
-          />
-          <span class="hint">每个文本块的字符数</span>
-        </div>
-        <div class="setting-row">
-          <label>重叠大小</label>
-          <input
-            type="number"
-            :value="base.chunkOverlap"
-            min="0"
-            max="500"
-            step="50"
-            @change="emit('update', { chunkOverlap: Number(($event.target as HTMLInputElement).value) })"
-          />
-          <span class="hint">相邻块之间的重叠字符数</span>
+        <div class="settings-section">
+          <div class="section-header">
+            <span class="material-symbols-outlined">content_cut</span>
+            <div>
+              <h4>分块设置</h4>
+              <p class="section-desc">控制文档被切分成小块的方式</p>
+            </div>
+          </div>
+          <div class="setting-item">
+            <div class="setting-label">
+              <label>块大小</label>
+              <span class="setting-hint">每个文本块的字符数</span>
+            </div>
+            <div class="setting-control">
+              <input
+                type="range"
+                :value="base.chunkSize"
+                min="100"
+                max="4000"
+                step="100"
+                class="range-input"
+                @change="emit('update', { chunkSize: Number(($event.target as HTMLInputElement).value) })"
+              />
+              <span class="range-value">{{ base.chunkSize }}</span>
+            </div>
+          </div>
+          <div class="setting-item">
+            <div class="setting-label">
+              <label>重叠大小</label>
+              <span class="setting-hint">相邻块之间的重叠字符数</span>
+            </div>
+            <div class="setting-control">
+              <input
+                type="range"
+                :value="base.chunkOverlap"
+                min="0"
+                max="500"
+                step="10"
+                class="range-input"
+                @change="emit('update', { chunkOverlap: Number(($event.target as HTMLInputElement).value) })"
+              />
+              <span class="range-value">{{ base.chunkOverlap }}</span>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -425,58 +626,81 @@ function formatDate(timestamp: number | string): string {
 
 <style scoped>
 .knowledge-detail {
-  max-width: 900px;
+  max-width: 960px;
+  padding: 24px;
 }
 
 /* Header */
 .detail-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
   margin-bottom: 24px;
-  padding-bottom: 24px;
-  border-bottom: 1px solid var(--c-border);
+}
+
+.header-main {
+  margin-bottom: 16px;
+}
+
+.title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .header-info h2 {
-  font-size: 1.5rem;
-  font-weight: 600;
-  margin: 0 0 8px 0;
+  font-size: 1.4rem;
+  font-weight: 700;
+  margin: 0;
   color: var(--c-text-main);
+  line-height: 1.3;
 }
 
 .description {
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   color: var(--c-text-muted);
-  margin: 0 0 12px 0;
+  margin: 6px 0 0 0;
+  line-height: 1.5;
 }
 
-.edit-btn {
+.icon-btn {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
   background: transparent;
-  border: 1px solid var(--c-border);
-  border-radius: 6px;
+  border: none;
   color: var(--c-text-muted);
-  font-size: 0.8rem;
   cursor: pointer;
-  transition: all 0.2s ease;
+  border-radius: 6px;
+  transition: all 0.15s;
+  flex-shrink: 0;
 }
 
-.edit-btn:hover {
-  border-color: var(--c-primary);
+.icon-btn:hover {
+  background: var(--bg-main);
   color: var(--c-primary);
 }
 
-.edit-btn .material-symbols-outlined {
-  font-size: 16px;
+.icon-btn .material-symbols-outlined {
+  font-size: 18px;
 }
 
+.icon-btn.sm {
+  width: 28px;
+  height: 28px;
+}
+
+.icon-btn.sm .material-symbols-outlined {
+  font-size: 17px;
+}
+
+.icon-btn.danger:hover {
+  background: rgba(255, 62, 62, 0.1);
+  color: var(--c-alert);
+}
+
+/* Edit form */
 .header-edit {
-  flex: 1;
-  max-width: 400px;
+  max-width: 480px;
 }
 
 .name-input {
@@ -487,9 +711,12 @@ function formatDate(timestamp: number | string): string {
   border-radius: 8px;
   color: var(--c-text-main);
   font-size: 1.1rem;
-  font-weight: 500;
+  font-weight: 600;
   margin-bottom: 8px;
+  outline: none;
 }
+
+.name-input:focus { border-color: var(--c-primary); }
 
 .desc-input {
   width: 100%;
@@ -498,63 +725,73 @@ function formatDate(timestamp: number | string): string {
   border: 1px solid var(--c-border);
   border-radius: 8px;
   color: var(--c-text-main);
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   resize: none;
   margin-bottom: 12px;
+  outline: none;
+  font-family: inherit;
 }
+
+.desc-input:focus { border-color: var(--c-primary); }
 
 .edit-actions {
   display: flex;
   gap: 8px;
 }
 
-.cancel-btn, .save-btn {
-  padding: 8px 16px;
-  border-radius: 6px;
-  font-size: 0.85rem;
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-
-.cancel-btn {
-  background: transparent;
-  border: 1px solid var(--c-border);
-  color: var(--c-text-muted);
-}
-
-.save-btn {
-  background: var(--c-primary);
-  border: none;
-  color: var(--bg-main);
-}
-
-.header-stats {
+/* Stats */
+.stats-row {
   display: flex;
-  gap: 24px;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
-.stat { text-align: center; }
+.stat-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+  min-width: 110px;
+}
+
+.stat-icon {
+  font-size: 22px;
+  color: var(--c-primary);
+  opacity: 0.7;
+}
+
+.stat-content {
+  display: flex;
+  flex-direction: column;
+}
 
 .stat-value {
-  display: block;
-  font-size: 1.5rem;
-  font-weight: 600;
+  font-size: 1.1rem;
+  font-weight: 700;
   color: var(--c-text-main);
+  line-height: 1.2;
 }
 
 .stat-label {
-  font-size: 0.75rem;
+  font-size: 0.72rem;
   color: var(--c-text-muted);
 }
 
-.stat.processing .stat-value {
+.stat-card.processing .stat-icon {
+  color: var(--c-primary);
+}
+
+.stat-card.processing .stat-value {
   color: var(--c-primary);
 }
 
 /* Tabs */
 .tabs {
   display: flex;
-  gap: 4px;
+  gap: 2px;
   margin-bottom: 20px;
   border-bottom: 1px solid var(--c-border);
 }
@@ -562,16 +799,17 @@ function formatDate(timestamp: number | string): string {
 .tab {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 12px 20px;
+  gap: 7px;
+  padding: 11px 16px;
   background: transparent;
   border: none;
   border-bottom: 2px solid transparent;
   color: var(--c-text-muted);
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: all 0.15s ease;
   margin-bottom: -1px;
+  white-space: nowrap;
 }
 
 .tab:hover { color: var(--c-text-main); }
@@ -583,7 +821,51 @@ function formatDate(timestamp: number | string): string {
 
 .tab .material-symbols-outlined { font-size: 18px; }
 
+.tab-count {
+  font-size: 0.72rem;
+  background: var(--c-border);
+  padding: 1px 7px;
+  border-radius: 8px;
+  color: var(--c-text-muted);
+}
+
+.tab.active .tab-count {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
 .tab-content { min-height: 300px; }
+
+/* Buttons */
+.btn-primary {
+  padding: 8px 18px;
+  background: var(--c-primary);
+  border: none;
+  border-radius: 7px;
+  color: var(--bg-main);
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.btn-primary:hover { opacity: 0.9; }
+.btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-primary.sm { padding: 6px 14px; font-size: 0.82rem; }
+
+.btn-secondary {
+  padding: 8px 18px;
+  background: transparent;
+  border: 1px solid var(--c-border);
+  border-radius: 7px;
+  color: var(--c-text-muted);
+  font-size: 0.85rem;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.btn-secondary:hover { border-color: var(--c-text-muted); color: var(--c-text-main); }
+.btn-secondary.sm { padding: 6px 14px; font-size: 0.82rem; }
 
 /* Drop Zone */
 .drop-zone {
@@ -591,8 +873,8 @@ function formatDate(timestamp: number | string): string {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 32px 24px;
-  margin-bottom: 20px;
+  padding: 28px 24px;
+  margin-bottom: 16px;
   border: 2px dashed var(--c-border);
   border-radius: 12px;
   background: var(--bg-panel);
@@ -608,13 +890,19 @@ function formatDate(timestamp: number | string): string {
 .drop-zone.drag-over {
   border-color: var(--c-primary);
   background: var(--c-primary-dim);
-  transform: scale(1.01);
+  transform: scale(1.005);
+}
+
+.drop-content {
+  display: flex;
+  align-items: center;
+  gap: 16px;
 }
 
 .drop-icon {
-  font-size: 48px;
+  font-size: 36px;
   color: var(--c-text-muted);
-  margin-bottom: 12px;
+  transition: color 0.2s;
 }
 
 .drop-zone:hover .drop-icon,
@@ -623,178 +911,25 @@ function formatDate(timestamp: number | string): string {
 }
 
 .drop-text {
-  font-size: 0.95rem;
-  color: var(--c-text-main);
-  margin: 0 0 6px 0;
+  text-align: left;
 }
 
-.drop-hint {
-  font-size: 0.8rem;
+.drop-title {
+  font-size: 0.92rem;
+  color: var(--c-text-main);
+  margin: 0 0 4px 0;
+  font-weight: 500;
+}
+
+.drop-subtitle {
+  font-size: 0.78rem;
   color: var(--c-text-muted);
   margin: 0;
 }
 
-/* Add Actions */
-.add-actions {
-  display: flex;
-  gap: 12px;
-  margin-bottom: 20px;
-}
-
-.add-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 16px;
-  background: var(--bg-panel);
-  border: 1px solid var(--c-border);
-  border-radius: 8px;
-  color: var(--c-text-muted);
-  font-size: 0.85rem;
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-
-.add-btn:hover {
-  border-color: var(--c-primary);
-  color: var(--c-primary);
-  background: var(--c-primary-dim);
-}
-
-.add-btn .material-symbols-outlined { font-size: 20px; }
-
-/* Input Forms */
-.input-form {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-bottom: 20px;
-  padding: 16px;
-  background: var(--bg-panel);
-  border: 1px solid var(--c-border);
-  border-radius: 8px;
-}
-
-.input-form input,
-.input-form textarea {
-  width: 100%;
-  padding: 10px 14px;
-  background: var(--bg-main);
-  border: 1px solid var(--c-border);
-  border-radius: 8px;
-  color: var(--c-text-main);
-  font-size: 0.9rem;
-  font-family: inherit;
-}
-
-.input-form textarea {
-  resize: vertical;
-  min-height: 80px;
-}
-
-.input-form input:focus,
-.input-form textarea:focus {
-  outline: none;
-  border-color: var(--c-primary);
-}
-
-.form-actions {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
-}
-
-.confirm-btn {
-  padding: 8px 20px;
-  background: var(--c-primary);
-  border: none;
-  border-radius: 8px;
-  color: var(--bg-main);
-  font-size: 0.85rem;
-  cursor: pointer;
-}
-
-/* Items */
-.items-section { margin-bottom: 24px; }
-
-.items-section h4 {
-  font-size: 0.85rem;
-  font-weight: 500;
-  color: var(--c-text-muted);
-  margin: 0 0 12px 0;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-
-.item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 16px;
-  background: var(--bg-panel);
-  border: 1px solid var(--c-border);
-  border-radius: 8px;
-  margin-bottom: 8px;
-  transition: all 0.2s ease;
-}
-
-.item:hover { border-color: var(--c-primary-dim); }
-
-.item-icon {
-  font-size: 24px;
-  color: var(--c-primary);
-}
-
-.item-info {
-  flex: 1;
-  min-width: 0;
-}
-
-.item-name {
-  display: block;
-  font-size: 0.9rem;
-  color: var(--c-text-main);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.item-meta {
-  display: flex;
-  gap: 12px;
-  font-size: 0.75rem;
-  color: var(--c-text-muted);
-  margin-top: 4px;
-}
-
-.status-text {
-  color: var(--c-primary);
-}
-
-.item-error {
-  display: block;
-  font-size: 0.75rem;
-  color: var(--c-alert);
-  margin-top: 4px;
-}
-
-.progress-bar {
-  height: 4px;
-  background: var(--c-border);
-  border-radius: 2px;
-  margin-top: 8px;
-  overflow: hidden;
-}
-
-.progress {
-  height: 100%;
-  background: var(--c-primary);
-  transition: width 0.3s ease;
-}
-
 .upload-progress-bar {
-  width: 80%;
-  height: 4px;
+  width: 100%;
+  height: 3px;
   background: var(--c-border);
   border-radius: 2px;
   margin-top: 12px;
@@ -807,43 +942,300 @@ function formatDate(timestamp: number | string): string {
   transition: width 0.3s ease;
 }
 
-.status-icon { font-size: 20px; }
-.status-icon.success { color: var(--c-success, #10b981); }
-.status-icon.error { color: var(--c-alert); }
+/* Add Actions */
+.add-actions {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 16px;
+}
 
-.remove-btn, .retry-btn {
-  width: 32px;
-  height: 32px;
+.action-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  background: transparent;
+  border: 1px solid var(--c-border);
+  border-radius: 20px;
+  color: var(--c-text-muted);
+  font-size: 0.82rem;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.action-chip:hover,
+.action-chip.active {
+  border-color: var(--c-primary);
+  color: var(--c-primary);
+  background: var(--c-primary-dim);
+}
+
+.action-chip .material-symbols-outlined { font-size: 17px; }
+
+/* Slide transition */
+.slide-enter-active,
+.slide-leave-active {
+  transition: all 0.2s ease;
+}
+.slide-enter-from,
+.slide-leave-to {
+  opacity: 0;
+  max-height: 0;
+  margin-bottom: 0;
+}
+
+/* Input Cards */
+.input-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 16px;
+  padding: 16px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+}
+
+.input-card-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85rem;
+  font-weight: 500;
+  color: var(--c-text-main);
+}
+
+.input-card-header .material-symbols-outlined {
+  font-size: 18px;
+  color: var(--c-primary);
+}
+
+.input-card input,
+.input-card textarea {
+  width: 100%;
+  padding: 10px 14px;
+  background: var(--bg-main);
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+  color: var(--c-text-main);
+  font-size: 0.88rem;
+  font-family: inherit;
+  outline: none;
+}
+
+.input-card textarea {
+  resize: vertical;
+  min-height: 80px;
+}
+
+.input-card input:focus,
+.input-card textarea:focus {
+  border-color: var(--c-primary);
+}
+
+.input-card-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+/* Item Filters */
+.item-filters {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.filter-chip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  background: transparent;
+  border: 1px solid var(--c-border);
+  border-radius: 16px;
+  color: var(--c-text-muted);
+  font-size: 0.78rem;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.filter-chip:hover {
+  border-color: var(--c-text-muted);
+}
+
+.filter-chip.active {
+  background: var(--c-primary-dim);
+  border-color: var(--c-primary);
+  color: var(--c-primary);
+}
+
+.chip-count {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Item transition */
+.item-enter-active,
+.item-leave-active {
+  transition: all 0.2s ease;
+}
+.item-enter-from {
+  opacity: 0;
+  transform: translateY(-8px);
+}
+.item-leave-to {
+  opacity: 0;
+  transform: translateX(20px);
+}
+
+/* Item Cards */
+.item-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+  margin-bottom: 8px;
+  transition: all 0.15s;
+}
+
+.item-card:hover {
+  border-color: var(--c-primary-dim);
+}
+
+.item-card.failed {
+  border-color: rgba(255, 62, 62, 0.2);
+}
+
+.item-icon-wrap {
+  width: 36px;
+  height: 36px;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: transparent;
-  border: none;
+  border-radius: 8px;
+  flex-shrink: 0;
+  background: var(--c-primary-dim);
+}
+
+.item-icon-wrap .material-symbols-outlined {
+  font-size: 20px;
+  color: var(--c-primary);
+}
+
+.item-icon-wrap.url {
+  background: rgba(59, 130, 246, 0.1);
+}
+.item-icon-wrap.url .material-symbols-outlined {
+  color: #3b82f6;
+}
+
+.item-icon-wrap.note {
+  background: rgba(234, 179, 8, 0.1);
+}
+.item-icon-wrap.note .material-symbols-outlined {
+  color: #eab308;
+}
+
+.item-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.item-name {
+  font-size: 0.88rem;
+  font-weight: 500;
+  color: var(--c-text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.3;
+}
+
+.item-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.item-tag {
+  font-size: 0.7rem;
+  padding: 1px 8px;
+  border-radius: 4px;
+  background: var(--bg-main);
   color: var(--c-text-muted);
-  cursor: pointer;
-  border-radius: 6px;
-  opacity: 0;
-  transition: all 0.2s ease;
 }
 
-.item:hover .remove-btn,
-.item:hover .retry-btn {
-  opacity: 1;
-}
-
-.remove-btn:hover {
-  background: rgba(255, 62, 62, 0.1);
-  color: var(--c-alert);
-}
-
-.retry-btn:hover {
+.item-tag.type {
   background: var(--c-primary-dim);
   color: var(--c-primary);
 }
 
-.remove-btn .material-symbols-outlined,
-.retry-btn .material-symbols-outlined {
-  font-size: 18px;
+.item-tag.status.completed {
+  background: rgba(16, 185, 129, 0.1);
+  color: var(--c-success, #10b981);
+}
+
+.item-tag.status.processing,
+.item-tag.status.pending {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
+.item-tag.status.failed {
+  background: rgba(255, 62, 62, 0.1);
+  color: var(--c-alert);
+}
+
+.item-progress {
+  margin-top: 8px;
+}
+
+.progress-bar {
+  height: 3px;
+  background: var(--c-border);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--c-primary);
+  transition: width 0.3s ease;
+  border-radius: 2px;
+}
+
+.item-error {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.75rem;
+  color: var(--c-alert);
+  margin-top: 6px;
+}
+
+.item-error .material-symbols-outlined {
+  font-size: 14px;
+}
+
+.item-actions {
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.15s;
+  flex-shrink: 0;
+  margin-top: 4px;
+}
+
+.item-card:hover .item-actions {
+  opacity: 1;
+}
+
+.item-card.failed .item-actions {
+  opacity: 1;
 }
 
 .empty-items {
@@ -857,54 +1249,255 @@ function formatDate(timestamp: number | string): string {
 
 .empty-items .material-symbols-outlined {
   font-size: 48px;
-  opacity: 0.3;
+  opacity: 0.25;
   margin-bottom: 12px;
 }
 
-.empty-items p { margin: 0; font-size: 0.9rem; }
-.empty-items .hint { font-size: 0.8rem; margin-top: 8px; }
+.empty-title { margin: 0; font-size: 0.95rem; color: var(--c-text-main); }
+.empty-hint { font-size: 0.82rem; margin-top: 6px; }
 
-/* Settings */
-.settings-content { max-width: 500px; }
-
-.settings-section { margin-bottom: 32px; }
-
-.settings-section h4 {
-  font-size: 0.9rem;
-  font-weight: 600;
-  color: var(--c-text-main);
-  margin: 0 0 16px 0;
+/* Search Test */
+.search-test {
+  max-width: 700px;
 }
 
-.setting-row {
+.search-input-wrap {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
-  margin-bottom: 16px;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+  margin-bottom: 20px;
 }
 
-.setting-row label {
-  width: 100px;
-  font-size: 0.85rem;
+.search-input-wrap:focus-within {
+  border-color: var(--c-primary);
+}
+
+.search-input-wrap .material-symbols-outlined {
+  font-size: 20px;
   color: var(--c-text-muted);
 }
 
-.setting-row input {
-  width: 120px;
-  padding: 8px 12px;
-  background: var(--bg-main);
-  border: 1px solid var(--c-border);
-  border-radius: 6px;
+.search-input-wrap input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
   color: var(--c-text-main);
   font-size: 0.9rem;
 }
 
-.setting-row .hint {
-  width: 100%;
+.search-input-wrap input::placeholder {
+  color: var(--c-text-muted);
+}
+
+.search-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 40px;
+  color: var(--c-text-muted);
+  font-size: 0.9rem;
+}
+
+.results-header {
+  font-size: 0.82rem;
+  color: var(--c-text-muted);
+  margin-bottom: 12px;
+}
+
+.result-card {
+  padding: 14px 16px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+  margin-bottom: 10px;
+}
+
+.result-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.result-rank {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--c-primary);
+}
+
+.result-score {
+  font-size: 0.75rem;
+  padding: 2px 8px;
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+  border-radius: 4px;
+}
+
+.result-source {
   font-size: 0.75rem;
   color: var(--c-text-muted);
-  margin-left: 112px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.result-content {
+  font-size: 0.85rem;
+  color: var(--c-text-main);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  max-height: 120px;
+  overflow: hidden;
+}
+
+.search-empty,
+.search-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 48px 24px;
+  text-align: center;
+  color: var(--c-text-muted);
+}
+
+.search-empty .material-symbols-outlined,
+.search-placeholder .material-symbols-outlined {
+  font-size: 48px;
+  opacity: 0.25;
+  margin-bottom: 12px;
+}
+
+.search-empty p,
+.search-placeholder p {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--c-text-main);
+}
+
+.search-empty .hint,
+.search-placeholder .hint {
+  font-size: 0.82rem;
+  color: var(--c-text-muted);
+  margin-top: 6px;
+}
+
+/* Settings */
+.settings-content {
+  max-width: 560px;
+}
+
+.settings-section {
+  margin-bottom: 28px;
+  padding: 20px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 12px;
+}
+
+.section-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 20px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--c-border);
+}
+
+.section-header > .material-symbols-outlined {
+  font-size: 22px;
+  color: var(--c-primary);
+  margin-top: 2px;
+}
+
+.section-header h4 {
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--c-text-main);
+  margin: 0;
+}
+
+.section-desc {
+  font-size: 0.78rem;
+  color: var(--c-text-muted);
+  margin: 4px 0 0 0;
+}
+
+.setting-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 20px;
+  margin-bottom: 18px;
+}
+
+.setting-item:last-child {
+  margin-bottom: 0;
+}
+
+.setting-label {
+  flex-shrink: 0;
+  min-width: 100px;
+}
+
+.setting-label label {
+  display: block;
+  font-size: 0.88rem;
+  font-weight: 500;
+  color: var(--c-text-main);
+}
+
+.setting-hint {
+  display: block;
+  font-size: 0.72rem;
+  color: var(--c-text-muted);
+  margin-top: 2px;
+}
+
+.setting-control {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  max-width: 280px;
+}
+
+.range-input {
+  flex: 1;
+  height: 4px;
+  -webkit-appearance: none;
+  appearance: none;
+  background: var(--c-border);
+  border-radius: 2px;
+  outline: none;
+}
+
+.range-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  background: var(--c-primary);
+  border-radius: 50%;
+  cursor: pointer;
+  transition: transform 0.15s;
+}
+
+.range-input::-webkit-slider-thumb:hover {
+  transform: scale(1.2);
+}
+
+.range-value {
+  min-width: 40px;
+  text-align: center;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--c-text-main);
+  font-variant-numeric: tabular-nums;
 }
 
 .spinning {

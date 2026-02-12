@@ -520,9 +520,10 @@ class KnowledgeBaseService:
 
             self.db.update_knowledge_item(item_id, {'progress': 0.5})
 
-            # Step 3: Embedding
+            # Step 3: Embedding (在线程池中执行，避免阻塞 event loop)
             texts_to_embed = [c['text'] for c in chunks]
-            embeddings = self.embedding.embed_batch(texts_to_embed)
+            loop = asyncio.get_event_loop()
+            embeddings = await loop.run_in_executor(None, self.embedding.embed_batch, texts_to_embed)
             self.db.update_knowledge_item(item_id, {'progress': 0.8})
 
             # Step 4: 存储 chunks

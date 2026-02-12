@@ -26,6 +26,9 @@ class DatabaseService:
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
 
+            # 启用 WAL 模式（允许并发读写）
+            cursor.execute("PRAGMA journal_mode=WAL")
+
             # 论文表
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS papers (
