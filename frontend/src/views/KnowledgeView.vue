@@ -35,7 +35,14 @@ function selectBase(baseId: string) {
 }
 
 // Create new knowledge base
-async function handleCreateBase(data: { name: string; description?: string }) {
+async function handleCreateBase(data: {
+  name: string
+  description?: string
+  chunkSize?: number
+  chunkOverlap?: number
+  topK?: number
+  threshold?: number
+}) {
   const base = await knowledgeStore.createBase(data)
   selectedBaseId.value = base.id
   showAddModal.value = false

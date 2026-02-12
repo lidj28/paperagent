@@ -58,6 +58,8 @@ class AddNoteRequest(BaseModel):
 class SearchRequest(BaseModel):
     """搜索请求"""
     query: str = Field(..., min_length=1, description="搜索查询")
+    base_id: Optional[str] = Field(default=None, description="知识库 ID（单个）")
+    base_ids: Optional[list[str]] = Field(default=None, description="知识库 ID 列表（多个）")
     top_k: Optional[int] = Field(default=None, ge=1, le=50, description="返回数量")
     threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="相似度阈值")
 

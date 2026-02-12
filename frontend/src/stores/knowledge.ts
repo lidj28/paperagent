@@ -1,264 +1,70 @@
 /**
- * Enhanced Knowledge Base Store
- * RAG knowledge base management with backend integration
- * Aligned with Cherry-Studio's knowledge architecture
+ * Knowledge Base Store
+ * 使用真实后端 API（/api/kb）
  */
 import { defineStore } from 'pinia'
-import { ref, computed, shallowRef } from 'vue'
+import { ref, computed } from 'vue'
 import type {
   KnowledgeBase,
   KnowledgeItem,
   ProcessingStatus,
-  RAGResult,
-  RAGSearchRequest,
   RAGSearchResponse,
-  KnowledgeBackend,
-  ProcessingJob,
-  RerankStrategy,
-  EmbeddingModel,
+  RAGSearchRequest,
 } from '@/types/knowledge'
-import { DEFAULT_KNOWLEDGE_CONFIG } from '@/types/knowledge'
+import * as kbApi from '@/api/knowledgeBase'
+import type { KBBaseResponse, KBItemResponse } from '@/api/knowledgeBase'
 
-const STORAGE_KEY = 'paperagent_knowledge_bases'
-const EMBEDDING_MODELS_KEY = 'paperagent_embedding_models'
+// ==================== Helpers ====================
 
-// ==================== Mock Backend (for development) ====================
-
-class MockKnowledgeBackend implements KnowledgeBackend {
-  async createBase(data: Partial<KnowledgeBase>): Promise<KnowledgeBase> {
-    const now = new Date().toISOString()
-    return {
-      id: crypto.randomUUID(),
-      name: data.name || 'New Knowledge Base',
-      description: data.description,
-      embeddingModelId: data.embeddingModelId || '',
-      embeddingProviderId: data.embeddingProviderId || '',
-      chunkSize: data.chunkSize || DEFAULT_KNOWLEDGE_CONFIG.chunkSize,
-      chunkOverlap: data.chunkOverlap || DEFAULT_KNOWLEDGE_CONFIG.chunkOverlap,
-      topK: data.topK || DEFAULT_KNOWLEDGE_CONFIG.topK,
-      threshold: data.threshold || DEFAULT_KNOWLEDGE_CONFIG.threshold,
-      items: [],
-      documentCount: 0,
-      createdAt: now,
-      updatedAt: now,
-    }
-  }
-
-  async updateBase(_baseId: string, _data: Partial<KnowledgeBase>): Promise<void> {
-    // Mock implementation
-  }
-
-  async deleteBase(_baseId: string): Promise<void> {
-    // Mock implementation
-  }
-
-  async listBases(): Promise<KnowledgeBase[]> {
-    return []
-  }
-
-  async getBase(_baseId: string): Promise<KnowledgeBase | null> {
-    return null
-  }
-
-  async addDocument(_baseId: string, file: File): Promise<KnowledgeItem> {
-    const now = Date.now()
-    return {
-      id: crypto.randomUUID(),
-      baseId: _baseId,
-      type: 'file',
-      content: file.name,
-      filename: file.name,
-      fileSize: file.size,
-      mimeType: file.type,
-      status: 'pending',
-      createdAt: now,
-      updatedAt: now,
-    }
-  }
-
-  async addUrl(_baseId: string, url: string): Promise<KnowledgeItem> {
-    const now = Date.now()
-    return {
-      id: crypto.randomUUID(),
-      baseId: _baseId,
-      type: 'url',
-      content: url,
-      status: 'pending',
-      createdAt: now,
-      updatedAt: now,
-    }
-  }
-
-  async removeDocument(_baseId: string, _itemId: string): Promise<void> {
-    // Mock implementation
-  }
-
-  async getDocumentStatus(_baseId: string, _itemId: string): Promise<ProcessingStatus> {
-    return 'pending'
-  }
-
-  async search(_request: RAGSearchRequest): Promise<RAGSearchResponse> {
-    return {
-      results: [],
-      totalMatches: 0,
-      searchTime: 0,
-    }
-  }
-
-  async embed(request: { texts: string[]; model: string }): Promise<{
-    embeddings: number[][]
-    model: string
-    usage: { totalTokens: number }
-  }> {
-    // Return random embeddings for mock
-    return {
-      embeddings: request.texts.map(() => Array(1536).fill(0).map(() => Math.random())),
-      model: request.model,
-      usage: { totalTokens: request.texts.length * 10 },
-    }
+/** 把后端 snake_case 响应转换为前端 KnowledgeBase 类型 */
+function mapBase(b: KBBaseResponse, items?: KBItemResponse[]): KnowledgeBase {
+  return {
+    id: b.id,
+    name: b.name,
+    description: b.description,
+    embeddingModelId: '',
+    embeddingProviderId: '',
+    chunkSize: b.chunk_size,
+    chunkOverlap: b.chunk_overlap,
+    topK: b.top_k,
+    threshold: b.threshold,
+    items: items ? items.map(mapItem) : [],
+    documentCount: b.document_count,
+    createdAt: b.created_at,
+    updatedAt: b.updated_at,
   }
 }
 
-// ==================== Real Backend (HTTP API) ====================
-
-class HttpKnowledgeBackend implements KnowledgeBackend {
-  constructor(private baseUrl: string) {}
-
-  private async request<T>(
-    endpoint: string,
-    options: RequestInit = {}
-  ): Promise<T> {
-    const response = await fetch(`${this.baseUrl}${endpoint}`, {
-      headers: {
-        'Content-Type': 'application/json',
-        ...options.headers,
-      },
-      ...options,
-    })
-
-    if (!response.ok) {
-      throw new Error(`API error: ${response.status}`)
-    }
-
-    return response.json()
-  }
-
-  async createBase(data: Partial<KnowledgeBase>): Promise<KnowledgeBase> {
-    return this.request('/knowledge/bases', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    })
-  }
-
-  async updateBase(baseId: string, data: Partial<KnowledgeBase>): Promise<void> {
-    await this.request(`/knowledge/bases/${baseId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    })
-  }
-
-  async deleteBase(baseId: string): Promise<void> {
-    await this.request(`/knowledge/bases/${baseId}`, {
-      method: 'DELETE',
-    })
-  }
-
-  async listBases(): Promise<KnowledgeBase[]> {
-    return this.request('/knowledge/bases')
-  }
-
-  async getBase(baseId: string): Promise<KnowledgeBase | null> {
-    try {
-      return await this.request(`/knowledge/bases/${baseId}`)
-    } catch {
-      return null
-    }
-  }
-
-  async addDocument(baseId: string, file: File): Promise<KnowledgeItem> {
-    const formData = new FormData()
-    formData.append('file', file)
-
-    const response = await fetch(
-      `${this.baseUrl}/knowledge/bases/${baseId}/documents`,
-      {
-        method: 'POST',
-        body: formData,
-      }
-    )
-
-    if (!response.ok) {
-      throw new Error(`Upload failed: ${response.status}`)
-    }
-
-    return response.json()
-  }
-
-  async addUrl(baseId: string, url: string): Promise<KnowledgeItem> {
-    return this.request(`/knowledge/bases/${baseId}/urls`, {
-      method: 'POST',
-      body: JSON.stringify({ url }),
-    })
-  }
-
-  async removeDocument(baseId: string, itemId: string): Promise<void> {
-    await this.request(`/knowledge/bases/${baseId}/documents/${itemId}`, {
-      method: 'DELETE',
-    })
-  }
-
-  async getDocumentStatus(
-    baseId: string,
-    itemId: string
-  ): Promise<ProcessingStatus> {
-    const result = await this.request<{ status: ProcessingStatus }>(
-      `/knowledge/bases/${baseId}/documents/${itemId}/status`
-    )
-    return result.status
-  }
-
-  async search(request: RAGSearchRequest): Promise<RAGSearchResponse> {
-    return this.request('/knowledge/search', {
-      method: 'POST',
-      body: JSON.stringify(request),
-    })
-  }
-
-  async embed(request: { texts: string[]; model: string }): Promise<{
-    embeddings: number[][]
-    model: string
-    usage: { totalTokens: number }
-  }> {
-    return this.request('/knowledge/embed', {
-      method: 'POST',
-      body: JSON.stringify(request),
-    })
+function mapItem(i: KBItemResponse): KnowledgeItem {
+  return {
+    id: i.id,
+    baseId: i.base_id,
+    type: (i.type as KnowledgeItem['type']) || 'file',
+    content: i.content || i.filename || '',
+    filename: i.filename,
+    fileSize: i.file_size,
+    mimeType: i.mime_type,
+    status: (i.status as ProcessingStatus) || 'pending',
+    progress: i.progress,
+    error: i.error,
+    chunkCount: i.chunk_count,
+    retryCount: i.retry_count,
+    createdAt: new Date(i.created_at).getTime(),
+    updatedAt: new Date(i.updated_at).getTime(),
   }
 }
 
-// ==================== Store Definition ====================
+// ==================== Store ====================
 
 export const useKnowledgeStore = defineStore('knowledge', () => {
-  // ==================== State ====================
   const bases = ref<Map<string, KnowledgeBase>>(new Map())
   const activeBaseId = ref<string | null>(null)
   const isProcessing = ref(false)
-  const processingJobs = ref<Map<string, ProcessingJob>>(new Map())
-  const embeddingModels = ref<EmbeddingModel[]>([])
+  const isLoading = ref(false)
+  const error = ref<string | null>(null)
 
-  // Backend instance
-  const backend = shallowRef<KnowledgeBackend>(new MockKnowledgeBackend())
-
-  // Configuration
-  const config = ref({
-    defaultRerank: 'none' as RerankStrategy,
-    defaultCandidateCount: 20,
-    backendUrl: '',
-    useBackend: false,
-  })
-
-  // Event listeners
-  const eventListeners = new Map<string, Set<(data: any) => void>>()
+  // Polling timers for processing items
+  const pollingTimers = ref<Map<string, ReturnType<typeof setInterval>>>(new Map())
 
   // ==================== Getters ====================
 
@@ -269,493 +75,267 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
     return bases.value.get(activeBaseId.value) || null
   })
 
-  const totalDocuments = computed(() => {
-    return allBases.value.reduce((sum, base) => sum + base.documentCount, 0)
-  })
-
-  const activeJobs = computed(() =>
-    Array.from(processingJobs.value.values()).filter(
-      (j) => j.status === 'processing'
-    )
+  const totalDocuments = computed(() =>
+    allBases.value.reduce((sum, base) => sum + base.documentCount, 0)
   )
 
-  // ==================== Backend Configuration ====================
+  const activeJobs = computed(() => {
+    const jobs: KnowledgeItem[] = []
+    for (const base of bases.value.values()) {
+      jobs.push(...base.items.filter(i => i.status === 'processing' || i.status === 'pending'))
+    }
+    return jobs
+  })
 
-  function setBackend(url: string): void {
-    config.value.backendUrl = url
-    config.value.useBackend = true
-    backend.value = new HttpKnowledgeBackend(url)
-    emit('backend:changed', { url })
-  }
-
-  function useMockBackend(): void {
-    config.value.useBackend = false
-    backend.value = new MockKnowledgeBackend()
-    emit('backend:changed', { mock: true })
-  }
-
-  // ==================== Knowledge Base Operations ====================
+  // ==================== Actions ====================
 
   function getBase(baseId: string): KnowledgeBase | undefined {
     return bases.value.get(baseId)
-  }
-
-  async function createBase(data: Partial<KnowledgeBase>): Promise<KnowledgeBase> {
-    let base: KnowledgeBase
-
-    if (config.value.useBackend) {
-      base = await backend.value.createBase(data)
-    } else {
-      const now = new Date().toISOString()
-      base = {
-        id: crypto.randomUUID(),
-        name: data.name || 'New Knowledge Base',
-        description: data.description,
-        embeddingModelId: data.embeddingModelId || '',
-        embeddingProviderId: data.embeddingProviderId || '',
-        chunkSize: data.chunkSize || DEFAULT_KNOWLEDGE_CONFIG.chunkSize,
-        chunkOverlap: data.chunkOverlap || DEFAULT_KNOWLEDGE_CONFIG.chunkOverlap,
-        topK: data.topK || DEFAULT_KNOWLEDGE_CONFIG.topK,
-        threshold: data.threshold || DEFAULT_KNOWLEDGE_CONFIG.threshold,
-        items: [],
-        documentCount: 0,
-        createdAt: now,
-        updatedAt: now,
-      }
-    }
-
-    bases.value.set(base.id, base)
-    persist()
-    emit('base:created', base)
-    return base
-  }
-
-  async function updateBase(
-    baseId: string,
-    updates: Partial<KnowledgeBase>
-  ): Promise<void> {
-    if (config.value.useBackend) {
-      await backend.value.updateBase(baseId, updates)
-    }
-
-    const base = bases.value.get(baseId)
-    if (base) {
-      Object.assign(base, updates, { updatedAt: new Date().toISOString() })
-      persist()
-      emit('base:updated', { baseId, updates })
-    }
-  }
-
-  async function deleteBase(baseId: string): Promise<void> {
-    if (config.value.useBackend) {
-      await backend.value.deleteBase(baseId)
-    }
-
-    bases.value.delete(baseId)
-    if (activeBaseId.value === baseId) {
-      activeBaseId.value = null
-    }
-    persist()
-    emit('base:deleted', baseId)
   }
 
   function setActiveBase(baseId: string | null): void {
     activeBaseId.value = baseId
   }
 
+  /** 从后端加载所有知识库列表 */
+  async function fetchBases(): Promise<void> {
+    isLoading.value = true
+    error.value = null
+    try {
+      const res = await kbApi.listBases()
+      const newMap = new Map<string, KnowledgeBase>()
+      for (const b of res.bases) {
+        // 保留已有的 items（避免列表接口没返回 items 时丢失）
+        const existing = bases.value.get(b.id)
+        newMap.set(b.id, mapBase(b, existing ? undefined : []))
+        if (existing) {
+          newMap.get(b.id)!.items = existing.items
+        }
+      }
+      bases.value = newMap
+    } catch (e: any) {
+      error.value = e.message || '加载知识库失败'
+      console.error('[KB Store] fetchBases error:', e)
+    } finally {
+      isLoading.value = false
+    }
+  }
+
+  /** 从后端获取单个知识库详情（含 items） */
+  async function fetchBaseDetail(baseId: string): Promise<KnowledgeBase | null> {
+    try {
+      const res = await kbApi.getBase(baseId)
+      const base = mapBase(res.base, res.items)
+      bases.value.set(baseId, base)
+
+      // 如果有处理中的条目，开始轮询
+      const hasProcessing = base.items.some(i => i.status === 'processing' || i.status === 'pending')
+      if (hasProcessing) {
+        startPolling(baseId)
+      }
+
+      return base
+    } catch (e: any) {
+      console.error('[KB Store] fetchBaseDetail error:', e)
+      return null
+    }
+  }
+
+  async function createBase(data: Partial<KnowledgeBase>): Promise<KnowledgeBase> {
+    const res = await kbApi.createBase({
+      name: data.name || '新知识库',
+      description: data.description,
+      chunk_size: data.chunkSize,
+      chunk_overlap: data.chunkOverlap,
+      top_k: data.topK,
+      threshold: data.threshold,
+    })
+    const base = mapBase(res.base)
+    bases.value.set(base.id, base)
+    return base
+  }
+
+  async function updateBase(baseId: string, updates: Partial<KnowledgeBase>): Promise<void> {
+    await kbApi.updateBase(baseId, {
+      name: updates.name,
+      description: updates.description,
+      chunk_size: updates.chunkSize,
+      chunk_overlap: updates.chunkOverlap,
+      top_k: updates.topK,
+      threshold: updates.threshold,
+    })
+    // 更新本地状态
+    const base = bases.value.get(baseId)
+    if (base) {
+      Object.assign(base, updates, { updatedAt: new Date().toISOString() })
+    }
+  }
+
+  async function deleteBase(baseId: string): Promise<void> {
+    await kbApi.deleteBase(baseId)
+    stopPolling(baseId)
+    bases.value.delete(baseId)
+    if (activeBaseId.value === baseId) {
+      activeBaseId.value = null
+    }
+  }
+
   // ==================== Item Operations ====================
 
-  async function addDocument(
-    baseId: string,
-    file: File
-  ): Promise<KnowledgeItem> {
+  async function addDocument(baseId: string, file: File): Promise<KnowledgeItem> {
+    const res = await kbApi.uploadDocument(baseId, file)
+    const item = mapItem(res.item)
     const base = bases.value.get(baseId)
-    if (!base) throw new Error('Knowledge base not found')
-
-    let item: KnowledgeItem
-
-    if (config.value.useBackend) {
-      item = await backend.value.addDocument(baseId, file)
-    } else {
-      const now = Date.now()
-      item = {
-        id: crypto.randomUUID(),
-        baseId,
-        type: 'file',
-        content: file.name,
-        filename: file.name,
-        fileSize: file.size,
-        mimeType: file.type,
-        status: 'pending',
-        createdAt: now,
-        updatedAt: now,
-      }
+    if (base) {
+      base.items.push(item)
+      base.documentCount++
+      base.updatedAt = new Date().toISOString()
     }
-
-    base.items.push(item)
-    base.documentCount++
-    base.updatedAt = new Date().toISOString()
-    persist()
-
-    // Start processing job
-    startProcessingJob(baseId, item.id)
-
-    emit('item:added', { baseId, item })
+    // 开始轮询状态
+    startPolling(baseId)
     return item
   }
 
   async function addUrl(baseId: string, url: string): Promise<KnowledgeItem> {
+    const res = await kbApi.addUrl(baseId, url)
+    const item = mapItem(res.item)
     const base = bases.value.get(baseId)
-    if (!base) throw new Error('Knowledge base not found')
-
-    let item: KnowledgeItem
-
-    if (config.value.useBackend) {
-      item = await backend.value.addUrl(baseId, url)
-    } else {
-      const now = Date.now()
-      item = {
-        id: crypto.randomUUID(),
-        baseId,
-        type: 'url',
-        content: url,
-        status: 'pending',
-        createdAt: now,
-        updatedAt: now,
-      }
+    if (base) {
+      base.items.push(item)
+      base.documentCount++
+      base.updatedAt = new Date().toISOString()
     }
-
-    base.items.push(item)
-    base.documentCount++
-    base.updatedAt = new Date().toISOString()
-    persist()
-
-    startProcessingJob(baseId, item.id)
-
-    emit('item:added', { baseId, item })
+    startPolling(baseId)
     return item
   }
 
-  function addNote(baseId: string, content: string): KnowledgeItem {
+  async function addNote(baseId: string, content: string, title?: string): Promise<KnowledgeItem> {
+    const res = await kbApi.addNote(baseId, content, title)
+    const item = mapItem(res.item)
     const base = bases.value.get(baseId)
-    if (!base) throw new Error('Knowledge base not found')
-
-    const now = Date.now()
-    const item: KnowledgeItem = {
-      id: crypto.randomUUID(),
-      baseId,
-      type: 'note',
-      content,
-      status: 'completed',
-      createdAt: now,
-      updatedAt: now,
+    if (base) {
+      base.items.push(item)
+      base.documentCount++
+      base.updatedAt = new Date().toISOString()
     }
-
-    base.items.push(item)
-    base.documentCount++
-    base.updatedAt = new Date().toISOString()
-    persist()
-
-    emit('item:added', { baseId, item })
     return item
   }
 
   async function removeItem(baseId: string, itemId: string): Promise<void> {
-    if (config.value.useBackend) {
-      await backend.value.removeDocument(baseId, itemId)
-    }
-
+    await kbApi.deleteItem(baseId, itemId)
     const base = bases.value.get(baseId)
-    if (!base) return
-
-    const index = base.items.findIndex((i) => i.id === itemId)
-    if (index !== -1) {
-      base.items.splice(index, 1)
-      base.documentCount = Math.max(0, base.documentCount - 1)
-      base.updatedAt = new Date().toISOString()
-      persist()
-      emit('item:removed', { baseId, itemId })
+    if (base) {
+      const idx = base.items.findIndex(i => i.id === itemId)
+      if (idx !== -1) {
+        base.items.splice(idx, 1)
+        base.documentCount = Math.max(0, base.documentCount - 1)
+        base.updatedAt = new Date().toISOString()
+      }
     }
   }
 
-  function setItemStatus(
-    baseId: string,
-    itemId: string,
-    status: ProcessingStatus,
-    progress?: number,
-    error?: string
-  ): void {
+  async function retryItem(baseId: string, itemId: string): Promise<void> {
+    await kbApi.retryItem(baseId, itemId)
     const base = bases.value.get(baseId)
-    if (!base) return
-
-    const item = base.items.find((i) => i.id === itemId)
-    if (item) {
-      item.status = status
-      if (progress !== undefined) item.progress = progress
-      if (error !== undefined) item.error = error
-      item.updatedAt = Date.now()
-      emit('item:status:changed', { baseId, itemId, status })
+    if (base) {
+      const item = base.items.find(i => i.id === itemId)
+      if (item) {
+        item.status = 'pending'
+        item.progress = 0
+        item.error = undefined
+      }
     }
+    startPolling(baseId)
   }
 
-  // ==================== Processing Jobs ====================
+  // ==================== Polling ====================
 
-  function startProcessingJob(baseId: string, itemId: string): void {
-    const jobId = `${baseId}:${itemId}`
-    const job: ProcessingJob = {
-      id: jobId,
-      baseId,
-      itemId,
-      status: 'processing',
-      progress: 0,
-      currentStep: 'Starting...',
-      startedAt: Date.now(),
-    }
-
-    processingJobs.value.set(jobId, job)
+  function startPolling(baseId: string) {
+    if (pollingTimers.value.has(baseId)) return
     isProcessing.value = true
 
-    setItemStatus(baseId, itemId, 'processing')
-    emit('job:started', job)
-
-    // Mock processing simulation (would be replaced with real processing)
-    simulateProcessing(job)
-  }
-
-  function updateJob(
-    jobId: string,
-    updates: Partial<ProcessingJob>
-  ): void {
-    const job = processingJobs.value.get(jobId)
-    if (job) {
-      Object.assign(job, updates)
-      emit('job:progress', job)
-    }
-  }
-
-  function completeJob(jobId: string, success: boolean, error?: string): void {
-    const job = processingJobs.value.get(jobId)
-    if (job) {
-      job.status = success ? 'completed' : 'failed'
-      job.completedAt = Date.now()
-      if (error) job.error = error
-
-      setItemStatus(
-        job.baseId,
-        job.itemId,
-        success ? 'completed' : 'failed',
-        100,
-        error
-      )
-
-      emit('job:completed', job)
-
-      // Update processing flag
-      const hasActiveJobs = Array.from(processingJobs.value.values()).some(
-        (j) => j.status === 'processing'
-      )
-      isProcessing.value = hasActiveJobs
-    }
-  }
-
-  async function simulateProcessing(job: ProcessingJob): Promise<void> {
-    const steps = [
-      'Reading file...',
-      'Extracting text...',
-      'Chunking content...',
-      'Generating embeddings...',
-      'Storing vectors...',
-    ]
-
-    for (let i = 0; i < steps.length; i++) {
-      await new Promise((r) => setTimeout(r, 500))
-      updateJob(job.id, {
-        progress: ((i + 1) / steps.length) * 100,
-        currentStep: steps[i],
-      })
-    }
-
-    completeJob(job.id, true)
-  }
-
-  // ==================== Search Operations ====================
-
-  async function search(request: RAGSearchRequest): Promise<RAGSearchResponse> {
-    if (config.value.useBackend) {
-      return backend.value.search(request)
-    }
-
-    // Local search implementation (mock)
-    const results: RAGResult[] = []
-    const startTime = Date.now()
-
-    for (const baseId of request.baseIds) {
-      const base = bases.value.get(baseId)
-      if (!base) continue
-
-      // Simple keyword search in items
-      for (const item of base.items) {
-        if (item.status !== 'completed') continue
-
-        const content = item.content.toLowerCase()
-        const query = request.query.toLowerCase()
-
-        if (content.includes(query)) {
-          results.push({
-            content: item.content,
-            score: 0.8,
-            itemId: item.id,
-            source: item.filename || item.content.slice(0, 50),
-          })
+    const timer = setInterval(async () => {
+      try {
+        const res = await kbApi.listItems(baseId)
+        const base = bases.value.get(baseId)
+        if (!base) {
+          stopPolling(baseId)
+          return
         }
+
+        // 更新 items
+        base.items = res.items.map(mapItem)
+        base.documentCount = res.total
+
+        // 检查是否还有处理中的
+        const hasProcessing = base.items.some(i => i.status === 'processing' || i.status === 'pending')
+        if (!hasProcessing) {
+          stopPolling(baseId)
+        }
+      } catch (e) {
+        console.error('[KB Store] polling error:', e)
       }
+    }, 3000)
+
+    pollingTimers.value.set(baseId, timer)
+  }
+
+  function stopPolling(baseId: string) {
+    const timer = pollingTimers.value.get(baseId)
+    if (timer) {
+      clearInterval(timer)
+      pollingTimers.value.delete(baseId)
     }
-
-    // Apply threshold
-    const threshold = request.threshold ?? DEFAULT_KNOWLEDGE_CONFIG.threshold
-    const filtered = results.filter((r) => r.score >= threshold)
-
-    // Apply topK
-    const topK = request.topK ?? DEFAULT_KNOWLEDGE_CONFIG.topK
-    const limited = filtered.slice(0, topK)
-
-    // Apply reranking if configured
-    let rerankTime: number | undefined
-    if (request.rerank && request.rerank !== 'none') {
-      const rerankStart = Date.now()
-      // Mock reranking - would call real reranker
-      limited.forEach((r, i) => {
-        r.rerankScore = r.score * (1 - i * 0.05)
-      })
-      limited.sort((a, b) => (b.rerankScore || 0) - (a.rerankScore || 0))
-      rerankTime = Date.now() - rerankStart
+    // 更新全局 processing 状态
+    if (pollingTimers.value.size === 0) {
+      isProcessing.value = false
     }
+  }
 
+  // ==================== Search ====================
+
+  async function searchKB(request: RAGSearchRequest): Promise<RAGSearchResponse> {
+    const res = await kbApi.search(
+      request.query,
+      request.baseIds,
+      request.topK,
+      request.threshold,
+    )
     return {
-      results: limited,
-      totalMatches: filtered.length,
-      searchTime: Date.now() - startTime,
-      rerankTime,
+      results: res.results.map(r => ({
+        content: r.content,
+        score: r.score,
+        itemId: r.item_id,
+        source: r.source,
+        page: r.page,
+        chunkIndex: r.chunk_index,
+        metadata: r.metadata,
+      })),
+      totalMatches: res.total,
+      searchTime: 0,
     }
   }
 
-  // ==================== Batch Operations ====================
+  // ==================== Query Helpers ====================
 
-  async function addFiles(
-    baseId: string,
-    files: File[]
-  ): Promise<KnowledgeItem[]> {
-    const items: KnowledgeItem[] = []
-
-    for (const file of files) {
-      const item = await addDocument(baseId, file)
-      items.push(item)
-    }
-
-    return items
-  }
-
-  // ==================== Query Operations ====================
-
-  function getItemsByStatus(
-    baseId: string,
-    status: ProcessingStatus
-  ): KnowledgeItem[] {
+  function getItemsByStatus(baseId: string, status: ProcessingStatus): KnowledgeItem[] {
     const base = bases.value.get(baseId)
     if (!base) return []
-    return base.items.filter((i) => i.status === status)
+    return base.items.filter(i => i.status === status)
   }
 
-  function getPendingItems(): KnowledgeItem[] {
-    const pending: KnowledgeItem[] = []
-    for (const base of bases.value.values()) {
-      pending.push(...base.items.filter((i) => i.status === 'pending'))
-    }
-    return pending
-  }
+  // ==================== Init ====================
 
-  function getProcessingItems(): KnowledgeItem[] {
-    const processing: KnowledgeItem[] = []
-    for (const base of bases.value.values()) {
-      processing.push(...base.items.filter((i) => i.status === 'processing'))
-    }
-    return processing
-  }
-
-  // ==================== Embedding Models ====================
-
-  function setEmbeddingModels(models: EmbeddingModel[]): void {
-    embeddingModels.value = models
-    try {
-      localStorage.setItem(EMBEDDING_MODELS_KEY, JSON.stringify(models))
-    } catch (e) {
-      console.error('Failed to persist embedding models:', e)
-    }
-  }
-
-  function loadEmbeddingModels(): void {
-    try {
-      const data = localStorage.getItem(EMBEDDING_MODELS_KEY)
-      if (data) {
-        embeddingModels.value = JSON.parse(data)
-      }
-    } catch (e) {
-      console.error('Failed to load embedding models:', e)
-    }
-  }
-
-  // ==================== Event System ====================
-
-  function on(event: string, handler: (data: any) => void): () => void {
-    if (!eventListeners.has(event)) {
-      eventListeners.set(event, new Set())
-    }
-    eventListeners.get(event)!.add(handler)
-
-    return () => {
-      eventListeners.get(event)?.delete(handler)
-    }
-  }
-
-  function emit(event: string, data: any): void {
-    eventListeners.get(event)?.forEach((handler) => handler(data))
-  }
-
-  // ==================== Persistence ====================
-
-  function persist(): void {
-    try {
-      const data = Array.from(bases.value.values())
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
-    } catch (e) {
-      console.error('Failed to persist knowledge bases:', e)
-    }
-  }
-
-  function load(): void {
-    try {
-      const data = localStorage.getItem(STORAGE_KEY)
-      if (data) {
-        const parsed: KnowledgeBase[] = JSON.parse(data)
-        bases.value = new Map(parsed.map((b) => [b.id, b]))
-      }
-      loadEmbeddingModels()
-    } catch (e) {
-      console.error('Failed to load knowledge bases:', e)
-    }
-  }
-
-  // Initialize
-  load()
+  // 自动加载
+  fetchBases()
 
   return {
     // State
     bases,
     activeBaseId,
     isProcessing,
-    processingJobs,
-    embeddingModels,
-    config,
+    isLoading,
+    error,
 
     // Getters
     allBases,
@@ -763,48 +343,26 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
     totalDocuments,
     activeJobs,
 
-    // Backend configuration
-    setBackend,
-    useMockBackend,
-
-    // Knowledge base operations
+    // Actions
     getBase,
+    setActiveBase,
+    fetchBases,
+    fetchBaseDetail,
     createBase,
     updateBase,
     deleteBase,
-    setActiveBase,
 
     // Item operations
     addDocument,
     addUrl,
     addNote,
     removeItem,
-    setItemStatus,
+    retryItem,
 
-    // Processing jobs
-    startProcessingJob,
-    updateJob,
-    completeJob,
+    // Search
+    search: searchKB,
 
-    // Search operations
-    search,
-
-    // Batch operations
-    addFiles,
-
-    // Query operations
+    // Query helpers
     getItemsByStatus,
-    getPendingItems,
-    getProcessingItems,
-
-    // Embedding models
-    setEmbeddingModels,
-
-    // Event system
-    on,
-
-    // Persistence
-    persist,
-    load,
   }
 })

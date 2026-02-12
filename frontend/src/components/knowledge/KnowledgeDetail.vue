@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
  * Knowledge Base Detail Component
- * Detailed view and management of a knowledge base
+ * 详情视图：拖拽上传、条目管理、URL/笔记添加
  */
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import type { KnowledgeBase, KnowledgeItem } from '@/types/knowledge'
 
@@ -22,69 +22,123 @@ const isEditing = ref(false)
 const editName = ref('')
 const editDescription = ref('')
 const fileInputRef = ref<HTMLInputElement | null>(null)
+
+// URL form
 const urlInput = ref('')
 const showUrlInput = ref(false)
 
+// Note form
+const showNoteInput = ref(false)
+const noteTitle = ref('')
+const noteContent = ref('')
+
+// Drag & drop
+const isDragOver = ref(false)
+
 // Items by status
 const completedItems = computed(() => props.base.items?.filter(i => i.status === 'completed') || [])
-const processingItems = computed(() => props.base.items?.filter(i => i.status === 'processing') || [])
+const processingItems = computed(() => props.base.items?.filter(i => i.status === 'processing' || i.status === 'pending') || [])
 const failedItems = computed(() => props.base.items?.filter(i => i.status === 'failed') || [])
 
-// Start editing
+// Load detail when base changes
+watch(() => props.base.id, (id) => {
+  if (id) knowledgeStore.fetchBaseDetail(id)
+}, { immediate: true })
+
+// Editing
 function startEditing() {
   editName.value = props.base.name
   editDescription.value = props.base.description || ''
   isEditing.value = true
 }
 
-// Save editing
 function saveEditing() {
-  emit('update', {
-    name: editName.value,
-    description: editDescription.value,
-  })
+  emit('update', { name: editName.value, description: editDescription.value })
   isEditing.value = false
 }
 
-// Cancel editing
 function cancelEditing() {
   isEditing.value = false
 }
 
-// Trigger file input
+// File upload
 function triggerFileInput() {
   fileInputRef.value?.click()
 }
 
-// Handle file selection
 async function handleFileSelect(event: Event) {
   const input = event.target as HTMLInputElement
   if (!input.files?.length) return
-
-  for (const file of input.files) {
-    await knowledgeStore.addDocument(props.base.id, file)
-  }
-
+  await uploadFiles(Array.from(input.files))
   input.value = ''
 }
 
-// Add URL
-async function addUrl() {
-  if (!urlInput.value.trim()) return
-
-  await knowledgeStore.addUrl(props.base.id, urlInput.value.trim())
-  urlInput.value = ''
-  showUrlInput.value = false
+async function uploadFiles(files: File[]) {
+  for (const file of files) {
+    try {
+      await knowledgeStore.addDocument(props.base.id, file)
+    } catch (e: any) {
+      console.error('Upload failed:', e)
+    }
+  }
 }
 
-// Remove item
+// Drag & drop
+function onDragOver(e: DragEvent) {
+  e.preventDefault()
+  isDragOver.value = true
+}
+
+function onDragLeave() {
+  isDragOver.value = false
+}
+
+async function onDrop(e: DragEvent) {
+  e.preventDefault()
+  isDragOver.value = false
+  const files = e.dataTransfer?.files
+  if (files?.length) {
+    await uploadFiles(Array.from(files))
+  }
+}
+
+// URL
+async function addUrl() {
+  if (!urlInput.value.trim()) return
+  try {
+    await knowledgeStore.addUrl(props.base.id, urlInput.value.trim())
+    urlInput.value = ''
+    showUrlInput.value = false
+  } catch (e: any) {
+    console.error('Add URL failed:', e)
+  }
+}
+
+// Note
+async function addNote() {
+  if (!noteContent.value.trim()) return
+  try {
+    await knowledgeStore.addNote(props.base.id, noteContent.value.trim(), noteTitle.value.trim() || undefined)
+    noteTitle.value = ''
+    noteContent.value = ''
+    showNoteInput.value = false
+  } catch (e: any) {
+    console.error('Add note failed:', e)
+  }
+}
+
+// Item actions
 async function removeItem(itemId: string) {
-  if (confirm('确定要删除这个文档吗？')) {
+  if (confirm('确定要删除这个条目吗？')) {
     await knowledgeStore.removeItem(props.base.id, itemId)
   }
 }
 
-// Get item icon
+async function retryItem(itemId: string) {
+  await knowledgeStore.retryItem(props.base.id, itemId)
+}
+
+// Helpers
 function getItemIcon(item: KnowledgeItem): string {
   switch (item.type) {
     case 'file': return 'description'
@@ -94,7 +148,6 @@ function getItemIcon(item: KnowledgeItem): string {
   }
 }
 
-// Format file size
 function formatSize(bytes?: number): string {
   if (!bytes) return ''
   if (bytes < 1024) return `${bytes} B`
@@ -102,7 +155,6 @@ function formatSize(bytes?: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-// Format date
 function formatDate(timestamp: number | string): string {
   const date = new Date(timestamp)
   return date.toLocaleDateString('zh-CN', {
@@ -127,18 +179,8 @@ function formatDate(timestamp: number | string): string {
         </button>
       </div>
       <div v-else class="header-edit">
-        <input
-          v-model="editName"
-          type="text"
-          class="name-input"
-          placeholder="知识库名称"
-        />
-        <textarea
-          v-model="editDescription"
-          class="desc-input"
-          placeholder="描述（可选）"
-          rows="2"
-        />
+        <input v-model="editName" type="text" class="name-input" placeholder="知识库名称" />
+        <textarea v-model="editDescription" class="desc-input" placeholder="描述（可选）" rows="2" />
         <div class="edit-actions">
           <button class="cancel-btn" @click="cancelEditing">取消</button>
           <button class="save-btn" @click="saveEditing">保存</button>
@@ -163,19 +205,11 @@ function formatDate(timestamp: number | string): string {
 
     <!-- Tabs -->
     <div class="tabs">
-      <button
-        class="tab"
-        :class="{ active: activeTab === 'documents' }"
-        @click="activeTab = 'documents'"
-      >
+      <button class="tab" :class="{ active: activeTab === 'documents' }" @click="activeTab = 'documents'">
         <span class="material-symbols-outlined">description</span>
         文档
       </button>
-      <button
-        class="tab"
-        :class="{ active: activeTab === 'settings' }"
-        @click="activeTab = 'settings'"
-      >
+      <button class="tab" :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'">
         <span class="material-symbols-outlined">settings</span>
         设置
       </button>
@@ -183,36 +217,57 @@ function formatDate(timestamp: number | string): string {
 
     <!-- Documents Tab -->
     <div v-if="activeTab === 'documents'" class="tab-content">
-      <!-- Add Actions -->
-      <div class="add-actions">
+      <!-- Drag & Drop Upload Zone -->
+      <div
+        class="drop-zone"
+        :class="{ 'drag-over': isDragOver }"
+        @dragover="onDragOver"
+        @dragleave="onDragLeave"
+        @drop="onDrop"
+        @click="triggerFileInput"
+      >
         <input
           ref="fileInputRef"
           type="file"
           multiple
-          accept=".pdf,.txt,.md,.doc,.docx,.csv,.json"
+          accept=".pdf,.txt,.md,.doc,.docx,.csv,.json,.yaml,.yml,.py,.js,.ts,.html,.htm"
           style="display: none"
           @change="handleFileSelect"
         />
-        <button class="add-btn" @click="triggerFileInput">
-          <span class="material-symbols-outlined">upload_file</span>
-          上传文件
-        </button>
+        <span class="material-symbols-outlined drop-icon">cloud_upload</span>
+        <p class="drop-text">拖拽文件到此处，或点击选择文件</p>
+        <p class="drop-hint">支持 PDF、TXT、Markdown、Word、CSV、JSON 等格式</p>
+      </div>
+
+      <!-- Add Actions -->
+      <div class="add-actions">
         <button class="add-btn" @click="showUrlInput = !showUrlInput">
           <span class="material-symbols-outlined">link</span>
           添加网址
         </button>
+        <button class="add-btn" @click="showNoteInput = !showNoteInput">
+          <span class="material-symbols-outlined">note_add</span>
+          添加笔记
+        </button>
       </div>
 
       <!-- URL Input -->
-      <div v-if="showUrlInput" class="url-input-row">
-        <input
-          v-model="urlInput"
-          type="url"
-          placeholder="输入网址..."
-          @keyup.enter="addUrl"
-        />
-        <button class="confirm-btn" @click="addUrl">添加</button>
-        <button class="cancel-btn" @click="showUrlInput = false">取消</button>
+      <div v-if="showUrlInput" class="input-form">
+        <input v-model="urlInput" type="url" placeholder="输入网址 https://..." @keyup.enter="addUrl" />
+        <div class="form-actions">
+          <button class="confirm-btn" @click="addUrl">添加</button>
+          <button class="cancel-btn" @click="showUrlInput = false">取消</button>
+        </div>
+      </div>
+
+      <!-- Note Input -->
+      <div v-if="showNoteInput" class="input-form">
+        <input v-model="noteTitle" type="text" placeholder="标题（可选）" />
+        <textarea v-model="noteContent" placeholder="输入笔记内容..." rows="4" />
+        <div class="form-actions">
+          <button class="confirm-btn" @click="addNote">添加</button>
+          <button class="cancel-btn" @click="showNoteInput = false">取消</button>
+        </div>
       </div>
 
       <!-- Items List -->
@@ -220,14 +275,14 @@ function formatDate(timestamp: number | string): string {
         <!-- Processing Items -->
         <div v-if="processingItems.length > 0" class="items-section">
           <h4>处理中</h4>
-          <div
-            v-for="item in processingItems"
-            :key="item.id"
-            class="item processing"
-          >
+          <div v-for="item in processingItems" :key="item.id" class="item processing">
             <span class="material-symbols-outlined item-icon">{{ getItemIcon(item) }}</span>
             <div class="item-info">
               <span class="item-name">{{ item.filename || item.content }}</span>
+              <div class="item-meta">
+                <span v-if="item.fileSize">{{ formatSize(item.fileSize) }}</span>
+                <span class="status-text">{{ item.status === 'pending' ? '等待处理' : '处理中' }}</span>
+              </div>
               <div class="progress-bar">
                 <div class="progress" :style="{ width: `${item.progress || 0}%` }"></div>
               </div>
@@ -238,17 +293,14 @@ function formatDate(timestamp: number | string): string {
 
         <!-- Completed Items -->
         <div v-if="completedItems.length > 0" class="items-section">
-          <h4>已完成</h4>
-          <div
-            v-for="item in completedItems"
-            :key="item.id"
-            class="item"
-          >
+          <h4>已完成 ({{ completedItems.length }})</h4>
+          <div v-for="item in completedItems" :key="item.id" class="item">
             <span class="material-symbols-outlined item-icon">{{ getItemIcon(item) }}</span>
             <div class="item-info">
               <span class="item-name">{{ item.filename || item.content }}</span>
               <span class="item-meta">
                 <span v-if="item.fileSize">{{ formatSize(item.fileSize) }}</span>
+                <span v-if="item.chunkCount">{{ item.chunkCount }} 块</span>
                 <span>{{ formatDate(item.createdAt) }}</span>
               </span>
             </div>
@@ -261,18 +313,16 @@ function formatDate(timestamp: number | string): string {
 
         <!-- Failed Items -->
         <div v-if="failedItems.length > 0" class="items-section">
-          <h4>失败</h4>
-          <div
-            v-for="item in failedItems"
-            :key="item.id"
-            class="item failed"
-          >
+          <h4>失败 ({{ failedItems.length }})</h4>
+          <div v-for="item in failedItems" :key="item.id" class="item failed">
             <span class="material-symbols-outlined item-icon">{{ getItemIcon(item) }}</span>
             <div class="item-info">
               <span class="item-name">{{ item.filename || item.content }}</span>
               <span class="item-error">{{ item.error || '处理失败' }}</span>
             </div>
-            <span class="material-symbols-outlined status-icon error">error</span>
+            <button class="retry-btn" @click="retryItem(item.id)" title="重试">
+              <span class="material-symbols-outlined">refresh</span>
+            </button>
             <button class="remove-btn" @click="removeItem(item.id)">
               <span class="material-symbols-outlined">delete</span>
             </button>
@@ -280,10 +330,10 @@ function formatDate(timestamp: number | string): string {
         </div>
 
         <!-- Empty State -->
-        <div v-if="base.items?.length === 0" class="empty-items">
+        <div v-if="!base.items || base.items.length === 0" class="empty-items">
           <span class="material-symbols-outlined">folder_open</span>
           <p>暂无文档</p>
-          <p class="hint">上传文件或添加网址来构建知识库</p>
+          <p class="hint">拖拽文件到上方区域，或添加网址/笔记来构建知识库</p>
         </div>
       </div>
     </div>
@@ -399,7 +449,6 @@ function formatDate(timestamp: number | string): string {
   font-size: 16px;
 }
 
-/* Header Edit */
 .header-edit {
   flex: 1;
   max-width: 400px;
@@ -434,8 +483,7 @@ function formatDate(timestamp: number | string): string {
   gap: 8px;
 }
 
-.cancel-btn,
-.save-btn {
+.cancel-btn, .save-btn {
   padding: 8px 16px;
   border-radius: 6px;
   font-size: 0.85rem;
@@ -455,15 +503,12 @@ function formatDate(timestamp: number | string): string {
   color: var(--bg-main);
 }
 
-/* Header Stats */
 .header-stats {
   display: flex;
   gap: 24px;
 }
 
-.stat {
-  text-align: center;
-}
+.stat { text-align: center; }
 
 .stat-value {
   display: block;
@@ -504,22 +549,64 @@ function formatDate(timestamp: number | string): string {
   margin-bottom: -1px;
 }
 
-.tab:hover {
-  color: var(--c-text-main);
-}
+.tab:hover { color: var(--c-text-main); }
 
 .tab.active {
   color: var(--c-primary);
   border-bottom-color: var(--c-primary);
 }
 
-.tab .material-symbols-outlined {
-  font-size: 18px;
+.tab .material-symbols-outlined { font-size: 18px; }
+
+.tab-content { min-height: 300px; }
+
+/* Drop Zone */
+.drop-zone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 24px;
+  margin-bottom: 20px;
+  border: 2px dashed var(--c-border);
+  border-radius: 12px;
+  background: var(--bg-panel);
+  cursor: pointer;
+  transition: all 0.2s ease;
 }
 
-/* Tab Content */
-.tab-content {
-  min-height: 300px;
+.drop-zone:hover {
+  border-color: var(--c-primary);
+  background: var(--c-primary-dim);
+}
+
+.drop-zone.drag-over {
+  border-color: var(--c-primary);
+  background: var(--c-primary-dim);
+  transform: scale(1.01);
+}
+
+.drop-icon {
+  font-size: 48px;
+  color: var(--c-text-muted);
+  margin-bottom: 12px;
+}
+
+.drop-zone:hover .drop-icon,
+.drop-zone.drag-over .drop-icon {
+  color: var(--c-primary);
+}
+
+.drop-text {
+  font-size: 0.95rem;
+  color: var(--c-text-main);
+  margin: 0 0 6px 0;
+}
+
+.drop-hint {
+  font-size: 0.8rem;
+  color: var(--c-text-muted);
+  margin: 0;
 }
 
 /* Add Actions */
@@ -535,7 +622,7 @@ function formatDate(timestamp: number | string): string {
   gap: 8px;
   padding: 10px 16px;
   background: var(--bg-panel);
-  border: 1px dashed var(--c-border);
+  border: 1px solid var(--c-border);
   border-radius: 8px;
   color: var(--c-text-muted);
   font-size: 0.85rem;
@@ -549,29 +636,51 @@ function formatDate(timestamp: number | string): string {
   background: var(--c-primary-dim);
 }
 
-.add-btn .material-symbols-outlined {
-  font-size: 20px;
-}
+.add-btn .material-symbols-outlined { font-size: 20px; }
 
-/* URL Input */
-.url-input-row {
+/* Input Forms */
+.input-form {
   display: flex;
+  flex-direction: column;
   gap: 8px;
   margin-bottom: 20px;
+  padding: 16px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
 }
 
-.url-input-row input {
-  flex: 1;
+.input-form input,
+.input-form textarea {
+  width: 100%;
   padding: 10px 14px;
   background: var(--bg-main);
   border: 1px solid var(--c-border);
   border-radius: 8px;
   color: var(--c-text-main);
   font-size: 0.9rem;
+  font-family: inherit;
+}
+
+.input-form textarea {
+  resize: vertical;
+  min-height: 80px;
+}
+
+.input-form input:focus,
+.input-form textarea:focus {
+  outline: none;
+  border-color: var(--c-primary);
+}
+
+.form-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
 }
 
 .confirm-btn {
-  padding: 10px 20px;
+  padding: 8px 20px;
   background: var(--c-primary);
   border: none;
   border-radius: 8px;
@@ -580,10 +689,8 @@ function formatDate(timestamp: number | string): string {
   cursor: pointer;
 }
 
-/* Items List */
-.items-section {
-  margin-bottom: 24px;
-}
+/* Items */
+.items-section { margin-bottom: 24px; }
 
 .items-section h4 {
   font-size: 0.85rem;
@@ -606,9 +713,7 @@ function formatDate(timestamp: number | string): string {
   transition: all 0.2s ease;
 }
 
-.item:hover {
-  border-color: var(--c-primary-dim);
-}
+.item:hover { border-color: var(--c-primary-dim); }
 
 .item-icon {
   font-size: 24px;
@@ -637,6 +742,10 @@ function formatDate(timestamp: number | string): string {
   margin-top: 4px;
 }
 
+.status-text {
+  color: var(--c-primary);
+}
+
 .item-error {
   display: block;
   font-size: 0.75rem;
@@ -658,19 +767,11 @@ function formatDate(timestamp: number | string): string {
   transition: width 0.3s ease;
 }
 
-.status-icon {
-  font-size: 20px;
-}
+.status-icon { font-size: 20px; }
+.status-icon.success { color: var(--c-success, #10b981); }
+.status-icon.error { color: var(--c-alert); }
 
-.status-icon.success {
-  color: var(--c-success, #10b981);
-}
-
-.status-icon.error {
-  color: var(--c-alert);
-}
-
-.remove-btn {
+.remove-btn, .retry-btn {
   width: 32px;
   height: 32px;
   display: flex;
@@ -685,7 +786,8 @@ function formatDate(timestamp: number | string): string {
   transition: all 0.2s ease;
 }
 
-.item:hover .remove-btn {
+.item:hover .remove-btn,
+.item:hover .retry-btn {
   opacity: 1;
 }
 
@@ -694,11 +796,16 @@ function formatDate(timestamp: number | string): string {
   color: var(--c-alert);
 }
 
-.remove-btn .material-symbols-outlined {
+.retry-btn:hover {
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
+.remove-btn .material-symbols-outlined,
+.retry-btn .material-symbols-outlined {
   font-size: 18px;
 }
 
-/* Empty Items */
 .empty-items {
   display: flex;
   flex-direction: column;
@@ -714,24 +821,13 @@ function formatDate(timestamp: number | string): string {
   margin-bottom: 12px;
 }
 
-.empty-items p {
-  margin: 0;
-  font-size: 0.9rem;
-}
-
-.empty-items .hint {
-  font-size: 0.8rem;
-  margin-top: 8px;
-}
+.empty-items p { margin: 0; font-size: 0.9rem; }
+.empty-items .hint { font-size: 0.8rem; margin-top: 8px; }
 
 /* Settings */
-.settings-content {
-  max-width: 500px;
-}
+.settings-content { max-width: 500px; }
 
-.settings-section {
-  margin-bottom: 32px;
-}
+.settings-section { margin-bottom: 32px; }
 
 .settings-section h4 {
   font-size: 0.9rem;
