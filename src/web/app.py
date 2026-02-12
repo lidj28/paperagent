@@ -33,7 +33,7 @@ from src.web.routes import scheduler as scheduler_routes
 from src.web.routes import observability as observability_routes
 from src.web.routes import lectures as lectures_routes
 from src.web.routes import tools as tools_routes
-from src.web.routes import knowledge as knowledge_routes
+from src.web.routes import knowledge_base as knowledge_base_routes
 from src.web.routes import skills as skills_routes
 from src.web.routes import llm as llm_routes
 from src.web.routes import llm_providers as llm_providers_routes
@@ -79,7 +79,7 @@ app.include_router(scheduler_routes.router)
 app.include_router(observability_routes.router)
 app.include_router(lectures_routes.router)
 app.include_router(tools_routes.router)
-app.include_router(knowledge_routes.router)
+app.include_router(knowledge_base_routes.router)
 app.include_router(skills_routes.router)
 app.include_router(llm_routes.router)
 app.include_router(llm_providers_routes.router)

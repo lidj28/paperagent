@@ -1,6 +1,5 @@
 """Services package"""
 from src.services.llm import LLMService, ModelTier
-from src.services.knowledge import KnowledgeBase, get_knowledge_base, PaperKnowledge
 from src.services.memory_v2 import MemorySystem, get_memory_system, MemorySystemV2, get_memory_system_v2
 from src.services.quality_gate import (
     QualityGateService,
@@ -105,10 +104,6 @@ __all__ = [
     # LLM
     "LLMService",
     "ModelTier",
-    # Knowledge
-    "KnowledgeBase",
-    "get_knowledge_base",
-    "PaperKnowledge",
     # Memory (统一使用 v2)
     "MemorySystem",
     "get_memory_system",

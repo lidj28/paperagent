@@ -637,6 +637,73 @@ class DatabaseService:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_memory_facts_assistant ON memory_facts(assistant_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_memory_facts_category ON memory_facts(category)")
 
+            # ==================== 知识库相关表 ====================
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_bases (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    embedding_model_id TEXT DEFAULT '',
+                    embedding_provider_id TEXT DEFAULT '',
+                    dimensions INTEGER DEFAULT 384,
+                    chunk_size INTEGER DEFAULT 500,
+                    chunk_overlap INTEGER DEFAULT 50,
+                    top_k INTEGER DEFAULT 5,
+                    threshold REAL DEFAULT 0.5,
+                    rerank_strategy TEXT DEFAULT 'none',
+                    document_count INTEGER DEFAULT 0,
+                    total_chunks INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_items (
+                    id TEXT PRIMARY KEY,
+                    base_id TEXT NOT NULL,
+                    type TEXT NOT NULL DEFAULT 'file',
+                    content TEXT NOT NULL,
+                    filename TEXT,
+                    file_path TEXT,
+                    file_size INTEGER DEFAULT 0,
+                    mime_type TEXT,
+                    status TEXT DEFAULT 'pending',
+                    progress REAL DEFAULT 0,
+                    error TEXT,
+                    chunk_count INTEGER DEFAULT 0,
+                    hash TEXT,
+                    metadata_json TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT,
+                    FOREIGN KEY (base_id) REFERENCES knowledge_bases(id) ON DELETE CASCADE
+                )
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_chunks (
+                    id TEXT PRIMARY KEY,
+                    item_id TEXT NOT NULL,
+                    base_id TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    embedding BLOB,
+                    page INTEGER,
+                    metadata_json TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (item_id) REFERENCES knowledge_items(id) ON DELETE CASCADE,
+                    FOREIGN KEY (base_id) REFERENCES knowledge_bases(id) ON DELETE CASCADE
+                )
+            """)
+
+            # 知识库索引
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_items_base ON knowledge_items(base_id, created_at DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_items_status ON knowledge_items(status)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_items_hash ON knowledge_items(hash)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_item ON knowledge_chunks(item_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_base ON knowledge_chunks(base_id)")
+
             conn.commit()
 
     def add_paper(self, paper_data: dict) -> bool:
@@ -3150,6 +3217,218 @@ class DatabaseService:
             'createdAt': row.get('created_at'),
             'updatedAt': row.get('updated_at'),
         }
+
+    # ==================== 知识库 CRUD ====================
+
+    def add_knowledge_base(self, data: dict) -> dict:
+        """添加知识库"""
+        now = datetime.now().isoformat()
+        data.setdefault('created_at', now)
+        data.setdefault('updated_at', now)
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO knowledge_bases (
+                    id, name, description, embedding_model_id, embedding_provider_id,
+                    dimensions, chunk_size, chunk_overlap, top_k, threshold,
+                    rerank_strategy, document_count, total_chunks, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                data['id'], data['name'], data.get('description', ''),
+                data.get('embedding_model_id', ''), data.get('embedding_provider_id', ''),
+                data.get('dimensions', 384), data.get('chunk_size', 500),
+                data.get('chunk_overlap', 50), data.get('top_k', 5),
+                data.get('threshold', 0.5), data.get('rerank_strategy', 'none'),
+                data.get('document_count', 0), data.get('total_chunks', 0),
+                data['created_at'], data['updated_at'],
+            ))
+            conn.commit()
+        return data
+
+    def get_knowledge_base(self, base_id: str) -> Optional[dict]:
+        """获取知识库"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM knowledge_bases WHERE id = ?", (base_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def list_knowledge_bases(self, limit: int = 50, offset: int = 0) -> list[dict]:
+        """获取知识库列表"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM knowledge_bases ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def update_knowledge_base(self, base_id: str, updates: dict) -> bool:
+        """更新知识库"""
+        updates['updated_at'] = datetime.now().isoformat()
+        sets = []
+        params = []
+        for key, value in updates.items():
+            sets.append(f"{key} = ?")
+            params.append(value)
+        params.append(base_id)
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"UPDATE knowledge_bases SET {', '.join(sets)} WHERE id = ?", params
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error updating knowledge base: {e}")
+            return False
+
+    def delete_knowledge_base(self, base_id: str) -> bool:
+        """删除知识库（级联删除 items + chunks）"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("PRAGMA foreign_keys = ON")
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM knowledge_chunks WHERE base_id = ?", (base_id,))
+                cursor.execute("DELETE FROM knowledge_items WHERE base_id = ?", (base_id,))
+                cursor.execute("DELETE FROM knowledge_bases WHERE id = ?", (base_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error deleting knowledge base: {e}")
+            return False
+
+    def add_knowledge_item(self, data: dict) -> dict:
+        """添加知识库文档条目"""
+        now = datetime.now().isoformat()
+        data.setdefault('created_at', now)
+        data.setdefault('updated_at', now)
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO knowledge_items (
+                    id, base_id, type, content, filename, file_path,
+                    file_size, mime_type, status, progress, error,
+                    chunk_count, hash, metadata_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                data['id'], data['base_id'], data.get('type', 'file'),
+                data.get('content', ''), data.get('filename'),
+                data.get('file_path'), data.get('file_size', 0),
+                data.get('mime_type'), data.get('status', 'pending'),
+                data.get('progress', 0), data.get('error'),
+                data.get('chunk_count', 0), data.get('hash'),
+                data.get('metadata_json', '{}'), data['created_at'], data['updated_at'],
+            ))
+            conn.commit()
+        return data
+
+    def get_knowledge_items(self, base_id: str) -> list[dict]:
+        """获取知识库下所有文档条目"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM knowledge_items WHERE base_id = ? ORDER BY created_at DESC",
+                (base_id,),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def get_knowledge_item(self, item_id: str) -> Optional[dict]:
+        """获取单个文档条目"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM knowledge_items WHERE id = ?", (item_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def update_knowledge_item(self, item_id: str, updates: dict) -> bool:
+        """更新文档条目"""
+        updates['updated_at'] = datetime.now().isoformat()
+        sets = []
+        params = []
+        for key, value in updates.items():
+            sets.append(f"{key} = ?")
+            params.append(value)
+        params.append(item_id)
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"UPDATE knowledge_items SET {', '.join(sets)} WHERE id = ?", params
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error updating knowledge item: {e}")
+            return False
+
+    def delete_knowledge_item(self, item_id: str) -> bool:
+        """删除文档条目（级联删除 chunks）"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM knowledge_chunks WHERE item_id = ?", (item_id,))
+                cursor.execute("DELETE FROM knowledge_items WHERE id = ?", (item_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error deleting knowledge item: {e}")
+            return False
+
+    def add_knowledge_chunks(self, chunks: list[dict]) -> None:
+        """批量插入知识库文本块"""
+        if not chunks:
+            return
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.executemany("""
+                INSERT INTO knowledge_chunks (
+                    id, item_id, base_id, chunk_index, content,
+                    embedding, page, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [
+                (
+                    c['id'], c['item_id'], c['base_id'], c['chunk_index'],
+                    c['content'], c.get('embedding'), c.get('page'),
+                    c.get('metadata_json', '{}'),
+                    c.get('created_at', datetime.now().isoformat()),
+                )
+                for c in chunks
+            ])
+            conn.commit()
+
+    def get_knowledge_chunks(self, base_id: str) -> list[dict]:
+        """获取知识库的所有文本块"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM knowledge_chunks WHERE base_id = ? ORDER BY item_id, chunk_index",
+                (base_id,),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def delete_knowledge_chunks_by_item(self, item_id: str) -> None:
+        """删除指定文档条目的所有文本块"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.cursor().execute(
+                "DELETE FROM knowledge_chunks WHERE item_id = ?", (item_id,)
+            )
+            conn.commit()
+
+    def count_knowledge_chunks(self, base_id: str) -> int:
+        """统计知识库中的文本块总数"""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT COUNT(*) FROM knowledge_chunks WHERE base_id = ?", (base_id,)
+            )
+            return cursor.fetchone()[0]
 
 
 # 全局数据库实例
