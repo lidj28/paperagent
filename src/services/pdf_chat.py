@@ -401,37 +401,9 @@ class PDFChatService:
             context, relevant_chunks = "", []
             logger.info("[PDF Chat] PDF上下文已禁用，跳过RAG检索")
 
-        # 知识库上下文注入
+        # 知识库工具注入（Tool Calling 模式）
         kb_search_results = []
-        if knowledge_base_ids:
-            try:
-                from src.services.knowledge_base import get_knowledge_base_service
-                kb_service = get_knowledge_base_service()
-                kb_context_parts = []
-                for kb_id in knowledge_base_ids:
-                    results = await kb_service.search(kb_id, message, top_k=3)
-                    for r in results:
-                        # 获取文档条目以获取文件名
-                        item = kb_service.get_item(r.get('item_id', ''))
-                        source_name = item.get('filename', '未知来源') if item else '未知来源'
-                        page_info = f", 第{r['page']}页" if r.get('page') is not None else ""
-                        kb_context_parts.append(
-                            f"[来源: {source_name}{page_info}]\n{r['content']}"
-                        )
-                        kb_search_results.append({
-                            'source': source_name,
-                            'page': r.get('page'),
-                            'snippet': r['content'][:200],
-                            'score': r.get('score', 0),
-                            'item_id': r.get('item_id', ''),
-                            'kb_id': kb_id,
-                        })
-                if kb_context_parts:
-                    kb_context_text = "[知识库参考]\n" + "\n\n".join(kb_context_parts)
-                    context = context + "\n\n" + kb_context_text if context else kb_context_text
-                    logger.info(f"[PDF Chat] 知识库上下文注入: {len(kb_context_parts)} 条结果")
-            except Exception as e:
-                logger.warning(f"[PDF Chat] 知识库检索失败: {e}")
+        _kb_tool_ids = knowledge_base_ids or []  # 保存到实例变量供工具执行使用
 
         # 获取历史消息 (如果有 thread_id 则使用线程消息)
         # context_count 覆盖 max_history
@@ -472,6 +444,23 @@ class PDFChatService:
                 f"tools_count={len(mcp_tools)}, tool_names={[t.get('name') for t in mcp_tools[:5]]}, "
                 f"has_hub_prompt={hub_system_prompt is not None}"
             )
+
+        # 注入知识库搜索工具（当选择了知识库时）
+        if _kb_tool_ids:
+            try:
+                from src.services.kb_tool import get_kb_tool_definition
+                from src.services.knowledge_base import get_knowledge_base_service
+                kb_svc = get_knowledge_base_service()
+                kb_names = []
+                for kid in _kb_tool_ids:
+                    kb_info = kb_svc.get_knowledge_base(kid)
+                    if kb_info:
+                        kb_names.append(kb_info.get("name", kid))
+                kb_tool_def = get_kb_tool_definition(kb_names)
+                mcp_tools.append(kb_tool_def)
+                logger.info(f"[PDF Chat] 知识库工具已注入: kb_ids={_kb_tool_ids}, kb_names={kb_names}")
+            except Exception as e:
+                logger.warning(f"[PDF Chat] 知识库工具注入失败: {e}")
 
         # 构建提示词（Auto 模式时注入 Hub 系统提示）
         effective_system_prompt = system_prompt
@@ -534,6 +523,7 @@ class PDFChatService:
                 user_prompt=user_prompt,
                 reasoning_effort=reasoning_effort,
                 image_urls=attachment_image_urls,
+                kb_tool_ids=_kb_tool_ids,
             ):
                 if event["type"] == "chunk":
                     assistant_content += event["content"]
@@ -1469,6 +1459,7 @@ class PDFChatService:
         user_prompt: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         image_urls: Optional[list[dict]] = None,
+        kb_tool_ids: Optional[list[str]] = None,
     ) -> AsyncGenerator[dict, None]:
         """生成 LLM 响应（支持工具调用）
 
@@ -1534,6 +1525,7 @@ class PDFChatService:
                 api_key,
                 mcp_tools,
                 mcp_mode,
+                kb_tool_ids=kb_tool_ids,
             ):
                 yield event
             return
@@ -1665,6 +1657,7 @@ class PDFChatService:
             hub_server=hub_server,
             max_depth=max_tool_rounds,
             concurrent_limit=mcp_settings.max_concurrent_calls,
+            kb_tool_ids=kb_tool_ids or [],
         )
 
         # 设置 Hub 审批回调（用于 Auto 模式下的工具审批）
@@ -1915,6 +1908,7 @@ class PDFChatService:
                     api_key,
                     mcp_tools,
                     mcp_mode,
+                    kb_tool_ids=kb_tool_ids,
                 ):
                     yield event
             except Exception as fallback_error:
@@ -2168,6 +2162,7 @@ class PDFChatService:
         mcp_tools: list[dict],
         mcp_mode: Optional[str] = None,
         max_tool_rounds: int = 5,
+        kb_tool_ids: Optional[list[str]] = None,
     ) -> AsyncGenerator[dict, None]:
         """使用 Prompt Tool Use (XML格式) 生成带工具调用的响应
 
@@ -2217,6 +2212,7 @@ class PDFChatService:
             hub_server=hub_server,
             max_depth=max_tool_rounds,
             concurrent_limit=mcp_settings.max_concurrent_calls,
+            kb_tool_ids=kb_tool_ids or [],
         )
 
         # 设置 Hub 审批回调（用于 Auto 模式下的工具审批）

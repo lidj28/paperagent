@@ -8,6 +8,7 @@ import { DEFAULT_KNOWLEDGE_CONFIG } from '@/types/knowledge'
 
 const props = defineProps<{
   visible: boolean
+  serverError?: string
 }>()
 
 const emit = defineEmits<{
@@ -101,6 +102,7 @@ function handleKeyDown(e: KeyboardEvent) {
               autofocus
             />
             <span v-if="nameError" class="error-text">{{ nameError }}</span>
+            <span v-else-if="serverError" class="error-text">{{ serverError }}</span>
           </div>
 
           <!-- Description -->

@@ -35,7 +35,7 @@ class KnowledgeBaseService:
     1. 知识库 CRUD
     2. 文档添加 / 删除（文件、URL、笔记）
     3. 后台异步处理 pipeline
-    4. 语义搜索（LRU 缓存向量索引）
+    4. 混合搜索（BM25 关键词 + 向量语义，加权融合）
     """
 
     def __init__(self):
@@ -49,6 +49,8 @@ class KnowledgeBaseService:
 
         # 向量索引 LRU 缓存  base_id -> VectorIndex
         self._index_cache: dict[str, VectorIndex] = {}
+        # BM25 缓存  base_id -> (bm25_index, corpus_ids)
+        self._bm25_cache: dict[str, tuple] = {}
         self._MAX_CACHE = 10
 
     # ================================================================
@@ -57,6 +59,11 @@ class KnowledgeBaseService:
 
     def create_knowledge_base(self, data: dict) -> dict:
         """创建知识库"""
+        # 检查名称是否已存在
+        existing = self.db.get_knowledge_base_by_name(data.get('name', ''))
+        if existing:
+            raise ValueError(f"知识库名称 '{data['name']}' 已存在")
+
         base_id = f"kb_{uuid.uuid4().hex[:12]}"
         data['id'] = base_id
         result = self.db.add_knowledge_base(data)
@@ -77,6 +84,7 @@ class KnowledgeBaseService:
         if ok:
             # 配置变更时清除索引缓存，下次搜索重建
             self._index_cache.pop(base_id, None)
+            self._bm25_cache.pop(base_id, None)
             logger.info(f"[KB] 更新知识库: id={base_id}")
         return ok
 
@@ -84,8 +92,7 @@ class KnowledgeBaseService:
         """删除知识库（含所有文档和文件）"""
         # 清除索引缓存
         self._index_cache.pop(base_id, None)
-
-        # 删除本地文件
+        self._bm25_cache.pop(base_id, None)
         base_dir = self.storage_dir / base_id
         if base_dir.exists():
             import shutil
@@ -214,6 +221,7 @@ class KnowledgeBaseService:
         self._refresh_base_stats(base_id)
         # 清除索引缓存
         self._index_cache.pop(base_id, None)
+        self._bm25_cache.pop(base_id, None)
 
         logger.info(f"[KB] 删除文档: item={item_id}, base={base_id}")
         return True
@@ -228,17 +236,21 @@ class KnowledgeBaseService:
         query: str,
         top_k: Optional[int] = None,
         threshold: Optional[float] = None,
+        keyword_weight: float = 0.3,
+        semantic_weight: float = 0.7,
     ) -> list[dict]:
-        """语义搜索
+        """混合搜索（BM25 关键词 + 向量语义，加权融合）
 
         Args:
             base_id: 知识库 ID
             query: 查询文本
             top_k: 返回数量（None 使用知识库配置）
             threshold: 相似度阈值（None 使用知识库配置）
+            keyword_weight: BM25 关键词搜索权重
+            semantic_weight: 语义向量搜索权重
 
         Returns:
-            搜索结果列表 [{chunk_id, item_id, content, score, page, metadata}]
+            搜索结果列表 [{chunk_id, item_id, source_name, content, score, page, metadata}]
         """
         kb = self.db.get_knowledge_base(base_id)
         if not kb:
@@ -251,27 +263,225 @@ class KnowledgeBaseService:
         if len(index) == 0:
             return []
 
-        query_embedding = self.embedding.embed_text(query)
-        raw_results = index.search(query_embedding, top_k)
+        fetch_k = top_k * 3  # fetch more candidates for fusion
 
+        # 1. Semantic (vector) search
+        query_embedding = self.embedding.embed_text(query)
+        semantic_raw = index.search(query_embedding, fetch_k)
+
+        # Normalize semantic scores to [0, 1]
+        semantic_results: dict[str, float] = {}
+        if semantic_raw:
+            max_sem = max(s for _, s in semantic_raw) or 1.0
+            min_sem = min(s for _, s in semantic_raw)
+            denom = (max_sem - min_sem) if max_sem > min_sem else 1.0
+            for chunk_id, score in semantic_raw:
+                semantic_results[chunk_id] = (score - min_sem) / denom
+
+        # 2. BM25 keyword search
+        keyword_results: dict[str, float] = {}
+        if keyword_weight > 0:
+            keyword_results = self._bm25_search(base_id, query, fetch_k)
+
+        # 3. Fuse scores
+        all_ids = set(semantic_results.keys()) | set(keyword_results.keys())
+        fused: list[tuple[str, float]] = []
+        for chunk_id in all_ids:
+            sem = semantic_results.get(chunk_id, 0.0)
+            kw = keyword_results.get(chunk_id, 0.0)
+            score = semantic_weight * sem + keyword_weight * kw
+            if score >= threshold:
+                fused.append((chunk_id, score))
+
+        fused.sort(key=lambda x: x[1], reverse=True)
+
+        # 4. Optional MMR reranking for diversity
+        rerank = kb.get('rerank_strategy', 'none')
+        if rerank == 'mmr' and len(fused) > top_k:
+            fused = self._mmr_rerank(query_embedding, index, fused, top_k)
+
+        fused = fused[:top_k]
+
+        # 5. Build item_id -> source_name lookup
+        item_ids = set()
+        for chunk_id, _ in fused:
+            chunk_data = index.get_item(chunk_id)
+            if chunk_data:
+                item_ids.add(chunk_data.get('item_id', ''))
+        item_name_map = self._get_item_names(item_ids)
+
+        # 6. Build results
         results = []
-        for chunk_id, score in raw_results:
-            if score < threshold:
-                continue
+        for chunk_id, score in fused:
             chunk_data = index.get_item(chunk_id)
             if not chunk_data:
                 continue
+            item_id = chunk_data.get('item_id', '')
             results.append({
                 'chunk_id': chunk_id,
-                'item_id': chunk_data.get('item_id', ''),
+                'item_id': item_id,
+                'source_name': item_name_map.get(item_id, ''),
                 'content': chunk_data.get('content', ''),
                 'score': round(float(score), 4),
                 'page': chunk_data.get('page'),
                 'metadata': json.loads(chunk_data.get('metadata_json', '{}')),
             })
 
-        logger.info(f"[KB] 搜索: base={base_id}, query={query[:40]}..., results={len(results)}")
+        logger.info(f"[KB] 混合搜索: base={base_id}, query={query[:40]}..., "
+                     f"sem={len(semantic_results)}, kw={len(keyword_results)}, results={len(results)}")
         return results
+
+    # ================================================================
+    # 内部: BM25 / 混合搜索辅助
+    # ================================================================
+
+    def _get_or_build_bm25(self, base_id: str):
+        """获取或构建 BM25 索引（懒加载，缓存）
+
+        Returns:
+            (bm25_index_or_"fallback", corpus_ids: list[str])
+        """
+        if base_id in self._bm25_cache:
+            return self._bm25_cache[base_id]
+
+        chunks = self.db.get_knowledge_chunks(base_id)
+        corpus: list[str] = []
+        corpus_ids: list[str] = []
+        for chunk in chunks:
+            content = chunk.get('content', '')
+            if content.strip():
+                corpus.append(content)
+                corpus_ids.append(chunk['id'])
+
+        if not corpus:
+            result = (None, [])
+            self._bm25_cache[base_id] = result
+            return result
+
+        try:
+            from rank_bm25 import BM25Okapi
+            import jieba
+            tokenized = [list(jieba.cut(doc)) for doc in corpus]
+            bm25 = BM25Okapi(tokenized)
+        except ImportError:
+            # Fallback: simple word overlap
+            bm25 = "fallback"
+
+        result = (bm25, corpus_ids, corpus)
+        # LRU eviction
+        if len(self._bm25_cache) >= self._MAX_CACHE:
+            oldest = next(iter(self._bm25_cache))
+            del self._bm25_cache[oldest]
+        self._bm25_cache[base_id] = result
+        logger.info(f"[KB] BM25索引构建: base={base_id}, docs={len(corpus)}")
+        return result
+
+    def _bm25_search(self, base_id: str, query: str, top_k: int) -> dict[str, float]:
+        """BM25 关键词搜索，返回 {chunk_id: normalized_score}"""
+        cache = self._get_or_build_bm25(base_id)
+        bm25_obj = cache[0]
+        if bm25_obj is None:
+            return {}
+
+        corpus_ids = cache[1]
+
+        if bm25_obj == "fallback":
+            corpus = cache[2]
+            query_words = set(query.lower().split())
+            scores = []
+            for i, doc in enumerate(corpus):
+                doc_words = set(doc.lower().split())
+                overlap = len(query_words & doc_words)
+                scores.append((corpus_ids[i], overlap / max(len(query_words), 1)))
+        else:
+            try:
+                import jieba
+                tokenized_query = list(jieba.cut(query))
+            except ImportError:
+                tokenized_query = query.lower().split()
+            raw_scores = bm25_obj.get_scores(tokenized_query)
+            scores = list(zip(corpus_ids, raw_scores))
+
+        # Normalize to [0, 1]
+        if not scores:
+            return {}
+
+        max_s = max(s for _, s in scores)
+        if max_s <= 0:
+            return {}
+
+        results = {}
+        for cid, s in sorted(scores, key=lambda x: x[1], reverse=True)[:top_k]:
+            if s > 0:
+                results[cid] = s / max_s
+        return results
+
+    def _mmr_rerank(
+        self,
+        query_embedding: np.ndarray,
+        index: VectorIndex,
+        candidates: list[tuple[str, float]],
+        top_k: int,
+        lambda_param: float = 0.7,
+    ) -> list[tuple[str, float]]:
+        """MMR (Maximal Marginal Relevance) 多样性重排序"""
+        selected: list[tuple[str, float]] = []
+        remaining = list(candidates)
+
+        # Pre-compute embeddings for candidates from index
+        # We'll use content text embeddings
+        emb_cache: dict[str, np.ndarray] = {}
+
+        while len(selected) < top_k and remaining:
+            best_idx = 0
+            best_mmr = -float('inf')
+
+            for i, (cid, score) in enumerate(remaining):
+                relevance = score
+
+                if selected:
+                    # Compute similarity to already selected
+                    if cid not in emb_cache:
+                        chunk_data = index.get_item(cid)
+                        if chunk_data:
+                            emb_cache[cid] = self.embedding.embed_text(chunk_data.get('content', ''))
+                        else:
+                            emb_cache[cid] = query_embedding
+
+                    max_sim = 0.0
+                    for sel_id, _ in selected:
+                        if sel_id not in emb_cache:
+                            sel_data = index.get_item(sel_id)
+                            if sel_data:
+                                emb_cache[sel_id] = self.embedding.embed_text(sel_data.get('content', ''))
+                            else:
+                                emb_cache[sel_id] = query_embedding
+                        sim = float(np.dot(emb_cache[cid], emb_cache[sel_id]))
+                        if sim > max_sim:
+                            max_sim = sim
+                    diversity_penalty = max_sim
+                else:
+                    diversity_penalty = 0.0
+
+                mmr = lambda_param * relevance - (1 - lambda_param) * diversity_penalty
+                if mmr > best_mmr:
+                    best_mmr = mmr
+                    best_idx = i
+
+            selected.append(remaining.pop(best_idx))
+
+        return selected
+
+    def _get_item_names(self, item_ids: set[str]) -> dict[str, str]:
+        """批量获取 item_id -> filename 映射"""
+        if not item_ids:
+            return {}
+        result = {}
+        for item_id in item_ids:
+            item = self.db.get_knowledge_item(item_id)
+            if item:
+                result[item_id] = item.get('filename', '') or ''
+        return result
 
     # ================================================================
     # 内部: 文档处理 pipeline
@@ -343,6 +553,7 @@ class KnowledgeBaseService:
 
             # 清除索引缓存让下次搜索重建
             self._index_cache.pop(base_id, None)
+            self._bm25_cache.pop(base_id, None)
 
             logger.info(
                 f"[KB] 文档处理完成: item={item_id}, chunks={len(chunk_records)}"

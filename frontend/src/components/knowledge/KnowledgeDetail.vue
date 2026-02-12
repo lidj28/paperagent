@@ -3,7 +3,7 @@
  * Knowledge Base Detail Component
  * 详情视图：拖拽上传、条目管理、URL/笔记添加
  */
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import type { KnowledgeBase, KnowledgeItem } from '@/types/knowledge'
 
@@ -34,6 +34,9 @@ const noteContent = ref('')
 
 // Drag & drop
 const isDragOver = ref(false)
+const isUploading = ref(false)
+const uploadCount = ref(0)
+const uploadTotal = ref(0)
 
 // Items by status
 const completedItems = computed(() => props.base.items?.filter(i => i.status === 'completed') || [])
@@ -74,13 +77,23 @@ async function handleFileSelect(event: Event) {
 }
 
 async function uploadFiles(files: File[]) {
-  for (const file of files) {
-    try {
-      await knowledgeStore.addDocument(props.base.id, file)
-    } catch (e: any) {
-      console.error('Upload failed:', e)
-    }
+  isUploading.value = true
+  uploadCount.value = 0
+  uploadTotal.value = files.length
+  const results = await Promise.allSettled(
+    files.map(async (file) => {
+      try {
+        await knowledgeStore.addDocument(props.base.id, file)
+      } finally {
+        uploadCount.value++
+      }
+    })
+  )
+  const failed = results.filter(r => r.status === 'rejected')
+  if (failed.length > 0) {
+    console.error(`Upload: ${failed.length}/${files.length} failed`)
   }
+  isUploading.value = false
 }
 
 // Drag & drop
@@ -147,6 +160,14 @@ function getItemIcon(item: KnowledgeItem): string {
     default: return 'article'
   }
 }
+
+// On mount / base change: fetch detail to recover state after refresh
+onMounted(() => {
+  knowledgeStore.fetchBaseDetail(props.base.id)
+})
+watch(() => props.base.id, (newId) => {
+  if (newId) knowledgeStore.fetchBaseDetail(newId)
+})
 
 function formatSize(bytes?: number): string {
   if (!bytes) return ''
@@ -235,8 +256,12 @@ function formatDate(timestamp: number | string): string {
           @change="handleFileSelect"
         />
         <span class="material-symbols-outlined drop-icon">cloud_upload</span>
-        <p class="drop-text">拖拽文件到此处，或点击选择文件</p>
+        <p v-if="isUploading" class="drop-text">正在上传 {{ uploadCount }}/{{ uploadTotal }}...</p>
+        <p v-else class="drop-text">拖拽文件到此处，或点击选择文件</p>
         <p class="drop-hint">支持 PDF、TXT、Markdown、Word、CSV、JSON 等格式</p>
+        <div v-if="isUploading" class="upload-progress-bar">
+          <div class="upload-progress" :style="{ width: `${uploadTotal ? (uploadCount / uploadTotal * 100) : 0}%` }"></div>
+        </div>
       </div>
 
       <!-- Add Actions -->
@@ -762,6 +787,21 @@ function formatDate(timestamp: number | string): string {
 }
 
 .progress {
+  height: 100%;
+  background: var(--c-primary);
+  transition: width 0.3s ease;
+}
+
+.upload-progress-bar {
+  width: 80%;
+  height: 4px;
+  background: var(--c-border);
+  border-radius: 2px;
+  margin-top: 12px;
+  overflow: hidden;
+}
+
+.upload-progress {
   height: 100%;
   background: var(--c-primary);
   transition: width 0.3s ease;

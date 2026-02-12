@@ -24,7 +24,7 @@ from src.services.knowledge_base import get_knowledge_base_service
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(prefix="/api/kb", tags=["knowledge-base"])
 
 
 # =============================================================================
@@ -55,6 +55,8 @@ async def create_knowledge_base(request: CreateKnowledgeBaseRequest):
         service = get_knowledge_base_service()
         result = service.create_knowledge_base(request.model_dump())
         return {"success": True, "base": KnowledgeBaseResponse(**result)}
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         logger.error(f"[KB API] 创建知识库失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))

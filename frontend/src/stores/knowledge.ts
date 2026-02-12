@@ -326,8 +326,15 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
 
   // ==================== Init ====================
 
-  // 自动加载
-  fetchBases()
+  // 自动加载，并恢复所有知识库的处理状态
+  fetchBases().then(() => {
+    // 刷新后恢复：为有文档的 KB 获取详情，自动重启轮询
+    for (const base of bases.value.values()) {
+      if (base.documentCount > 0) {
+        fetchBaseDetail(base.id)
+      }
+    }
+  })
 
   return {
     // State

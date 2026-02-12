@@ -112,6 +112,7 @@ class SearchResult(BaseModel):
     """单条搜索结果"""
     chunk_id: str
     item_id: str
+    source_name: str = ""
     content: str
     score: float
     page: Optional[int] = None

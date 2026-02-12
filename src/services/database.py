@@ -3254,13 +3254,34 @@ class DatabaseService:
             row = cursor.fetchone()
             return dict(row) if row else None
 
+    def get_knowledge_base_by_name(self, name: str) -> Optional[dict]:
+        """按名称查找知识库"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM knowledge_bases WHERE name = ?", (name,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
     def list_knowledge_bases(self, limit: int = 50, offset: int = 0) -> list[dict]:
-        """获取知识库列表"""
+        """获取知识库列表（含条目统计）"""
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT * FROM knowledge_bases ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                """SELECT kb.*,
+                       COALESCE(s.processing_count, 0) as processing_count,
+                       COALESCE(s.failed_count, 0) as failed_count,
+                       COALESCE(s.completed_count, 0) as completed_count
+                   FROM knowledge_bases kb
+                   LEFT JOIN (
+                       SELECT base_id,
+                              SUM(CASE WHEN status IN ('processing','pending') THEN 1 ELSE 0 END) as processing_count,
+                              SUM(CASE WHEN status IN ('failed','error') THEN 1 ELSE 0 END) as failed_count,
+                              SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed_count
+                       FROM knowledge_items GROUP BY base_id
+                   ) s ON s.base_id = kb.id
+                   ORDER BY kb.created_at DESC LIMIT ? OFFSET ?""",
                 (limit, offset),
             )
             return [dict(row) for row in cursor.fetchall()]

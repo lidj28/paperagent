@@ -3,7 +3,7 @@
  * Knowledge Base Management View
  * Full-featured knowledge base management interface
  */
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import KnowledgeList from '@/components/knowledge/KnowledgeList.vue'
 import KnowledgeDetail from '@/components/knowledge/KnowledgeDetail.vue'
@@ -13,6 +13,7 @@ const knowledgeStore = useKnowledgeStore()
 
 const showAddModal = ref(false)
 const selectedBaseId = ref<string | null>(null)
+const createError = ref('')
 
 // Get all knowledge bases
 const knowledgeBases = computed(() => knowledgeStore.allBases)
@@ -43,9 +44,19 @@ async function handleCreateBase(data: {
   topK?: number
   threshold?: number
 }) {
-  const base = await knowledgeStore.createBase(data)
-  selectedBaseId.value = base.id
-  showAddModal.value = false
+  try {
+    createError.value = ''
+    const base = await knowledgeStore.createBase(data)
+    selectedBaseId.value = base.id
+    showAddModal.value = false
+  } catch (e: any) {
+    const detail = e?.response?.data?.detail || e?.message || ''
+    if (e?.response?.status === 409 || detail.includes('已存在')) {
+      createError.value = detail || '该名称已存在'
+    } else {
+      createError.value = detail || '创建失败，请重试'
+    }
+  }
 }
 
 // Delete knowledge base
@@ -58,13 +69,13 @@ async function handleDeleteBase(baseId: string) {
   }
 }
 
-// Initialize
-onMounted(() => {
-  // Select first base if available
-  if (knowledgeBases.value.length > 0 && !selectedBaseId.value) {
-    selectedBaseId.value = knowledgeBases.value[0].id
+// Initialize — auto-select first base when list loads
+watch(knowledgeBases, (bases) => {
+  if (bases.length > 0 && !selectedBaseId.value) {
+    selectedBaseId.value = bases[0].id
+    knowledgeStore.setActiveBase(bases[0].id)
   }
-})
+}, { immediate: true })
 </script>
 
 <template>
@@ -132,7 +143,8 @@ onMounted(() => {
     <!-- Add Knowledge Base Modal -->
     <AddKnowledgeModal
       :visible="showAddModal"
-      @close="showAddModal = false"
+      :server-error="createError"
+      @close="showAddModal = false; createError = ''"
       @create="handleCreateBase"
     />
   </div>

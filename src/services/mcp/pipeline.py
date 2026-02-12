@@ -90,6 +90,7 @@ class ToolExecutionPipeline:
         hub_server: Optional["HubServer"] = None,
         max_depth: int = MAX_RECURSION_DEPTH,
         concurrent_limit: int = CONCURRENT_LIMIT,
+        kb_tool_ids: Optional[list[str]] = None,
     ):
         self._manager = mcp_manager
         self._hub = hub_server
@@ -97,6 +98,7 @@ class ToolExecutionPipeline:
         self._concurrent_limit = concurrent_limit
         self._depth = 0
         self._results_history: list[tuple[str, str, str]] = []  # (call_id, name, result)
+        self._kb_tool_ids = kb_tool_ids or []
 
     @property
     def results_history(self) -> list[tuple[str, str]]:
@@ -209,6 +211,14 @@ class ToolExecutionPipeline:
                     raise ValueError("Hub server not available for search/exec tools")
                 result = await self._hub.call_tool(name, arguments)
                 result_str = json.dumps(result, ensure_ascii=False) if isinstance(result, dict) else str(result)
+            elif name == "knowledge_search" and self._kb_tool_ids:
+                # Knowledge base search tool
+                from src.services.kb_tool import execute_kb_search
+                result_str = await execute_kb_search(
+                    knowledge_base_ids=self._kb_tool_ids,
+                    query=arguments.get("query", ""),
+                    top_k=arguments.get("top_k", 5),
+                )
             else:
                 # Regular MCP tools
                 result = await self._manager.call_tool(name, arguments, call_id)
