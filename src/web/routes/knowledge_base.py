@@ -4,15 +4,18 @@
 """
 
 import asyncio
+import json
 import logging
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
 
 from src.models.knowledge_base import (
     AddNoteRequest,
     AddUrlRequest,
     CreateKnowledgeBaseRequest,
+    ImportDirectoryRequest,
     KnowledgeBaseResponse,
     KnowledgeItemResponse,
     SearchRequest,
@@ -194,6 +197,28 @@ async def add_note(base_id: str, request: AddNoteRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.post("/bases/{base_id}/directory")
+async def import_directory(base_id: str, request: ImportDirectoryRequest):
+    """从目录导入文件到知识库"""
+    try:
+        service = get_knowledge_base_service()
+        base = service.get_knowledge_base(base_id)
+        if not base:
+            raise HTTPException(status_code=404, detail="知识库不存在")
+
+        result = await service.add_directory(base_id, request.path, request.recursive)
+        return {"success": True, **result}
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[KB API] 导入目录失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @router.get("/bases/{base_id}/items")
 async def list_items(base_id: str):
     """列出知识库的所有条目"""
@@ -238,6 +263,62 @@ async def get_item_status(base_id: str, item_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.get("/bases/{base_id}/items/{item_id}/progress")
+async def stream_item_progress(base_id: str, item_id: str):
+    """SSE 端点：实时推送条目处理进度
+
+    事件格式:
+    - event: progress  data: {"status","progress","error","chunk_count"}
+    - event: done      data: {"status","progress","error","chunk_count"}  (终态，流结束)
+    """
+    service = get_knowledge_base_service()
+    item = service.get_item(item_id)
+    if not item or item.get("base_id") != base_id:
+        raise HTTPException(status_code=404, detail="条目不存在")
+
+    async def event_generator():
+        progress_event = service.get_progress_event(item_id)
+        try:
+            while True:
+                item = service.get_item(item_id)
+                if not item:
+                    yield f"event: done\ndata: {json.dumps({'status': 'error', 'progress': 0, 'error': '条目不存在', 'chunk_count': 0})}\n\n"
+                    break
+
+                payload = {
+                    "status": item.get("status", "unknown"),
+                    "progress": item.get("progress", 0),
+                    "error": item.get("error"),
+                    "chunk_count": item.get("chunk_count", 0),
+                }
+
+                status = payload["status"]
+                if status in ("completed", "error", "failed"):
+                    yield f"event: done\ndata: {json.dumps(payload)}\n\n"
+                    break
+                else:
+                    yield f"event: progress\ndata: {json.dumps(payload)}\n\n"
+
+                # 等待进度更新通知，最多 2 秒超时（兜底心跳）
+                progress_event.clear()
+                try:
+                    await asyncio.wait_for(progress_event.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            service.remove_progress_event(item_id)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.delete("/bases/{base_id}/items/{item_id}")
 async def delete_item(base_id: str, item_id: str):
     """删除条目"""
@@ -270,19 +351,36 @@ async def retry_item(base_id: str, item_id: str):
         if item.get("status") not in ("error", "failed"):
             raise HTTPException(status_code=400, detail="只能重试失败的条目")
 
-        # 重置状态并重新处理
-        service.db.update_knowledge_item(item_id, {
-            "status": "pending",
-            "progress": 0,
-            "error": None,
-        })
-        asyncio.create_task(service._process_item(base_id, item_id))
+        ok = await service.retry_item(base_id, item_id)
+        if not ok:
+            raise HTTPException(status_code=500, detail="重试失败")
 
         return {"success": True, "message": "已重新开始处理"}
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"[KB API] 重试条目失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/bases/{base_id}/items/{item_id}/reprocess")
+async def reprocess_item(base_id: str, item_id: str):
+    """重新处理文档（增量更新）"""
+    try:
+        service = get_knowledge_base_service()
+        item = service.get_item(item_id)
+        if not item or item.get("base_id") != base_id:
+            raise HTTPException(status_code=404, detail="条目不存在")
+
+        ok = await service.reprocess_item(base_id, item_id)
+        if not ok:
+            raise HTTPException(status_code=500, detail="重新处理失败")
+
+        return {"success": True, "message": "已开始增量更新"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[KB API] 重新处理条目失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -295,19 +393,14 @@ async def retry_item(base_id: str, item_id: str):
 async def search(request: SearchRequest):
     """向量检索
 
-    请求体需包含 base_id 字段指定搜索的知识库，
-    或在 base_ids 中指定多个知识库。
+    支持多知识库联合搜索，使用 base_ids 参数指定要搜索的知识库列表。
     """
     try:
         service = get_knowledge_base_service()
 
-        if not request.base_ids and not request.base_id:
-            raise HTTPException(status_code=400, detail="请指定 base_id 或 base_ids")
-
         all_results = []
-        targets = request.base_ids if request.base_ids else [request.base_id]
 
-        for bid in targets:
+        for bid in request.base_ids:
             results = await service.search(
                 base_id=bid,
                 query=request.query,
@@ -330,4 +423,40 @@ async def search(request: SearchRequest):
         raise
     except Exception as e:
         logger.error(f"[KB API] 搜索失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# =============================================================================
+# Graph RAG
+# =============================================================================
+
+
+@router.get("/bases/{base_id}/graph")
+async def get_knowledge_graph(base_id: str, limit: int = 500):
+    """获取知识图谱可视化数据（节点 + 边）"""
+    try:
+        service = get_knowledge_base_service()
+        base = service.get_knowledge_base(base_id)
+        if not base:
+            raise HTTPException(status_code=404, detail="知识库不存在")
+
+        from src.services.graph_rag import get_graph_data
+        data = get_graph_data(base_id, limit=limit)
+        return {"success": True, **data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[KB API] 获取知识图谱失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/bases/{base_id}/graph/entity/{entity_id}/chunks")
+async def get_entity_chunks(base_id: str, entity_id: str):
+    """获取实体关联的 chunks"""
+    try:
+        from src.services.graph_rag import get_entity_chunks as _get_entity_chunks
+        chunks = _get_entity_chunks(base_id, entity_id)
+        return {"success": True, "chunks": chunks}
+    except Exception as e:
+        logger.error(f"[KB API] 获取实体 chunks 失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))

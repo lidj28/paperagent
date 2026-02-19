@@ -16,12 +16,27 @@ class CreateKnowledgeBaseRequest(BaseModel):
     description: str = Field(default="", max_length=2000, description="描述")
     embedding_model_id: str = Field(default="", description="Embedding 模型 ID")
     embedding_provider_id: str = Field(default="", description="Embedding Provider ID")
+    embedding_base_url: str = Field(default="", description="Embedding API 地址")
+    embedding_api_key: str = Field(default="", description="Embedding API Key")
     dimensions: int = Field(default=384, ge=1, description="向量维度")
     chunk_size: int = Field(default=500, ge=50, le=10000, description="分块大小")
     chunk_overlap: int = Field(default=50, ge=0, le=500, description="分块重叠")
+    chunk_method: str = Field(default="recursive", description="分块方法: recursive | sliding_window | semantic")
     top_k: int = Field(default=5, ge=1, le=50, description="检索 top-k")
     threshold: float = Field(default=0.5, ge=0.0, le=1.0, description="相似度阈值")
+    semantic_weight: float = Field(default=0.7, ge=0.0, le=1.0, description="语义搜索权重")
+    keyword_weight: float = Field(default=0.3, ge=0.0, le=1.0, description="关键词搜索权重")
     rerank_strategy: str = Field(default="none", description="重排策略")
+    reranker_model_id: str = Field(default="", description="Reranker 模型 ID")
+    reranker_provider_id: str = Field(default="", description="Reranker 提供商 ID")
+    reranker_base_url: str = Field(default="", description="Reranker API 地址")
+    reranker_api_key: str = Field(default="", description="Reranker API Key")
+    query_rewrite_enabled: bool = Field(default=True, description="是否启用 LLM 查询改写")
+    index_type: str = Field(default="auto", description="向量索引类型: flat | hnsw | auto")
+    enable_graph_rag: bool = Field(default=False, description="是否启用 Graph RAG 知识图谱增强检索")
+    vector_backend: str = Field(default="faiss", description="向量后端: faiss | qdrant")
+    qdrant_url: str = Field(default="", description="Qdrant 服务器地址（空表示嵌入式模式）")
+    qdrant_api_key: str = Field(default="", description="Qdrant API Key")
 
 
 class UpdateKnowledgeBaseRequest(BaseModel):
@@ -30,12 +45,27 @@ class UpdateKnowledgeBaseRequest(BaseModel):
     description: Optional[str] = Field(default=None, max_length=2000)
     embedding_model_id: Optional[str] = None
     embedding_provider_id: Optional[str] = None
+    embedding_base_url: Optional[str] = None
+    embedding_api_key: Optional[str] = None
     dimensions: Optional[int] = Field(default=None, ge=1)
     chunk_size: Optional[int] = Field(default=None, ge=50, le=10000)
     chunk_overlap: Optional[int] = Field(default=None, ge=0, le=500)
+    chunk_method: Optional[str] = None
     top_k: Optional[int] = Field(default=None, ge=1, le=50)
     threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    semantic_weight: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    keyword_weight: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     rerank_strategy: Optional[str] = None
+    reranker_model_id: Optional[str] = None
+    reranker_provider_id: Optional[str] = None
+    reranker_base_url: Optional[str] = None
+    reranker_api_key: Optional[str] = None
+    query_rewrite_enabled: Optional[bool] = None
+    index_type: Optional[str] = None
+    enable_graph_rag: Optional[bool] = None
+    vector_backend: Optional[str] = None
+    qdrant_url: Optional[str] = None
+    qdrant_api_key: Optional[str] = None
 
 
 class AddDocumentRequest(BaseModel):
@@ -55,11 +85,16 @@ class AddNoteRequest(BaseModel):
     content: str = Field(..., min_length=1, description="笔记内容")
 
 
+class ImportDirectoryRequest(BaseModel):
+    """导入目录请求"""
+    path: str = Field(..., description="目录路径")
+    recursive: bool = Field(default=True, description="是否递归子目录")
+
+
 class SearchRequest(BaseModel):
     """搜索请求"""
     query: str = Field(..., min_length=1, description="搜索查询")
-    base_id: Optional[str] = Field(default=None, description="知识库 ID（单个）")
-    base_ids: Optional[list[str]] = Field(default=None, description="知识库 ID 列表（多个）")
+    base_ids: list[str] = Field(..., min_items=1, description="知识库 ID 列表")
     top_k: Optional[int] = Field(default=None, ge=1, le=50, description="返回数量")
     threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="相似度阈值")
 
@@ -76,12 +111,27 @@ class KnowledgeBaseResponse(BaseModel):
     description: str = ""
     embedding_model_id: str = ""
     embedding_provider_id: str = ""
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
     dimensions: int = 384
     chunk_size: int = 500
     chunk_overlap: int = 50
+    chunk_method: str = "recursive"
     top_k: int = 5
     threshold: float = 0.5
+    semantic_weight: float = 0.7
+    keyword_weight: float = 0.3
     rerank_strategy: str = "none"
+    reranker_model_id: str = ""
+    reranker_provider_id: str = ""
+    reranker_base_url: str = ""
+    reranker_api_key: str = ""
+    query_rewrite_enabled: bool = True
+    index_type: str = "auto"
+    enable_graph_rag: bool = False
+    vector_backend: str = "faiss"  # 向量后端：faiss 或 qdrant
+    qdrant_url: str = ""  # Qdrant 服务器地址（空表示嵌入式模式）
+    qdrant_api_key: str = ""  # Qdrant API Key
     document_count: int = 0
     total_chunks: int = 0
     created_at: str
@@ -117,6 +167,7 @@ class SearchResult(BaseModel):
     score: float
     page: Optional[int] = None
     metadata: dict = {}
+    graph_enhanced: bool = False
 
 
 class SearchResponse(BaseModel):
