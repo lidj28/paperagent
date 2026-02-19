@@ -3,7 +3,7 @@
  * Knowledge Base Management View
  * Optimized UI with search, better layout, and professional design
  */
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import KnowledgeList from '@/components/knowledge/KnowledgeList.vue'
 import KnowledgeDetail from '@/components/knowledge/KnowledgeDetail.vue'
@@ -69,6 +69,14 @@ async function handleDeleteBase(baseId: string) {
     }
   }
 }
+
+// Retry loading when the view mounts (handles case where store's auto-fetch
+// failed because the backend wasn't ready yet at app startup)
+onMounted(() => {
+  if (knowledgeStore.allBases.length === 0 && !knowledgeStore.isLoading) {
+    knowledgeStore.fetchBases()
+  }
+})
 
 // Initialize — auto-select first base when list loads
 watch(knowledgeBases, (bases) => {
@@ -306,6 +314,9 @@ watch(knowledgeBases, (bases) => {
   flex: 1;
   display: flex;
   overflow: hidden;
+  margin: 12px;
+  border: 1px solid var(--c-border);
+  border-radius: 12px;
 }
 
 .sidebar {
@@ -315,6 +326,7 @@ watch(knowledgeBases, (bases) => {
   background: var(--bg-panel);
   overflow: hidden;
   transition: width 0.25s ease, min-width 0.25s ease, opacity 0.2s ease;
+  border-radius: 12px 0 0 12px;
 }
 
 .sidebar.collapsed {
@@ -323,6 +335,10 @@ watch(knowledgeBases, (bases) => {
   border-right: none;
   opacity: 0;
   pointer-events: none;
+}
+
+.sidebar.collapsed + .resize-handle + .main-panel {
+  border-radius: 12px;
 }
 
 .resize-handle {
@@ -342,6 +358,8 @@ watch(knowledgeBases, (bases) => {
   flex: 1;
   overflow-y: auto;
   min-width: 0;
+  background: var(--bg-panel);
+  border-radius: 0 12px 12px 0;
 }
 
 /* Empty State */
