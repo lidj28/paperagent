@@ -73,9 +73,15 @@ async def execute_kb_search(
     all_results = []
     for kb_id in knowledge_base_ids:
         try:
-            results = await kb_service.search(kb_id, query, top_k=top_k)
+            # 使用查询改写的多查询检索（如果 KB 启用了 query_rewrite）
             kb_info = kb_service.get_knowledge_base(kb_id)
             kb_name = kb_info.get("name", "Unknown KB") if kb_info else "Unknown KB"
+            use_rewrite = kb_info.get("query_rewrite_enabled", True) if kb_info else False
+
+            if use_rewrite:
+                results = await kb_service.search_with_rewrite(kb_id, query, top_k=top_k)
+            else:
+                results = await kb_service.search(kb_id, query, top_k=top_k)
             for r in results:
                 item = kb_service.get_item(r.get("item_id", ""))
                 source_name = item.get("filename", "未知来源") if item else "未知来源"
@@ -118,3 +124,32 @@ async def execute_kb_search(
 def is_kb_tool(name: str) -> bool:
     """Check if a tool name is the knowledge base search tool."""
     return name == KB_TOOL_NAME
+
+
+# ==================== Prompt Injection Mode ====================
+
+REFERENCE_PROMPT = """请基于以下参考资料回答用户问题。在回答中使用 [1] [2] 等标注引用来源。
+如果参考资料不足以回答问题，请说明并基于你的知识补充。
+
+{references}"""
+
+
+async def inject_kb_context(query: str, base_ids: list[str], top_k: int = 5) -> str:
+    """For prompt injection mode: search KB and return formatted context to inject into system prompt.
+    
+    Args:
+        query: User's message to search for.
+        base_ids: Knowledge base IDs to search.
+        top_k: Max results per KB.
+    
+    Returns:
+        Formatted reference prompt string ready to inject, or empty string if no results.
+    """
+    results = await execute_kb_search(
+        knowledge_base_ids=base_ids,
+        query=query,
+        top_k=top_k,
+    )
+    if not results or results == "No results found in the knowledge bases for this query.":
+        return ""
+    return REFERENCE_PROMPT.format(references=results)

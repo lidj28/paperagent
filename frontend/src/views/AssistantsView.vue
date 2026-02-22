@@ -325,6 +325,7 @@ onMounted(async () => {
   flex-direction: column;
   height: 100%;
   overflow: hidden;
+  padding: 16px 20px;
 }
 
 .view-header {
@@ -513,7 +514,8 @@ onMounted(async () => {
   font-size: 11px;
   color: var(--c-text);
   line-height: 1.5;
-  background: rgba(0,0,0,0.2);
+  background: var(--bg-main);
+  border: 1px solid var(--c-border);
   padding: 10px;
   border-radius: 6px;
   white-space: pre-wrap;
@@ -541,7 +543,7 @@ onMounted(async () => {
   font-size: 10px;
   color: var(--c-text-muted);
   padding: 1px 6px;
-  background: rgba(255,255,255,0.05);
+  background: var(--c-primary-dim);
   border-radius: 8px;
 }
 
@@ -567,11 +569,11 @@ onMounted(async () => {
 }
 
 .message-item.assistant {
-  background: rgba(255,255,255,0.03);
+  background: var(--bg-main);
 }
 
 .message-item.system {
-  background: rgba(255,255,0,0.05);
+  background: var(--c-primary-dim);
 }
 
 .message-role {

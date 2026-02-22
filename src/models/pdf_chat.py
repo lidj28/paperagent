@@ -166,7 +166,8 @@ class ChatRequest(BaseModel):
     # Thinking/reasoning support
     reasoning_effort: Optional[str] = Field(None, description="Thinking effort: off/low/medium/high")
     # Assistant context management
-    assistant_id: Optional[str] = Field(None, description="助手ID（使用助手的配置覆盖默认值）")
+    skill_id: Optional[str] = Field(None, description="临时 Skill ID（行为配置）")
+    assistant_id: Optional[str] = Field(None, description="持久 Assistant ID（记忆 + 对话管理）")
     context_count: Optional[int] = Field(None, description="上下文消息轮数（覆盖默认值）")
     # PDF context control
     enable_pdf_context: bool = Field(True, description="是否启用PDF上下文检索（RAG）")

@@ -4,9 +4,11 @@
  * Full-featured skill creation and editing
  * 对标 Cherry-Studio 助手编辑器
  */
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import type { Skill, SkillCategory, PromptVariable } from '@/types/skill'
 import { SKILL_CATEGORIES, createSkill, extractVariables } from '@/types/skill'
+import { useMcpStore } from '@/stores/mcp'
+import { useKnowledgeStore } from '@/stores/knowledge'
 
 const props = defineProps<{
   skill?: Skill | null
@@ -23,6 +25,18 @@ const form = ref<Partial<Skill>>({})
 const activeTab = ref<'basic' | 'prompt' | 'model' | 'tools'>('basic')
 const showVariableEditor = ref(false)
 const editingVariable = ref<PromptVariable | null>(null)
+
+// MCP & Knowledge stores
+const mcpStore = useMcpStore()
+const knowledgeStore = useKnowledgeStore()
+
+const mcpServers = computed(() => mcpStore.servers || [])
+const knowledgeBases = computed(() => knowledgeStore.allBases || [])
+
+onMounted(async () => {
+  if (!mcpStore.initialized) await mcpStore.initialize()
+  if (knowledgeStore.allBases.length === 0) await knowledgeStore.fetchBases()
+})
 
 // Reset form when modal opens
 watch(() => props.isOpen, (open) => {
@@ -42,6 +56,30 @@ const detectedVariables = computed(() => {
   const vars = extractVariables(form.value.systemPrompt || '')
   return vars.filter(v => !form.value.promptVariables?.some(pv => pv.name === v))
 })
+
+// MCP server toggle
+function toggleMcpServer(serverId: string) {
+  const ids = form.value.mcpServerIds || []
+  const idx = ids.indexOf(serverId)
+  if (idx >= 0) {
+    ids.splice(idx, 1)
+  } else {
+    ids.push(serverId)
+  }
+  form.value.mcpServerIds = [...ids]
+}
+
+// Knowledge base toggle
+function toggleKnowledgeBase(kbId: string) {
+  const ids = form.value.knowledgeBaseIds || []
+  const idx = ids.indexOf(kbId)
+  if (idx >= 0) {
+    ids.splice(idx, 1)
+  } else {
+    ids.push(kbId)
+  }
+  form.value.knowledgeBaseIds = [...ids]
+}
 
 // Handlers
 function handleSave() {
@@ -93,6 +131,11 @@ function editVariable(variable: PromptVariable) {
 // Category icon
 function getCategoryIcon(category: SkillCategory): string {
   return SKILL_CATEGORIES.find(c => c.id === category)?.icon || 'psychology'
+}
+
+// Format variable name for display (avoids template parser issues with double curly braces)
+function formatVarName(name: string): string {
+  return `\{\{${name}\}\}`
 }
 </script>
 
@@ -213,7 +256,7 @@ function getCategoryIcon(category: SkillCategory): string {
             <div class="form-group">
               <label>
                 系统提示词 <span class="required">*</span>
-                <span class="hint">使用 {{ '{{变量名}}' }} 插入变量</span>
+                <span class="hint" v-pre>使用 {{变量名}} 插入变量</span>
               </label>
               <textarea
                 v-model="form.systemPrompt"
@@ -254,7 +297,7 @@ function getCategoryIcon(category: SkillCategory): string {
                   class="variable-item"
                 >
                   <div class="var-info">
-                    <span class="var-name">{{ '{{' + variable.name + '}}' }}</span>
+                    <span class="var-name">{{ formatVarName(variable.name) }}</span>
                     <span class="var-label">{{ variable.label }}</span>
                     <span class="var-type">{{ variable.type }}</span>
                   </div>
@@ -360,49 +403,123 @@ function getCategoryIcon(category: SkillCategory): string {
 
           <!-- Tools Tab -->
           <div v-if="activeTab === 'tools'" class="tab-content">
-            <div class="form-group">
-              <label class="checkbox-label">
-                <input v-model="form.webSearchEnabled" type="checkbox" />
-                启用网络搜索
-              </label>
-              <span class="hint">允许技能搜索网络获取最新信息</span>
+            <!-- MCP Settings -->
+            <div class="tool-section">
+              <div class="tool-section-header">
+                <span class="material-symbols-outlined">extension</span>
+                MCP 工具
+              </div>
+              <div class="form-group">
+                <label>MCP 模式</label>
+                <select v-model="form.mcpMode" class="form-select">
+                  <option value="off">关闭</option>
+                  <option value="auto">自动（Hub 模式）</option>
+                  <option value="manual">手动（指定服务器）</option>
+                </select>
+                <span class="hint">Auto: LLM 自动发现工具 | Manual: 指定服务器工具集</span>
+              </div>
+
+              <div v-if="form.mcpMode === 'manual'" class="form-group">
+                <label>选择 MCP 服务器</label>
+                <div v-if="mcpServers.length === 0" class="empty-hint">
+                  暂无可用的 MCP 服务器，请前往 MCP 页面配置
+                </div>
+                <div v-else class="checkbox-list">
+                  <label
+                    v-for="server in mcpServers" :key="server.name"
+                    class="checkbox-item"
+                    :class="{ disabled: !server.enabled }"
+                  >
+                    <input
+                      type="checkbox"
+                      :checked="form.mcpServerIds?.includes(server.name)"
+                      :disabled="!server.enabled"
+                      @change="toggleMcpServer(server.name)"
+                    />
+                    <span class="material-symbols-outlined server-icon">dns</span>
+                    <span class="item-name">{{ server.name }}</span>
+                    <span v-if="!server.enabled" class="item-badge muted">disabled</span>
+                  </label>
+                </div>
+              </div>
             </div>
 
-            <div class="form-group">
-              <label class="checkbox-label">
-                <input v-model="form.includeDateTime" type="checkbox" />
-                包含日期时间
-              </label>
-              <span class="hint">在上下文中包含当前日期和时间</span>
+            <!-- Knowledge Base -->
+            <div class="tool-section">
+              <div class="tool-section-header">
+                <span class="material-symbols-outlined">menu_book</span>
+                知识库
+              </div>
+              <div v-if="knowledgeBases.length === 0" class="empty-hint">
+                暂无知识库，请前往知识库页面创建
+              </div>
+              <div v-else class="checkbox-list">
+                <label
+                  v-for="kb in knowledgeBases" :key="kb.id"
+                  class="checkbox-item"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="form.knowledgeBaseIds?.includes(kb.id)"
+                    @change="toggleKnowledgeBase(kb.id)"
+                  />
+                  <span class="material-symbols-outlined server-icon">description</span>
+                  <span class="item-name">{{ kb.name }}</span>
+                </label>
+              </div>
             </div>
 
-            <div class="form-group">
-              <label class="checkbox-label">
-                <input v-model="form.includeSummary" type="checkbox" />
-                包含对话摘要
-              </label>
-              <span class="hint">在长对话中自动生成摘要</span>
-            </div>
+            <!-- Context Settings -->
+            <div class="tool-section">
+              <div class="tool-section-header">
+                <span class="material-symbols-outlined">settings</span>
+                上下文设置
+              </div>
 
-            <div class="form-group">
-              <label>最大上下文消息数</label>
-              <input
-                v-model.number="form.maxContextMessages"
-                type="number"
-                min="1"
-                max="100"
-                class="form-input"
-                placeholder="默认无限制"
-              />
-            </div>
+              <div class="form-group">
+                <label class="checkbox-label">
+                  <input v-model="form.webSearchEnabled" type="checkbox" />
+                  启用网络搜索
+                </label>
+                <span class="hint">允许技能搜索网络获取最新信息</span>
+              </div>
 
-            <div class="form-group">
-              <label>上下文策略</label>
-              <select v-model="form.contextStrategy" class="form-select">
-                <option value="none">无压缩</option>
-                <option value="summarize">自动摘要</option>
-                <option value="sliding_window">滑动窗口</option>
-              </select>
+              <div class="form-group">
+                <label class="checkbox-label">
+                  <input v-model="form.includeDateTime" type="checkbox" />
+                  包含日期时间
+                </label>
+                <span class="hint">在上下文中包含当前日期和时间</span>
+              </div>
+
+              <div class="form-group">
+                <label class="checkbox-label">
+                  <input v-model="form.includeSummary" type="checkbox" />
+                  包含对话摘要
+                </label>
+                <span class="hint">在长对话中自动生成摘要</span>
+              </div>
+
+              <div class="form-group">
+                <label>最大上下文消息数</label>
+                <input
+                  v-model.number="form.maxContextMessages"
+                  type="number"
+                  min="1"
+                  max="100"
+                  class="form-input"
+                  placeholder="默认无限制"
+                />
+              </div>
+
+              <div class="form-group">
+                <label>上下文策略</label>
+                <select v-model="form.contextStrategy" class="form-select">
+                  <option value="none">无压缩</option>
+                  <option value="summarize">自动摘要</option>
+                  <option value="sliding_window">滑动窗口</option>
+                </select>
+              </div>
             </div>
           </div>
         </div>
@@ -994,5 +1111,98 @@ function getCategoryIcon(category: SkillCategory): string {
   gap: 8px;
   padding: 12px 16px;
   border-top: 1px solid var(--c-border);
+}
+
+/* Tool Section */
+.tool-section {
+  margin-bottom: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--c-border);
+}
+
+.tool-section:last-child {
+  border-bottom: none;
+  margin-bottom: 0;
+}
+
+.tool-section-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--c-text-main);
+  margin-bottom: 12px;
+}
+
+.tool-section-header .material-symbols-outlined {
+  font-size: 18px;
+  color: var(--c-primary);
+}
+
+.checkbox-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.checkbox-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s;
+  font-size: 0.85rem;
+  color: var(--c-text-main);
+}
+
+.checkbox-item:hover {
+  background: var(--c-primary-dim);
+}
+
+.checkbox-item.disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.checkbox-item input[type="checkbox"] {
+  accent-color: var(--c-primary);
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.server-icon {
+  font-size: 16px;
+  color: var(--c-text-muted);
+}
+
+.item-name {
+  flex: 1;
+}
+
+.item-badge {
+  font-size: 0.65rem;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: var(--c-primary-dim);
+  color: var(--c-primary);
+}
+
+.item-badge.muted {
+  background: var(--bg-main);
+  color: var(--c-text-muted);
+}
+
+.empty-hint {
+  padding: 12px;
+  text-align: center;
+  color: var(--c-text-muted);
+  font-size: 0.8rem;
+  background: var(--bg-main);
+  border: 1px dashed var(--c-border);
+  border-radius: 6px;
 }
 </style>

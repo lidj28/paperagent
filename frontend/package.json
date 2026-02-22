@@ -21,6 +21,8 @@
     "pako": "^2.1.0",
     "pdfjs-dist": "4.4.168",
     "pinia": "^2.3.0",
+    "vis-data": "^8.0.3",
+    "vis-network": "^10.0.2",
     "vue": "^3.5.13",
     "vue-router": "^4.5.0"
   },

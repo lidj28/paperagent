@@ -24,6 +24,9 @@ pdfplumber>=0.11.0
 # PDF Advanced Parsing (optional, ~2GB model download)
 # mineru[all]>=2.7.0
 
+# EPUB Processing
+ebooklib>=0.18
+
 # Database
 sqlalchemy>=2.0.0
 aiosqlite>=0.19.0
@@ -47,3 +50,6 @@ pyyaml>=6.0.0
 
 # Windows Notifications (Windows only)
 winotify>=1.1.0; sys_platform == 'win32'
+
+# Vector Database (optional)
+qdrant-client>=1.9.0

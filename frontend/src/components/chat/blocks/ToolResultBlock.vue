@@ -6,6 +6,8 @@
 import { computed, ref } from 'vue'
 import type { ToolResultBlock } from '@/types/message'
 import JsonTreeViewer from './JsonTreeViewer.vue'
+import KnowledgeCitation from '../KnowledgeCitation.vue'
+import type { KnowledgeResult } from '../KnowledgeCitation.vue'
 
 const props = defineProps<{
   block: ToolResultBlock
@@ -47,6 +49,58 @@ if (isJsonObject.value) {
   viewMode.value = 'tree'
 }
 
+// Detect knowledge_search tool results and parse citations
+const isKnowledgeSearch = computed(() => {
+  return props.block.toolName === 'knowledge_search'
+})
+
+const knowledgeResults = computed<KnowledgeResult[]>(() => {
+  if (!isKnowledgeSearch.value) return []
+  const raw = typeof props.block.content === 'string'
+    ? props.block.content
+    : JSON.stringify(props.block.content)
+
+  // Try JSON array first
+  try {
+    const parsed = JSON.parse(raw)
+    if (Array.isArray(parsed)) {
+      return parsed.map((item: any, i: number) => ({
+        index: i + 1,
+        source: item.source || item.title || item.filename || '未知来源',
+        content: item.content || item.text || '',
+        score: item.score ?? item.relevance_score,
+        page: item.page ?? item.page_number,
+        kb_name: item.kb_name ?? item.knowledge_base,
+      }))
+    }
+  } catch { /* not JSON */ }
+
+  // Parse text format: [1] Source: xxx (KB: yyy)\nScore: 0.xxx\ncontent...
+  const results: KnowledgeResult[] = []
+  const blocks = raw.split(/(?=\[\d+\])/).filter(Boolean)
+  for (const block of blocks) {
+    const indexMatch = block.match(/^\[(\d+)\]/)
+    if (!indexMatch) continue
+    const idx = parseInt(indexMatch[1])
+    const sourceMatch = block.match(/Source:\s*(.+?)(?:\s*\(KB:\s*(.+?)\))?$/m)
+    const scoreMatch = block.match(/Score:\s*([\d.]+)/)
+    const pageMatch = block.match(/Page:\s*(\d+)/)
+    const contentLines = block.split('\n').filter(l =>
+      !l.match(/^\[\d+\]/) && !l.match(/^Source:/) && !l.match(/^Score:/) && !l.match(/^Page:/)
+    ).join('\n').trim()
+
+    results.push({
+      index: idx,
+      source: sourceMatch?.[1]?.trim() || '未知来源',
+      content: contentLines,
+      score: scoreMatch ? parseFloat(scoreMatch[1]) : undefined,
+      page: pageMatch ? parseInt(pageMatch[1]) : undefined,
+      kb_name: sourceMatch?.[2]?.trim(),
+    })
+  }
+  return results
+})
+
 // Format content for display
 const formattedContent = computed(() => {
   const content = props.block.content
@@ -80,7 +134,12 @@ function toggleExpand() {
 </script>
 
 <template>
-  <div class="tool-result-block" :class="{ error: block.isError, collapsed: isLong && !expanded && viewMode === 'text' }">
+  <!-- Knowledge search: render as citation card -->
+  <KnowledgeCitation
+    v-if="isKnowledgeSearch && knowledgeResults.length > 0"
+    :results="knowledgeResults"
+  />
+  <div v-else class="tool-result-block" :class="{ error: block.isError, collapsed: isLong && !expanded && viewMode === 'text' }">
     <div class="result-header">
       <div class="result-info">
         <span class="material-symbols-outlined icon">

@@ -1,22 +1,21 @@
 /**
- * Enhanced Skills Store
- * Skill/Assistant management with prompt templates, topics, and execution context
+ * Skills Store — 后端同步版
+ *
+ * Skill 数据持久化到后端 SQLite，前端通过 API 进行 CRUD。
+ * 保留客户端逻辑：变量替换、验证、搜索、执行上下文。
  */
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import type { Skill, SkillContext, SkillTopic } from '@/types/skill'
 import {
-  SYSTEM_SKILLS,
   SKILL_CATEGORIES,
-  createSkill,
   createDefaultContext,
   processPromptTemplate,
   validateVariables,
 } from '@/types/skill'
+import * as skillsApi from '@/api/skills'
 
-const STORAGE_KEY = 'paperagent_skills'
 const ACTIVE_SKILL_KEY = 'paperagent_active_skill'
-const TOPICS_KEY = 'paperagent_skill_topics'
 
 type SkillEvent =
   | 'skill:added'
@@ -36,6 +35,8 @@ export const useSkillsStore = defineStore('skills', () => {
   const activeSkillId = ref<string | null>(null)
   const topics = ref<Map<string, SkillTopic>>(new Map())
   const executionContext = ref<SkillContext>(createDefaultContext())
+  const isLoading = ref(false)
+  const isInitialized = ref(false)
 
   // Event system
   const listeners = new Map<SkillEvent, Set<SkillEventHandler>>()
@@ -95,104 +96,135 @@ export const useSkillsStore = defineStore('skills', () => {
     allSkills.value
       .filter((s) => s.lastUsedAt)
       .sort((a, b) => (b.lastUsedAt || '').localeCompare(a.lastUsedAt || ''))
-      .slice(0, 10)
+      .slice(0, 10),
   )
 
   const frequentSkills = computed(() =>
     allSkills.value
       .filter((s) => s.usageCount > 0)
       .sort((a, b) => b.usageCount - a.usageCount)
-      .slice(0, 10)
+      .slice(0, 10),
   )
 
-  // ==================== Actions ====================
+  // ==================== Actions (async, backend-synced) ====================
+
+  async function fetchSkills(): Promise<void> {
+    isLoading.value = true
+    try {
+      const result = await skillsApi.getSkills()
+      if (result.success && result.skills) {
+        skills.value = new Map(result.skills.map((s) => [s.id, s]))
+      }
+    } catch (e) {
+      console.error('Failed to fetch skills:', e)
+    } finally {
+      isLoading.value = false
+    }
+  }
 
   function getSkill(skillId: string): Skill | undefined {
     return skills.value.get(skillId)
   }
 
-  function addSkill(skillData: Partial<Skill>): Skill {
-    const skill = createSkill(skillData)
-    skills.value.set(skill.id, skill)
-    persist()
-    emit('skill:added', skill)
-    return skill
+  async function addSkill(skillData: Partial<Skill>): Promise<Skill | null> {
+    try {
+      const result = await skillsApi.createSkill(skillData as skillsApi.SkillCreateRequest)
+      if (result.success && result.skill) {
+        skills.value.set(result.skill.id, result.skill)
+        emit('skill:added', result.skill)
+        return result.skill
+      }
+    } catch (e) {
+      console.error('Failed to create skill:', e)
+    }
+    return null
   }
 
-  function updateSkill(skillId: string, updates: Partial<Skill>): void {
-    const skill = skills.value.get(skillId)
-    if (skill) {
-      Object.assign(skill, updates, { updatedAt: new Date().toISOString() })
-      persist()
-      emit('skill:updated', skill)
+  async function updateSkill(skillId: string, updates: Partial<Skill>): Promise<Skill | null> {
+    try {
+      const result = await skillsApi.updateSkill(skillId, updates as skillsApi.SkillUpdateRequest)
+      if (result.success && result.skill) {
+        skills.value.set(skillId, result.skill)
+        emit('skill:updated', result.skill)
+        return result.skill
+      }
+    } catch (e) {
+      console.error('Failed to update skill:', e)
     }
+    return null
   }
 
-  function deleteSkill(skillId: string): void {
+  async function deleteSkill(skillId: string): Promise<boolean> {
     const skill = skills.value.get(skillId)
-    if (skill && !skill.isSystem) {
-      skills.value.delete(skillId)
-      if (activeSkillId.value === skillId) {
-        activeSkillId.value = null
+    if (skill?.isSystem) return false
+
+    try {
+      const result = await skillsApi.deleteSkill(skillId)
+      if (result.success) {
+        skills.value.delete(skillId)
+        if (activeSkillId.value === skillId) {
+          activeSkillId.value = null
+          localStorage.removeItem(ACTIVE_SKILL_KEY)
+        }
+        emit('skill:deleted', { id: skillId })
+        return true
       }
-      // Remove from topics
-      for (const topic of topics.value.values()) {
-        topic.skillIds = topic.skillIds.filter((id) => id !== skillId)
-      }
-      persist()
-      persistTopics()
-      emit('skill:deleted', { id: skillId })
+    } catch (e) {
+      console.error('Failed to delete skill:', e)
     }
+    return false
   }
 
   function setActiveSkill(skillId: string | null): void {
     activeSkillId.value = skillId
-    localStorage.setItem(ACTIVE_SKILL_KEY, skillId || '')
+    if (skillId) {
+      localStorage.setItem(ACTIVE_SKILL_KEY, skillId)
+    } else {
+      localStorage.removeItem(ACTIVE_SKILL_KEY)
+    }
     emit('skill:activated', { id: skillId })
   }
 
-  function duplicateSkill(skillId: string): Skill | null {
-    const original = skills.value.get(skillId)
-    if (!original) return null
-
-    const copy = createSkill({
-      ...original,
-      name: `${original.name} (副本)`,
-      isSystem: false,
-      usageCount: 0,
-      lastUsedAt: undefined,
-    })
-    skills.value.set(copy.id, copy)
-    persist()
-    emit('skill:added', copy)
-    return copy
-  }
-
-  function setSkillEnabled(skillId: string, enabled: boolean): void {
-    const skill = skills.value.get(skillId)
-    if (skill) {
-      skill.enabled = enabled
-      skill.updatedAt = new Date().toISOString()
-      persist()
+  async function duplicateSkill(skillId: string): Promise<Skill | null> {
+    try {
+      const result = await skillsApi.duplicateSkill(skillId)
+      if (result.success && result.skill) {
+        skills.value.set(result.skill.id, result.skill)
+        emit('skill:added', result.skill)
+        return result.skill
+      }
+    } catch (e) {
+      console.error('Failed to duplicate skill:', e)
     }
+    return null
   }
 
-  function reorderSkills(skillIds: string[]): void {
-    skillIds.forEach((id, index) => {
-      const skill = skills.value.get(id)
-      if (skill) skill.sortOrder = index
-    })
-    persist()
+  async function setSkillEnabled(skillId: string, enabled: boolean): Promise<void> {
+    await updateSkill(skillId, { enabled } as Partial<Skill>)
+  }
+
+  async function reorderSkills(skillIds: string[]): Promise<void> {
+    // 批量更新 sortOrder
+    for (let i = 0; i < skillIds.length; i++) {
+      const skill = skills.value.get(skillIds[i])
+      if (skill) {
+        skill.sortOrder = i
+        // 非关键操作，fire-and-forget
+        skillsApi.updateSkill(skillIds[i], { sort_order: i } as skillsApi.SkillUpdateRequest).catch(() => {})
+      }
+    }
   }
 
   // ==================== Prompt & Execution ====================
 
-  function recordUsage(skillId: string): void {
+  async function recordUsage(skillId: string): Promise<void> {
     const skill = skills.value.get(skillId)
     if (skill) {
+      // Optimistic update
       skill.usageCount++
       skill.lastUsedAt = new Date().toISOString()
-      persist()
+      // Backend sync
+      skillsApi.recordSkillUsage(skillId).catch(() => {})
     }
   }
 
@@ -208,7 +240,7 @@ export const useSkillsStore = defineStore('skills', () => {
 
   function validateContext(
     skillId: string,
-    values: Record<string, string>
+    values: Record<string, string>,
   ): { valid: boolean; errors: Record<string, string> } {
     const skill = skills.value.get(skillId)
     if (!skill) return { valid: true, errors: {} }
@@ -229,7 +261,7 @@ export const useSkillsStore = defineStore('skills', () => {
     return result
   }
 
-  // ==================== Topic Management ====================
+  // ==================== Topic Management (client-side for now) ====================
 
   function addTopic(data: Omit<SkillTopic, 'id' | 'createdAt'>): SkillTopic {
     const topic: SkillTopic = {
@@ -238,7 +270,6 @@ export const useSkillsStore = defineStore('skills', () => {
       createdAt: new Date().toISOString(),
     }
     topics.value.set(topic.id, topic)
-    persistTopics()
     emit('topic:added', topic)
     return topic
   }
@@ -247,14 +278,12 @@ export const useSkillsStore = defineStore('skills', () => {
     const topic = topics.value.get(topicId)
     if (topic) {
       Object.assign(topic, updates)
-      persistTopics()
       emit('topic:updated', topic)
     }
   }
 
   function deleteTopic(topicId: string): void {
     topics.value.delete(topicId)
-    persistTopics()
     emit('topic:deleted', { id: topicId })
   }
 
@@ -267,46 +296,70 @@ export const useSkillsStore = defineStore('skills', () => {
         s.name.toLowerCase().includes(q) ||
         s.description.toLowerCase().includes(q) ||
         s.tags.some((t) => t.toLowerCase().includes(q)) ||
-        (s.category && s.category.toLowerCase().includes(q))
+        (s.category && s.category.toLowerCase().includes(q)),
     )
   }
 
-  // ==================== Import/Export ====================
+  // ==================== Import/Export (backend API) ====================
 
-  function exportSkill(skillId: string): string | null {
-    const skill = skills.value.get(skillId)
-    if (!skill) return null
-    return JSON.stringify(skill, null, 2)
+  async function exportSkill(skillId: string): Promise<string | null> {
+    try {
+      const result = await skillsApi.exportSkillToJson(skillId)
+      if (result.success && result.data) {
+        return JSON.stringify(result.data, null, 2)
+      }
+    } catch (e) {
+      console.error('Failed to export skill:', e)
+    }
+    return null
   }
 
-  function importSkill(jsonData: string): Skill | null {
+  async function importSkill(jsonData: string): Promise<Skill | null> {
     try {
       const data = JSON.parse(jsonData)
-      const skill = createSkill({ ...data, id: undefined, isSystem: false })
-      skills.value.set(skill.id, skill)
-      persist()
-      emit('skill:added', skill)
-      return skill
+      const result = await skillsApi.importSkillFromJson(data)
+      if (result.success && result.skill) {
+        skills.value.set(result.skill.id, result.skill)
+        emit('skill:added', result.skill)
+        return result.skill
+      }
     } catch (e) {
       console.error('Failed to import skill:', e)
-      return null
     }
+    return null
   }
 
-  function exportAllSkills(): string {
-    return JSON.stringify(userSkills.value, null, 2)
+  async function exportAllSkills(): Promise<string> {
+    const exports: Record<string, unknown>[] = []
+    for (const skill of userSkills.value) {
+      try {
+        const result = await skillsApi.exportSkillToJson(skill.id)
+        if (result.success && result.data) {
+          exports.push(result.data)
+        }
+      } catch {
+        // skip failed exports
+      }
+    }
+    return JSON.stringify(exports, null, 2)
   }
 
-  function importSkills(jsonData: string): number {
+  async function importSkills(jsonData: string): Promise<number> {
     try {
-      const data: Skill[] = JSON.parse(jsonData)
+      const data: Record<string, unknown>[] = JSON.parse(jsonData)
       let count = 0
       for (const skillData of data) {
-        const skill = createSkill({ ...skillData, id: undefined, isSystem: false })
-        skills.value.set(skill.id, skill)
-        count++
+        try {
+          const result = await skillsApi.importSkillFromJson(skillData)
+          if (result.success && result.skill) {
+            skills.value.set(result.skill.id, result.skill)
+            emit('skill:added', result.skill)
+            count++
+          }
+        } catch {
+          // skip failed imports
+        }
       }
-      persist()
       return count
     } catch (e) {
       console.error('Failed to import skills:', e)
@@ -314,69 +367,37 @@ export const useSkillsStore = defineStore('skills', () => {
     }
   }
 
-  // ==================== Persistence ====================
+  // ==================== Initialization ====================
 
-  function persist(): void {
-    try {
-      const data = Array.from(skills.value.values())
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
-    } catch (e) {
-      console.error('Failed to persist skills:', e)
-    }
-  }
+  async function initialize(): Promise<void> {
+    if (isInitialized.value) return
 
-  function persistTopics(): void {
-    try {
-      const data = Array.from(topics.value.values())
-      localStorage.setItem(TOPICS_KEY, JSON.stringify(data))
-    } catch (e) {
-      console.error('Failed to persist topics:', e)
-    }
-  }
+    // Restore active skill from localStorage
+    const savedActiveId = localStorage.getItem(ACTIVE_SKILL_KEY)
+    if (savedActiveId) activeSkillId.value = savedActiveId
 
-  function load(): void {
-    try {
-      const data = localStorage.getItem(STORAGE_KEY)
-      if (data) {
-        const parsed: Skill[] = JSON.parse(data)
-        skills.value = new Map(parsed.map((s) => [s.id, s]))
-      }
+    // Fetch from backend
+    await fetchSkills()
 
-      const activeId = localStorage.getItem(ACTIVE_SKILL_KEY)
-      if (activeId) activeSkillId.value = activeId
-
-      const topicData = localStorage.getItem(TOPICS_KEY)
-      if (topicData) {
-        const parsed: SkillTopic[] = JSON.parse(topicData)
-        topics.value = new Map(parsed.map((t) => [t.id, t]))
-      }
-    } catch (e) {
-      console.error('Failed to load skills:', e)
-    }
-  }
-
-  function initialize(): void {
-    load()
-
-    // Register system skills if not present
-    for (const skillDef of SYSTEM_SKILLS) {
-      const existingSystem = allSkills.value.find((s) => s.isSystem && s.name === skillDef.name)
-      if (!existingSystem) {
-        const skill = createSkill(skillDef)
-        skills.value.set(skill.id, skill)
-      }
+    // Validate activeSkillId still exists
+    if (activeSkillId.value && !skills.value.has(activeSkillId.value)) {
+      activeSkillId.value = null
+      localStorage.removeItem(ACTIVE_SKILL_KEY)
     }
 
     // Set default active skill if none
     if (!activeSkillId.value && enabledSkills.value.length > 0) {
       const defaultSkill = enabledSkills.value.find((s) => s.name === '默认助手')
-      if (defaultSkill) activeSkillId.value = defaultSkill.id
+      if (defaultSkill) {
+        activeSkillId.value = defaultSkill.id
+        localStorage.setItem(ACTIVE_SKILL_KEY, defaultSkill.id)
+      }
     }
 
-    persist()
+    isInitialized.value = true
   }
 
-  // Initialize
+  // Auto-initialize
   initialize()
 
   return {
@@ -386,6 +407,8 @@ export const useSkillsStore = defineStore('skills', () => {
     activeSkillId,
     topics,
     executionContext,
+    isLoading,
+    isInitialized,
 
     // Getters
     allSkills,
@@ -401,6 +424,7 @@ export const useSkillsStore = defineStore('skills', () => {
     frequentSkills,
 
     // Actions
+    fetchSkills,
     getSkill,
     addSkill,
     updateSkill,
@@ -436,7 +460,5 @@ export const useSkillsStore = defineStore('skills', () => {
 
     // Lifecycle
     initialize,
-    persist,
-    load,
   }
 })

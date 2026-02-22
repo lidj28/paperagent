@@ -7,6 +7,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import type { Assistant, AssistantCreateRequest, AssistantUpdateRequest } from '@/types/assistant'
 import * as assistantsApi from '@/api/assistants'
+import { useSkillsStore } from '@/stores/skills'
 
 export const useAssistantsStore = defineStore('assistants', () => {
   // ==================== State ====================
@@ -134,6 +135,36 @@ export const useAssistantsStore = defineStore('assistants', () => {
     return assistants.value.find(a => a.id === id)
   }
 
+  /**
+   * 获取 Assistant 的合并配置（自身 + 关联 Skill 的 fallback）
+   * Assistant 非空值优先，空值 fallback 到 Skill
+   */
+  function getResolvedConfig(id: string) {
+    const assistant = getAssistantById(id)
+    if (!assistant) return null
+
+    const skillId = assistant.skillId
+    if (!skillId) return { ...assistant, _skill: null }
+
+    const skillsStore = useSkillsStore()
+    const skill = skillsStore.getSkill(skillId)
+    if (!skill) return { ...assistant, _skill: null }
+
+    return {
+      ...assistant,
+      systemPrompt: assistant.systemPrompt || skill.systemPrompt || '',
+      modelProviderId: assistant.modelProviderId || skill.defaultProviderId,
+      modelId: assistant.modelId || skill.defaultModelId,
+      mcpMode: (assistant.mcpMode && assistant.mcpMode !== 'off')
+        ? assistant.mcpMode
+        : skill.mcpMode || 'off',
+      mcpServers: assistant.mcpServers?.length
+        ? assistant.mcpServers
+        : skill.mcpServerIds || [],
+      _skill: skill,
+    }
+  }
+
   return {
     // State
     assistants,
@@ -155,5 +186,6 @@ export const useAssistantsStore = defineStore('assistants', () => {
     setDefault,
     setActiveAssistant,
     getAssistantById,
+    getResolvedConfig,
   }
 })

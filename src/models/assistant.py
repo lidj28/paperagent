@@ -48,7 +48,8 @@ class Assistant(BaseModel):
     name: str = Field(..., description="助手名称")
     emoji: str = Field("🤖", description="助手图标 emoji")
     description: str = Field("", description="助手描述")
-    system_prompt: str = Field("", description="系统提示词")
+    skill_id: Optional[str] = Field(None, description="关联的 Skill ID（配置来源）")
+    system_prompt: str = Field("", description="系统提示词（覆盖 Skill 的 prompt）")
     model_provider_id: Optional[str] = Field(None, description="覆盖的 LLM 提供商 ID")
     model_id: Optional[str] = Field(None, description="覆盖的模型 ID")
     settings: AssistantSettings = Field(default_factory=AssistantSettings, description="助手设置")
@@ -71,6 +72,7 @@ class AssistantCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, description="助手名称")
     emoji: str = Field("🤖", description="助手图标")
     description: str = Field("", description="描述")
+    skill_id: Optional[str] = None
     system_prompt: str = Field("", description="系统提示词")
     model_provider_id: Optional[str] = None
     model_id: Optional[str] = None
@@ -86,6 +88,7 @@ class AssistantUpdateRequest(BaseModel):
     name: Optional[str] = None
     emoji: Optional[str] = None
     description: Optional[str] = None
+    skill_id: Optional[str] = None
     system_prompt: Optional[str] = None
     model_provider_id: Optional[str] = None
     model_id: Optional[str] = None

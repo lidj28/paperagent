@@ -33,6 +33,8 @@ export interface Assistant {
   name: string
   emoji: string
   description: string
+  /** 关联的 Skill ID（配置来源模板） */
+  skillId?: string | null
   systemPrompt: string
   modelProviderId?: string
   modelId?: string
@@ -52,6 +54,7 @@ export interface AssistantCreateRequest {
   name: string
   emoji?: string
   description?: string
+  skillId?: string | null
   systemPrompt?: string
   modelProviderId?: string
   modelId?: string
@@ -66,6 +69,7 @@ export interface AssistantUpdateRequest {
   name?: string
   emoji?: string
   description?: string
+  skillId?: string | null
   systemPrompt?: string
   modelProviderId?: string
   modelId?: string

@@ -115,21 +115,56 @@ class EmbeddingService:
             self._dimension = 384  # 假设维度
 
     def _load_cache(self):
-        """加载嵌入缓存"""
-        cache_file = self.cache_dir / "embedding_cache.json"
-        if cache_file.exists():
+        """加载嵌入缓存（二进制格式：cache_index.json + cache_embeddings.npy）
+
+        向下兼容：如果旧 JSON 缓存存在，自动迁移到新格式。
+        """
+        index_file = self.cache_dir / "cache_index.json"
+        data_file = self.cache_dir / "cache_embeddings.npy"
+        legacy_file = self.cache_dir / "embedding_cache.json"
+
+        # 优先加载新格式
+        if index_file.exists() and data_file.exists():
             try:
-                data = json.loads(cache_file.read_text(encoding="utf-8"))
+                index_map: dict[str, int] = json.loads(
+                    index_file.read_text(encoding="utf-8")
+                )
+                embeddings = np.load(str(data_file))
+                self._cache = {
+                    k: embeddings[row] for k, row in index_map.items()
+                    if row < len(embeddings)
+                }
+                return
+            except Exception:
+                self._cache = {}
+
+        # 迁移旧 JSON 缓存
+        if legacy_file.exists():
+            try:
+                data = json.loads(legacy_file.read_text(encoding="utf-8"))
                 self._cache = {k: np.array(v) for k, v in data.items()}
+                # 立即保存为新格式并删除旧文件
+                self._save_cache()
+                legacy_file.unlink(missing_ok=True)
+                return
             except Exception:
                 self._cache = {}
 
     def _save_cache(self):
-        """保存嵌入缓存"""
-        cache_file = self.cache_dir / "embedding_cache.json"
-        cache_data = {k: v.tolist() for k, v in self._cache.items()}
-        cache_file.write_text(
-            json.dumps(cache_data, ensure_ascii=False),
+        """保存嵌入缓存（二进制格式：cache_index.json + cache_embeddings.npy）"""
+        if not self._cache:
+            return
+
+        index_file = self.cache_dir / "cache_index.json"
+        data_file = self.cache_dir / "cache_embeddings.npy"
+
+        keys = list(self._cache.keys())
+        index_map = {k: i for i, k in enumerate(keys)}
+        embeddings = np.stack([self._cache[k] for k in keys])
+
+        np.save(str(data_file), embeddings)
+        index_file.write_text(
+            json.dumps(index_map, ensure_ascii=False),
             encoding="utf-8"
         )
 
@@ -247,19 +282,264 @@ class EmbeddingService:
 
 
 # =============================================================================
+# 远程 Embedding 提供商
+# =============================================================================
+
+class OpenAIEmbeddingService(EmbeddingService):
+    """OpenAI 兼容的远程 Embedding API
+
+    支持 OpenAI、Azure OpenAI 及所有兼容 /v1/embeddings 接口的提供商。
+    """
+
+    def __init__(
+        self,
+        model_name: str = "text-embedding-3-small",
+        base_url: str = "https://api.openai.com",
+        api_key: str = "",
+        dimensions: Optional[int] = None,
+        cache_dir: Optional[Path] = None,
+    ):
+        # 不调用 super().__init__ 的模型加载逻辑
+        self.model_name = model_name
+        self.use_gpu = False
+        self.cache_dir = cache_dir or get_settings().data_dir / "embeddings_cache"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._model = "remote_openai"
+        self._dimension = dimensions
+        self._cache: dict[str, np.ndarray] = {}
+        self._base_url = base_url.rstrip("/")
+        self._api_key = api_key
+        self._load_cache()
+
+    def _load_model(self):
+        pass  # 远程模型，无需加载
+
+    @property
+    def dimension(self) -> int:
+        return self._dimension or 1536
+
+    def embed_text(self, text: str, use_cache: bool = True) -> np.ndarray:
+        text_hash = self._text_hash(text)
+        if use_cache and text_hash in self._cache:
+            return self._cache[text_hash]
+
+        embeddings = self._call_api([text])
+        embedding = np.array(embeddings[0], dtype=np.float32)
+        # 归一化
+        norm = np.linalg.norm(embedding)
+        if norm > 0:
+            embedding = embedding / norm
+
+        if use_cache:
+            self._cache[text_hash] = embedding
+            if len(self._cache) % 100 == 0:
+                self._save_cache()
+        return embedding
+
+    def embed_batch(self, texts: list[str], use_cache: bool = True) -> list[np.ndarray]:
+        results: list[Optional[np.ndarray]] = []
+        uncached_texts = []
+        uncached_indices = []
+
+        for i, text in enumerate(texts):
+            text_hash = self._text_hash(text)
+            if use_cache and text_hash in self._cache:
+                results.append(self._cache[text_hash])
+            else:
+                results.append(None)
+                uncached_texts.append(text)
+                uncached_indices.append(i)
+
+        if uncached_texts:
+            # 分批（API 一般限制 2048 个输入）
+            batch_size = 100
+            all_embeddings = []
+            for i in range(0, len(uncached_texts), batch_size):
+                batch = uncached_texts[i:i + batch_size]
+                all_embeddings.extend(self._call_api(batch))
+
+            for idx, emb_data in zip(uncached_indices, all_embeddings):
+                embedding = np.array(emb_data, dtype=np.float32)
+                norm = np.linalg.norm(embedding)
+                if norm > 0:
+                    embedding = embedding / norm
+                results[idx] = embedding
+                if use_cache:
+                    text_hash = self._text_hash(texts[idx])
+                    self._cache[text_hash] = embedding
+
+        return results  # type: ignore
+
+    def _call_api(self, texts: list[str]) -> list[list[float]]:
+        """调用 OpenAI-compatible /v1/embeddings API"""
+        import httpx
+        import logging
+        logger = logging.getLogger(__name__)
+
+        url = f"{self._base_url}/v1/embeddings"
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+
+        body: dict = {"model": self.model_name, "input": texts}
+        if self._dimension:
+            body["dimensions"] = self._dimension
+
+        try:
+            resp = httpx.post(url, headers=headers, json=body, timeout=60.0)
+            resp.raise_for_status()
+            data = resp.json()
+            # 按 index 排序
+            sorted_data = sorted(data["data"], key=lambda x: x["index"])
+            return [item["embedding"] for item in sorted_data]
+        except Exception as e:
+            logger.error(f"[OpenAI Embedding] API error: {e}")
+            raise
+
+
+class OllamaEmbeddingService(EmbeddingService):
+    """Ollama 本地 Embedding API"""
+
+    def __init__(
+        self,
+        model_name: str = "nomic-embed-text",
+        base_url: str = "http://localhost:11434",
+        dimensions: Optional[int] = None,
+        cache_dir: Optional[Path] = None,
+    ):
+        self.model_name = model_name
+        self.use_gpu = False
+        self.cache_dir = cache_dir or get_settings().data_dir / "embeddings_cache"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._model = "remote_ollama"
+        self._dimension = dimensions
+        self._cache: dict[str, np.ndarray] = {}
+        self._base_url = base_url.rstrip("/")
+        self._load_cache()
+
+    def _load_model(self):
+        pass
+
+    @property
+    def dimension(self) -> int:
+        return self._dimension or 768
+
+    def embed_text(self, text: str, use_cache: bool = True) -> np.ndarray:
+        text_hash = self._text_hash(text)
+        if use_cache and text_hash in self._cache:
+            return self._cache[text_hash]
+
+        embedding = np.array(self._call_api(text), dtype=np.float32)
+        norm = np.linalg.norm(embedding)
+        if norm > 0:
+            embedding = embedding / norm
+
+        if use_cache:
+            self._cache[text_hash] = embedding
+            if len(self._cache) % 100 == 0:
+                self._save_cache()
+        return embedding
+
+    def embed_batch(self, texts: list[str], use_cache: bool = True) -> list[np.ndarray]:
+        # Ollama doesn't support batch, call one by one
+        return [self.embed_text(t, use_cache) for t in texts]
+
+    def _call_api(self, text: str) -> list[float]:
+        """调用 Ollama /api/embed API"""
+        import httpx
+        import logging
+        logger = logging.getLogger(__name__)
+
+        url = f"{self._base_url}/api/embed"
+        body = {"model": self.model_name, "input": text}
+
+        try:
+            resp = httpx.post(url, json=body, timeout=60.0)
+            resp.raise_for_status()
+            data = resp.json()
+            # Ollama 返回 {embeddings: [[...]]}
+            return data["embeddings"][0]
+        except Exception as e:
+            logger.error(f"[Ollama Embedding] API error: {e}")
+            raise
+
+
+# =============================================================================
+# Embedding 工厂
+# =============================================================================
+
+def create_embedding_service(
+    provider: str = "local",
+    model_id: str = "",
+    base_url: str = "",
+    api_key: str = "",
+    dimensions: Optional[int] = None,
+) -> EmbeddingService:
+    """根据 provider 创建对应的 EmbeddingService 实例
+
+    Args:
+        provider: "local", "openai", "ollama"
+        model_id: 模型名/ID
+        base_url: API 地址
+        api_key: API Key
+        dimensions: 向量维度
+    """
+    provider = (provider or "local").lower().strip()
+
+    if provider == "openai" and base_url and model_id:
+        return OpenAIEmbeddingService(
+            model_name=model_id,
+            base_url=base_url,
+            api_key=api_key,
+            dimensions=dimensions,
+        )
+    elif provider == "ollama" and base_url and model_id:
+        return OllamaEmbeddingService(
+            model_name=model_id,
+            base_url=base_url,
+            dimensions=dimensions,
+        )
+    else:
+        # Default: local sentence-transformers
+        return EmbeddingService(
+            model_name=model_id or "BAAI/bge-small-zh-v1.5",
+        )
+
+
+# =============================================================================
 # 向量索引
 # =============================================================================
 
 class VectorIndex:
-    """向量索引，支持高效的相似度搜索"""
+    """向量索引，支持高效的相似度搜索
 
-    def __init__(self, dimension: int, use_faiss: bool = True):
+    支持三种索引类型：
+    - "flat": 始终使用 IndexFlatIP（精确搜索，适合小规模数据）
+    - "hnsw": 始终使用 IndexHNSWFlat（近似搜索，适合大规模数据）
+    - "auto": 初始使用 Flat，当向量数 > 10000 时自动升级为 HNSW
+    """
+
+    # HNSW 参数
+    HNSW_M = 32
+    HNSW_EF_CONSTRUCTION = 200
+    HNSW_EF_SEARCH = 64
+    # auto 模式升级阈值
+    AUTO_UPGRADE_THRESHOLD = 10000
+
+    def __init__(
+        self,
+        dimension: int,
+        use_faiss: bool = True,
+        index_type: str = "auto",
+    ):
         self.dimension = dimension
         self.use_faiss = use_faiss
+        self.index_type = index_type.lower()  # "flat", "hnsw", "auto"
 
         self._index = None
         self._id_map: list[str] = []  # index -> item_id
         self._item_data: dict[str, dict] = {}  # item_id -> data
+        self._current_index_type: str = "flat"  # 实际使用的索引类型
 
         self._init_index()
 
@@ -268,14 +548,65 @@ class VectorIndex:
         if self.use_faiss:
             try:
                 import faiss
-                # 使用内积（因为嵌入已归一化，等价于余弦相似度）
-                self._index = faiss.IndexFlatIP(self.dimension)
+
+                if self.index_type == "hnsw":
+                    self._index = self._create_hnsw_index()
+                    self._current_index_type = "hnsw"
+                else:
+                    # "flat" 或 "auto"（auto 初始用 flat）
+                    self._index = faiss.IndexFlatIP(self.dimension)
+                    self._current_index_type = "flat"
             except ImportError:
                 self.use_faiss = False
 
         if not self.use_faiss:
             # Fallback: 简单的numpy实现
             self._embeddings: list[np.ndarray] = []
+
+    def _create_hnsw_index(self):
+        """创建 HNSW 索引"""
+        import faiss
+        index = faiss.IndexHNSWFlat(self.dimension, self.HNSW_M, faiss.METRIC_INNER_PRODUCT)
+        index.hnsw.efConstruction = self.HNSW_EF_CONSTRUCTION
+        index.hnsw.efSearch = self.HNSW_EF_SEARCH
+        return index
+
+    def _maybe_upgrade_index(self):
+        """auto 模式下检查是否需要从 Flat 升级为 HNSW
+
+        当向量数超过阈值时，将所有向量重建到 HNSW 索引中。
+        """
+        if self.index_type != "auto":
+            return
+        if self._current_index_type != "flat":
+            return
+        if not self.use_faiss:
+            return
+        if len(self._id_map) <= self.AUTO_UPGRADE_THRESHOLD:
+            return
+
+        import faiss
+        import logging
+        logger = logging.getLogger(__name__)
+
+        logger.info(
+            f"[VectorIndex] auto 升级: flat → hnsw "
+            f"(vectors={len(self._id_map)}, threshold={self.AUTO_UPGRADE_THRESHOLD})"
+        )
+
+        # 从旧索引提取所有向量
+        n = self._index.ntotal
+        all_vectors = faiss.rev_swig_ptr(
+            self._index.get_xb(), n * self.dimension
+        ).reshape(n, self.dimension).copy()
+
+        # 创建 HNSW 索引并批量添加
+        new_index = self._create_hnsw_index()
+        new_index.add(all_vectors.astype('float32'))
+
+        self._index = new_index
+        self._current_index_type = "hnsw"
+        logger.info(f"[VectorIndex] auto 升级完成: hnsw index ntotal={new_index.ntotal}")
 
     def add(self, item_id: str, embedding: np.ndarray, data: dict) -> None:
         """添加项到索引"""
@@ -298,13 +629,33 @@ class VectorIndex:
             else:
                 self._embeddings.append(embedding)
 
+        # auto 模式检查是否需要升级
+        self._maybe_upgrade_index()
+
     def add_batch(
         self,
         items: list[tuple[str, np.ndarray, dict]]
     ) -> None:
         """批量添加"""
         for item_id, embedding, data in items:
-            self.add(item_id, embedding, data)
+            # 内联添加逻辑，避免每次都检查升级
+            if item_id in self._item_data:
+                idx = self._id_map.index(item_id)
+                if self.use_faiss:
+                    pass
+                else:
+                    self._embeddings[idx] = embedding
+                self._item_data[item_id] = data
+            else:
+                self._id_map.append(item_id)
+                self._item_data[item_id] = data
+                if self.use_faiss:
+                    self._index.add(embedding.reshape(1, -1).astype('float32'))
+                else:
+                    self._embeddings.append(embedding)
+
+        # 批量添加后统一检查一次升级
+        self._maybe_upgrade_index()
 
     def search(
         self,
@@ -312,6 +663,8 @@ class VectorIndex:
         top_k: int = 5
     ) -> list[tuple[str, float]]:
         """搜索最相似的项
+
+        对 Flat 和 HNSW 索引类型透明，接口一致。
 
         Returns:
             [(item_id, score), ...]
@@ -338,6 +691,11 @@ class VectorIndex:
             ]
 
         return results
+
+    @property
+    def current_index_type(self) -> str:
+        """当前实际使用的索引类型（flat 或 hnsw）"""
+        return self._current_index_type
 
     def get_item(self, item_id: str) -> Optional[dict]:
         """获取项数据"""

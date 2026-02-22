@@ -640,6 +640,56 @@ class DatabaseService:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_memory_facts_assistant ON memory_facts(assistant_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_memory_facts_category ON memory_facts(category)")
 
+            # ==================== Skills 表 ====================
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS skills (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    emoji TEXT DEFAULT '🤖',
+                    avatar TEXT,
+                    color TEXT,
+                    system_prompt TEXT DEFAULT '',
+                    prompt_variables_json TEXT DEFAULT '[]',
+                    hide_context INTEGER DEFAULT 0,
+                    default_model_id TEXT,
+                    default_provider_id TEXT,
+                    temperature REAL,
+                    max_tokens INTEGER,
+                    top_p REAL,
+                    frequency_penalty REAL,
+                    presence_penalty REAL,
+                    tool_ids_json TEXT DEFAULT '[]',
+                    knowledge_base_ids_json TEXT DEFAULT '[]',
+                    mcp_server_ids_json TEXT DEFAULT '[]',
+                    mcp_mode TEXT DEFAULT 'off',
+                    web_search_enabled INTEGER DEFAULT 0,
+                    max_context_messages INTEGER,
+                    context_strategy TEXT DEFAULT 'none',
+                    include_date_time INTEGER DEFAULT 0,
+                    include_summary INTEGER DEFAULT 0,
+                    context_instructions TEXT,
+                    output_format TEXT,
+                    output_language TEXT,
+                    stream_enabled INTEGER DEFAULT 1,
+                    show_thinking INTEGER DEFAULT 0,
+                    is_system INTEGER DEFAULT 0,
+                    enabled INTEGER DEFAULT 1,
+                    category TEXT DEFAULT 'custom',
+                    tags_json TEXT DEFAULT '[]',
+                    sort_order INTEGER DEFAULT 0,
+                    usage_count INTEGER DEFAULT 0,
+                    last_used_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            """)
+
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_skills_category ON skills(category)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_skills_enabled ON skills(enabled)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_skills_sort_order ON skills(sort_order)")
+
             # ==================== 知识库相关表 ====================
 
             cursor.execute("""
@@ -652,9 +702,18 @@ class DatabaseService:
                     dimensions INTEGER DEFAULT 384,
                     chunk_size INTEGER DEFAULT 500,
                     chunk_overlap INTEGER DEFAULT 50,
+                    chunk_method TEXT DEFAULT 'recursive',
                     top_k INTEGER DEFAULT 5,
                     threshold REAL DEFAULT 0.5,
+                    semantic_weight REAL DEFAULT 0.7,
+                    keyword_weight REAL DEFAULT 0.3,
                     rerank_strategy TEXT DEFAULT 'none',
+                    reranker_model_id TEXT DEFAULT '',
+                    reranker_provider_id TEXT DEFAULT '',
+                    reranker_base_url TEXT DEFAULT '',
+                    reranker_api_key TEXT DEFAULT '',
+                    query_rewrite_enabled INTEGER DEFAULT 1,
+                    index_type TEXT DEFAULT 'auto',
                     document_count INTEGER DEFAULT 0,
                     total_chunks INTEGER DEFAULT 0,
                     created_at TEXT NOT NULL,
@@ -706,6 +765,87 @@ class DatabaseService:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_items_hash ON knowledge_items(hash)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_item ON knowledge_chunks(item_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_base ON knowledge_chunks(base_id)")
+
+            # ==================== Graph RAG 表 ====================
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_entities (
+                    id TEXT PRIMARY KEY,
+                    base_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    chunk_ids TEXT NOT NULL DEFAULT '[]',
+                    properties TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT,
+                    FOREIGN KEY (base_id) REFERENCES knowledge_bases(id) ON DELETE CASCADE
+                )
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_relations (
+                    id TEXT PRIMARY KEY,
+                    base_id TEXT NOT NULL,
+                    source_entity_id TEXT NOT NULL,
+                    target_entity_id TEXT NOT NULL,
+                    relation_type TEXT NOT NULL,
+                    chunk_ids TEXT NOT NULL DEFAULT '[]',
+                    properties TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (base_id) REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+                    FOREIGN KEY (source_entity_id) REFERENCES knowledge_entities(id) ON DELETE CASCADE,
+                    FOREIGN KEY (target_entity_id) REFERENCES knowledge_entities(id) ON DELETE CASCADE
+                )
+            """)
+
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_entities_base ON knowledge_entities(base_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_entities_name_type ON knowledge_entities(base_id, name, type)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_relations_base ON knowledge_relations(base_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_relations_source ON knowledge_relations(source_entity_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_relations_target ON knowledge_relations(target_entity_id)")
+
+            # ==================== 迁移：knowledge_bases 搜索权重列 ====================
+            cursor.execute("PRAGMA table_info(knowledge_bases)")
+            kb_columns = [col[1] for col in cursor.fetchall()]
+            if 'semantic_weight' not in kb_columns:
+                cursor.execute("ALTER TABLE knowledge_bases ADD COLUMN semantic_weight REAL DEFAULT 0.7")
+            if 'keyword_weight' not in kb_columns:
+                cursor.execute("ALTER TABLE knowledge_bases ADD COLUMN keyword_weight REAL DEFAULT 0.3")
+            if 'reranker_model_id' not in kb_columns:
+                cursor.execute("ALTER TABLE knowledge_bases ADD COLUMN reranker_model_id TEXT DEFAULT ''")
+            if 'reranker_provider_id' not in kb_columns:
+                cursor.execute("ALTER TABLE knowledge_bases ADD COLUMN reranker_provider_id TEXT DEFAULT ''")
+            if 'reranker_base_url' not in kb_columns:
+                cursor.execute("ALTER TABLE knowledge_bases ADD COLUMN reranker_base_url TEXT DEFAULT ''")
+            if 'reranker_api_key' not in kb_columns:
+                cursor.execute("ALTER TABLE knowledge_bases ADD COLUMN reranker_api_key TEXT DEFAULT ''")
+            if 'query_rewrite_enabled' not in kb_columns:
+                cursor.execute("ALTER TABLE knowledge_bases ADD COLUMN query_rewrite_enabled INTEGER DEFAULT 1")
+            if 'chunk_method' not in kb_columns:
+                cursor.execute("ALTER TABLE knowledge_bases ADD COLUMN chunk_method TEXT DEFAULT 'recursive'")
+            if 'index_type' not in kb_columns:
+                cursor.execute("ALTER TABLE knowledge_bases ADD COLUMN index_type TEXT DEFAULT 'auto'")
+            if 'enable_graph_rag' not in kb_columns:
+                cursor.execute("ALTER TABLE knowledge_bases ADD COLUMN enable_graph_rag INTEGER DEFAULT 0")
+
+            # ==================== 迁移：knowledge_items retry_count 列 ====================
+            cursor.execute("PRAGMA table_info(knowledge_items)")
+            ki_columns = [col[1] for col in cursor.fetchall()]
+            if 'retry_count' not in ki_columns:
+                cursor.execute("ALTER TABLE knowledge_items ADD COLUMN retry_count INTEGER DEFAULT 0")
+
+            # ==================== 迁移：knowledge_chunks content_hash 列 ====================
+            cursor.execute("PRAGMA table_info(knowledge_chunks)")
+            kc_columns = [col[1] for col in cursor.fetchall()]
+            if 'content_hash' not in kc_columns:
+                cursor.execute("ALTER TABLE knowledge_chunks ADD COLUMN content_hash TEXT")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_hash ON knowledge_chunks(item_id, content_hash)")
+
+            # ==================== 迁移：assistants skill_id 列 ====================
+            cursor.execute("PRAGMA table_info(assistants)")
+            asst_columns = [col[1] for col in cursor.fetchall()]
+            if 'skill_id' not in asst_columns:
+                cursor.execute("ALTER TABLE assistants ADD COLUMN skill_id TEXT")
 
             conn.commit()
 
@@ -2563,17 +2703,18 @@ class DatabaseService:
                 cursor = conn.cursor()
                 cursor.execute("""
                     INSERT INTO assistants (
-                        id, name, emoji, description, system_prompt,
+                        id, name, emoji, description, skill_id, system_prompt,
                         model_provider_id, model_id, settings_json,
                         mcp_mode, mcp_servers_json, tags_json,
                         is_built_in, is_default, sort_order, memory_enabled,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     data['id'],
                     data['name'],
                     data.get('emoji', '🤖'),
                     data.get('description', ''),
+                    data.get('skillId'),
                     data.get('systemPrompt', ''),
                     data.get('modelProviderId'),
                     data.get('modelId'),
@@ -2603,6 +2744,7 @@ class DatabaseService:
                 params = []
 
                 field_mapping = {
+                    'skillId': 'skill_id',
                     'systemPrompt': 'system_prompt',
                     'modelProviderId': 'model_provider_id',
                     'modelId': 'model_id',
@@ -2685,6 +2827,7 @@ class DatabaseService:
             'name': row['name'],
             'emoji': row.get('emoji', '🤖'),
             'description': row.get('description', ''),
+            'skillId': row.get('skill_id'),
             'systemPrompt': row.get('system_prompt', ''),
             'modelProviderId': row.get('model_provider_id'),
             'modelId': row.get('model_id'),
@@ -3408,19 +3551,37 @@ class DatabaseService:
         """批量插入知识库文本块"""
         if not chunks:
             return
+
+    def delete_knowledge_chunks_by_item(self, item_id: str) -> bool:
+        """删除某个 item 的所有 chunks（不删除 item 本身）"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM knowledge_chunks WHERE item_id = ?", (item_id,))
+                conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"Error deleting chunks for item {item_id}: {e}")
+            return False
+
+    def add_knowledge_chunks(self, chunks: list[dict]) -> None:
+        """批量插入知识库文本块"""
+        if not chunks:
+            return
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.executemany("""
                 INSERT INTO knowledge_chunks (
                     id, item_id, base_id, chunk_index, content,
-                    embedding, page, metadata_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    embedding, page, metadata_json, created_at, content_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, [
                 (
                     c['id'], c['item_id'], c['base_id'], c['chunk_index'],
                     c['content'], c.get('embedding'), c.get('page'),
                     c.get('metadata_json', '{}'),
                     c.get('created_at', datetime.now().isoformat()),
+                    c.get('content_hash'),
                 )
                 for c in chunks
             ])
@@ -3453,6 +3614,468 @@ class DatabaseService:
                 "SELECT COUNT(*) FROM knowledge_chunks WHERE base_id = ?", (base_id,)
             )
             return cursor.fetchone()[0]
+
+    def get_knowledge_chunks_by_item(self, item_id: str) -> list[dict]:
+        """获取指定文档条目的所有文本块"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM knowledge_chunks WHERE item_id = ? ORDER BY chunk_index",
+                (item_id,),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def delete_knowledge_chunks_by_ids(self, chunk_ids: list[str]) -> None:
+        """按 ID 列表批量删除文本块"""
+        if not chunk_ids:
+            return
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            placeholders = ','.join('?' for _ in chunk_ids)
+            cursor.execute(
+                f"DELETE FROM knowledge_chunks WHERE id IN ({placeholders})",
+                chunk_ids,
+            )
+            conn.commit()
+
+    def get_knowledge_chunk_by_id(self, chunk_id: str) -> Optional[dict]:
+        """根据 ID 获取单个文本块"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM knowledge_chunks WHERE id = ?", (chunk_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    # ==================== Graph RAG: 实体与关系 CRUD ====================
+
+    def upsert_knowledge_entity(self, base_id: str, name: str, entity_type: str, chunk_id: str) -> str:
+        """插入或更新实体（同名同类型去重合并 chunk_ids）
+
+        Returns:
+            实体 ID
+        """
+        import uuid as _uuid
+        now = datetime.now().isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM knowledge_entities WHERE base_id = ? AND name = ? AND type = ?",
+                (base_id, name, entity_type),
+            )
+            row = cursor.fetchone()
+            if row:
+                entity = dict(row)
+                chunk_ids = json.loads(entity.get("chunk_ids", "[]"))
+                if chunk_id not in chunk_ids:
+                    chunk_ids.append(chunk_id)
+                cursor.execute(
+                    "UPDATE knowledge_entities SET chunk_ids = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(chunk_ids), now, entity["id"]),
+                )
+                conn.commit()
+                return entity["id"]
+            else:
+                entity_id = f"ent_{_uuid.uuid4().hex[:12]}"
+                cursor.execute(
+                    """INSERT INTO knowledge_entities (id, base_id, name, type, chunk_ids, properties, created_at)
+                       VALUES (?, ?, ?, ?, ?, '{}', ?)""",
+                    (entity_id, base_id, name, entity_type, json.dumps([chunk_id]), now),
+                )
+                conn.commit()
+                return entity_id
+
+    def find_knowledge_entity(self, base_id: str, name: str) -> Optional[dict]:
+        """按名称查找实体（忽略类型）"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM knowledge_entities WHERE base_id = ? AND name = ? LIMIT 1",
+                (base_id, name),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def get_knowledge_entity_by_id(self, entity_id: str) -> Optional[dict]:
+        """根据 ID 获取实体"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM knowledge_entities WHERE id = ?", (entity_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def add_knowledge_relation(
+        self, base_id: str, source_entity_id: str, target_entity_id: str,
+        relation_type: str, chunk_id: str
+    ) -> str:
+        """添加实体关系（去重：同源同目标同类型合并 chunk_ids）"""
+        import uuid as _uuid
+        now = datetime.now().isoformat()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                """SELECT * FROM knowledge_relations
+                   WHERE base_id = ? AND source_entity_id = ? AND target_entity_id = ? AND relation_type = ?""",
+                (base_id, source_entity_id, target_entity_id, relation_type),
+            )
+            row = cursor.fetchone()
+            if row:
+                rel = dict(row)
+                chunk_ids = json.loads(rel.get("chunk_ids", "[]"))
+                if chunk_id not in chunk_ids:
+                    chunk_ids.append(chunk_id)
+                cursor.execute(
+                    "UPDATE knowledge_relations SET chunk_ids = ? WHERE id = ?",
+                    (json.dumps(chunk_ids), rel["id"]),
+                )
+                conn.commit()
+                return rel["id"]
+            else:
+                rel_id = f"rel_{_uuid.uuid4().hex[:12]}"
+                cursor.execute(
+                    """INSERT INTO knowledge_relations
+                       (id, base_id, source_entity_id, target_entity_id, relation_type, chunk_ids, properties, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, '{}', ?)""",
+                    (rel_id, base_id, source_entity_id, target_entity_id, relation_type, json.dumps([chunk_id]), now),
+                )
+                conn.commit()
+                return rel_id
+
+    def get_entities_by_chunk(self, base_id: str, chunk_id: str) -> list[dict]:
+        """获取与指定 chunk 关联的所有实体"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM knowledge_entities WHERE base_id = ?",
+                (base_id,),
+            )
+            results = []
+            for row in cursor.fetchall():
+                entity = dict(row)
+                chunk_ids = json.loads(entity.get("chunk_ids", "[]"))
+                if chunk_id in chunk_ids:
+                    results.append(entity)
+            return results
+
+    def get_related_entities(self, base_id: str, entity_id: str) -> list[dict]:
+        """获取与指定实体有关系的所有相关实体（双向）"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            # 查找作为源或目标的关系
+            cursor.execute(
+                """SELECT DISTINCT e.* FROM knowledge_entities e
+                   JOIN knowledge_relations r ON (
+                       (r.source_entity_id = ? AND r.target_entity_id = e.id) OR
+                       (r.target_entity_id = ? AND r.source_entity_id = e.id)
+                   )
+                   WHERE r.base_id = ?""",
+                (entity_id, entity_id, base_id),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def list_knowledge_entities(self, base_id: str, limit: int = 500) -> list[dict]:
+        """列出知识库的所有实体"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM knowledge_entities WHERE base_id = ? ORDER BY created_at DESC LIMIT ?",
+                (base_id, limit),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def list_knowledge_relations(self, base_id: str, limit: int = 1000) -> list[dict]:
+        """列出知识库的所有关系"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM knowledge_relations WHERE base_id = ? ORDER BY created_at DESC LIMIT ?",
+                (base_id, limit),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def delete_knowledge_graph(self, base_id: str) -> None:
+        """删除知识库的所有图谱数据"""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM knowledge_relations WHERE base_id = ?", (base_id,))
+            cursor.execute("DELETE FROM knowledge_entities WHERE base_id = ?", (base_id,))
+            conn.commit()
+
+    # ==================== Skill CRUD ====================
+
+    def get_skills(self) -> list[dict]:
+        """获取所有 Skill"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM skills
+                ORDER BY sort_order ASC, created_at DESC
+            """)
+            return [self._row_to_skill(dict(row)) for row in cursor.fetchall()]
+
+    def get_skill(self, skill_id: str) -> Optional[dict]:
+        """获取单个 Skill"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM skills WHERE id = ?", (skill_id,))
+            row = cursor.fetchone()
+            return self._row_to_skill(dict(row)) if row else None
+
+    def add_skill(self, data: dict) -> bool:
+        """添加 Skill"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO skills (
+                        id, name, description, emoji, avatar, color,
+                        system_prompt, prompt_variables_json, hide_context,
+                        default_model_id, default_provider_id,
+                        temperature, max_tokens, top_p, frequency_penalty, presence_penalty,
+                        tool_ids_json, knowledge_base_ids_json, mcp_server_ids_json,
+                        mcp_mode, web_search_enabled,
+                        max_context_messages, context_strategy,
+                        include_date_time, include_summary, context_instructions,
+                        output_format, output_language, stream_enabled, show_thinking,
+                        is_system, enabled, category, tags_json, sort_order,
+                        usage_count, last_used_at,
+                        created_at, updated_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?,
+                        ?, ?,
+                        ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?,
+                        ?, ?
+                    )
+                """, (
+                    data['id'],
+                    data['name'],
+                    data.get('description', ''),
+                    data.get('emoji', '🤖'),
+                    data.get('avatar'),
+                    data.get('color'),
+                    data.get('systemPrompt', ''),
+                    json.dumps(data.get('promptVariables', []), ensure_ascii=False),
+                    1 if data.get('hideContext') else 0,
+                    data.get('defaultModelId'),
+                    data.get('defaultProviderId'),
+                    data.get('temperature'),
+                    data.get('maxTokens'),
+                    data.get('topP'),
+                    data.get('frequencyPenalty'),
+                    data.get('presencePenalty'),
+                    json.dumps(data.get('toolIds', []), ensure_ascii=False),
+                    json.dumps(data.get('knowledgeBaseIds', []), ensure_ascii=False),
+                    json.dumps(data.get('mcpServerIds', []), ensure_ascii=False),
+                    data.get('mcpMode', 'off'),
+                    1 if data.get('webSearchEnabled') else 0,
+                    data.get('maxContextMessages'),
+                    data.get('contextStrategy', 'none'),
+                    1 if data.get('includeDateTime') else 0,
+                    1 if data.get('includeSummary') else 0,
+                    data.get('contextInstructions'),
+                    data.get('outputFormat'),
+                    data.get('outputLanguage'),
+                    1 if data.get('streamEnabled', True) else 0,
+                    1 if data.get('showThinking') else 0,
+                    1 if data.get('isSystem') else 0,
+                    1 if data.get('enabled', True) else 0,
+                    data.get('category', 'custom'),
+                    json.dumps(data.get('tags', []), ensure_ascii=False),
+                    data.get('sortOrder', 0),
+                    data.get('usageCount', 0),
+                    data.get('lastUsedAt'),
+                    data.get('createdAt', datetime.now().isoformat()),
+                    data.get('updatedAt'),
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"Error adding skill: {e}")
+            return False
+
+    def update_skill(self, skill_id: str, update_data: dict) -> bool:
+        """更新 Skill"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                sets = []
+                params = []
+
+                # camelCase → snake_case 映射
+                field_mapping = {
+                    'systemPrompt': 'system_prompt',
+                    'promptVariables': 'prompt_variables_json',
+                    'hideContext': 'hide_context',
+                    'defaultModelId': 'default_model_id',
+                    'defaultProviderId': 'default_provider_id',
+                    'maxTokens': 'max_tokens',
+                    'topP': 'top_p',
+                    'frequencyPenalty': 'frequency_penalty',
+                    'presencePenalty': 'presence_penalty',
+                    'toolIds': 'tool_ids_json',
+                    'knowledgeBaseIds': 'knowledge_base_ids_json',
+                    'mcpServerIds': 'mcp_server_ids_json',
+                    'mcpMode': 'mcp_mode',
+                    'webSearchEnabled': 'web_search_enabled',
+                    'maxContextMessages': 'max_context_messages',
+                    'contextStrategy': 'context_strategy',
+                    'includeDateTime': 'include_date_time',
+                    'includeSummary': 'include_summary',
+                    'contextInstructions': 'context_instructions',
+                    'outputFormat': 'output_format',
+                    'outputLanguage': 'output_language',
+                    'streamEnabled': 'stream_enabled',
+                    'showThinking': 'show_thinking',
+                    'isSystem': 'is_system',
+                    'sortOrder': 'sort_order',
+                    'usageCount': 'usage_count',
+                    'lastUsedAt': 'last_used_at',
+                    'tags': 'tags_json',
+                }
+
+                # 需要 JSON 序列化的字段
+                json_fields = {'promptVariables', 'toolIds', 'knowledgeBaseIds', 'mcpServerIds', 'tags'}
+                # 需要 bool→int 的字段
+                bool_fields = {
+                    'hideContext', 'webSearchEnabled', 'includeDateTime', 'includeSummary',
+                    'streamEnabled', 'showThinking', 'isSystem', 'enabled',
+                }
+
+                for key, value in update_data.items():
+                    if key in ('id', 'createdAt', 'updatedAt'):
+                        continue
+
+                    db_key = field_mapping.get(key, key)
+
+                    if key in json_fields:
+                        value = json.dumps(value, ensure_ascii=False)
+                    elif key in bool_fields:
+                        value = 1 if value else 0
+
+                    sets.append(f"{db_key} = ?")
+                    params.append(value)
+
+                if not sets:
+                    return True
+
+                sets.append("updated_at = ?")
+                params.append(datetime.now().isoformat())
+                params.append(skill_id)
+
+                cursor.execute(f"UPDATE skills SET {', '.join(sets)} WHERE id = ?", params)
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error updating skill: {e}")
+            return False
+
+    def delete_skill(self, skill_id: str) -> bool:
+        """删除 Skill"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM skills WHERE id = ?", (skill_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error deleting skill: {e}")
+            return False
+
+    def record_skill_usage(self, skill_id: str) -> bool:
+        """记录 Skill 使用"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    UPDATE skills
+                    SET usage_count = usage_count + 1,
+                        last_used_at = ?
+                    WHERE id = ?
+                """, (datetime.now().isoformat(), skill_id))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error recording skill usage: {e}")
+            return False
+
+    def _row_to_skill(self, row: dict) -> dict:
+        """将数据库行转换为 Skill 字典 (snake_case → camelCase)"""
+        skill = {
+            'id': row['id'],
+            'name': row['name'],
+            'description': row.get('description', ''),
+            'emoji': row.get('emoji', '🤖'),
+            'avatar': row.get('avatar'),
+            'color': row.get('color'),
+            'systemPrompt': row.get('system_prompt', ''),
+            'promptVariables': [],
+            'hideContext': bool(row.get('hide_context')),
+            'defaultModelId': row.get('default_model_id'),
+            'defaultProviderId': row.get('default_provider_id'),
+            'temperature': row.get('temperature'),
+            'maxTokens': row.get('max_tokens'),
+            'topP': row.get('top_p'),
+            'frequencyPenalty': row.get('frequency_penalty'),
+            'presencePenalty': row.get('presence_penalty'),
+            'toolIds': [],
+            'knowledgeBaseIds': [],
+            'mcpServerIds': [],
+            'mcpMode': row.get('mcp_mode', 'off'),
+            'webSearchEnabled': bool(row.get('web_search_enabled')),
+            'maxContextMessages': row.get('max_context_messages'),
+            'contextStrategy': row.get('context_strategy', 'none'),
+            'includeDateTime': bool(row.get('include_date_time')),
+            'includeSummary': bool(row.get('include_summary')),
+            'contextInstructions': row.get('context_instructions'),
+            'outputFormat': row.get('output_format'),
+            'outputLanguage': row.get('output_language'),
+            'streamEnabled': bool(row.get('stream_enabled', 1)),
+            'showThinking': bool(row.get('show_thinking')),
+            'isSystem': bool(row.get('is_system')),
+            'enabled': bool(row.get('enabled', 1)),
+            'category': row.get('category', 'custom'),
+            'tags': [],
+            'sortOrder': row.get('sort_order', 0),
+            'usageCount': row.get('usage_count', 0),
+            'lastUsedAt': row.get('last_used_at'),
+            'createdAt': row.get('created_at'),
+            'updatedAt': row.get('updated_at'),
+        }
+
+        # 解析 JSON 字段
+        for json_col, camel_key in [
+            ('prompt_variables_json', 'promptVariables'),
+            ('tool_ids_json', 'toolIds'),
+            ('knowledge_base_ids_json', 'knowledgeBaseIds'),
+            ('mcp_server_ids_json', 'mcpServerIds'),
+            ('tags_json', 'tags'),
+        ]:
+            if row.get(json_col):
+                try:
+                    skill[camel_key] = json.loads(row[json_col])
+                except json.JSONDecodeError:
+                    pass
+
+        return skill
 
 
 # 全局数据库实例

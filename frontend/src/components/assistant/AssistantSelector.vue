@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import type { Assistant } from '@/types/assistant'
+import { computed, onMounted } from 'vue'
+import { useAssistantsStore } from '@/stores/assistants'
 
 const props = defineProps<{
-  assistants: Assistant[]
   modelValue: string | null
 }>()
 
@@ -11,30 +10,35 @@ const emit = defineEmits<{
   'update:modelValue': [value: string | null]
 }>()
 
+const store = useAssistantsStore()
+onMounted(() => store.initialize())
+
+const assistants = computed(() => store.assistants)
 const selected = computed(() =>
-  props.modelValue ? props.assistants.find(a => a.id === props.modelValue) : null
+  props.modelValue ? store.getAssistantById(props.modelValue) : null
 )
 </script>
 
 <template>
   <div class="assistant-selector">
+    <span class="selector-icon material-symbols-outlined" title="助手">assistant</span>
     <select
       class="selector-select"
       :value="modelValue ?? ''"
       @change="emit('update:modelValue', ($event.target as HTMLSelectElement).value || null)"
+      title="选择助手"
     >
-      <option value="">No assistant</option>
+      <option value="">无助手</option>
       <option v-for="a in assistants" :key="a.id" :value="a.id">
         {{ a.emoji }} {{ a.name }}
       </option>
     </select>
     <div v-if="selected" class="selector-info">
-      <span class="context-badge" :title="`Context: ${selected.settings?.contextCount ?? 5} rounds`">
-        <span class="material-symbols-outlined">history</span>
-        {{ selected.settings?.contextCount ?? 5 }}
+      <span v-if="selected.skillId" class="skill-badge" title="Has base skill">
+        <span class="material-symbols-outlined">psychology</span>
       </span>
       <span v-if="selected.memoryEnabled" class="memory-badge" title="Memory enabled">
-        <span class="material-symbols-outlined">psychology</span>
+        <span class="material-symbols-outlined">neurology</span>
       </span>
     </div>
   </div>
@@ -44,19 +48,29 @@ const selected = computed(() =>
 .assistant-selector {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  min-width: 0;
+}
+
+.selector-icon {
+  font-size: 16px;
+  color: var(--c-text-muted);
+  flex-shrink: 0;
 }
 
 .selector-select {
   background: var(--bg-panel);
   border: 1px solid var(--c-border);
   border-radius: 4px;
-  padding: 4px 8px;
+  padding: 4px 6px;
   color: var(--c-text);
   font-size: 12px;
   cursor: pointer;
   outline: none;
-  max-width: 180px;
+  max-width: 140px;
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
 }
 
 .selector-select:focus {
@@ -69,7 +83,7 @@ const selected = computed(() =>
   gap: 4px;
 }
 
-.context-badge,
+.skill-badge,
 .memory-badge {
   display: flex;
   align-items: center;
@@ -81,7 +95,7 @@ const selected = computed(() =>
   background: var(--c-primary-dim);
 }
 
-.context-badge .material-symbols-outlined,
+.skill-badge .material-symbols-outlined,
 .memory-badge .material-symbols-outlined {
   font-size: 14px;
 }

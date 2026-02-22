@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import type { Assistant, AssistantCreateRequest, AssistantUpdateRequest, AssistantSettings } from '@/types/assistant'
 import { DEFAULT_ASSISTANT_SETTINGS } from '@/types/assistant'
+import { useSkillsStore } from '@/stores/skills'
 
 const props = defineProps<{
   assistant?: Assistant | null
@@ -13,11 +14,13 @@ const emit = defineEmits<{
 }>()
 
 const isEditing = computed(() => !!props.assistant)
+const skillsStore = useSkillsStore()
 
 // Form state
 const name = ref(props.assistant?.name ?? '')
 const emoji = ref(props.assistant?.emoji ?? '🤖')
 const description = ref(props.assistant?.description ?? '')
+const skillId = ref<string | null>(props.assistant?.skillId ?? null)
 const systemPrompt = ref(props.assistant?.systemPrompt ?? '')
 const tags = ref(props.assistant?.tags?.join(', ') ?? '')
 const memoryEnabled = ref(props.assistant?.memoryEnabled ?? false)
@@ -28,6 +31,19 @@ const contextCount = ref(props.assistant?.settings?.contextCount ?? DEFAULT_ASSI
 const maxTokens = ref(props.assistant?.settings?.maxTokens ?? DEFAULT_ASSISTANT_SETTINGS.maxTokens)
 const temperature = ref(props.assistant?.settings?.temperature ?? DEFAULT_ASSISTANT_SETTINGS.temperature)
 const streamOutput = ref(props.assistant?.settings?.streamOutput ?? DEFAULT_ASSISTANT_SETTINGS.streamOutput)
+
+// Available skills for selection
+const availableSkills = computed(() => skillsStore.enabledSkills)
+
+// When skill selection changes, auto-fill defaults if creating new assistant
+watch(skillId, (newId) => {
+  if (!newId || isEditing.value) return
+  const skill = skillsStore.getSkill(newId)
+  if (!skill) return
+  // Only fill empty fields (don't overwrite user edits)
+  if (!systemPrompt.value) systemPrompt.value = skill.systemPrompt || ''
+  if (!description.value) description.value = skill.description || ''
+})
 
 // Emoji picker (simple list)
 const emojis = ['🤖', '📑', '💻', '🌐', '🧪', '📊', '🎯', '🔬', '📝', '🎨', '🧠', '⚡']
@@ -50,6 +66,7 @@ function handleSave() {
     name: name.value,
     emoji: emoji.value,
     description: description.value,
+    skillId: skillId.value,
     systemPrompt: systemPrompt.value,
     tags: parsedTags,
     memoryEnabled: memoryEnabled.value,
@@ -109,6 +126,20 @@ function handleSave() {
 
       <!-- Right: Settings -->
       <div class="editor-right">
+        <!-- Base Skill -->
+        <div class="field compact">
+          <label>BASE SKILL</label>
+          <select v-model="skillId" class="input">
+            <option :value="null">-- None (custom) --</option>
+            <option v-for="s in availableSkills" :key="s.id" :value="s.id">
+              {{ s.emoji || '🤖' }} {{ s.name }}
+            </option>
+          </select>
+          <div v-if="skillId" class="skill-hint text-muted">
+            Inherits prompt, model, and tools from this skill
+          </div>
+        </div>
+
         <!-- Description -->
         <div class="field compact">
           <label>DESCRIPTION</label>
@@ -320,7 +351,7 @@ function handleSave() {
   flex: 1;
   width: 100%;
   min-height: 120px;
-  background: rgba(0,0,0,0.2);
+  background: var(--bg-main);
   border: 1px solid var(--c-border);
   border-radius: 8px;
   padding: 12px;
@@ -355,7 +386,7 @@ function handleSave() {
 }
 
 .input {
-  background: rgba(0,0,0,0.2);
+  background: var(--bg-main);
   border: 1px solid var(--c-border);
   border-radius: 6px;
   padding: 6px 10px;
@@ -369,9 +400,15 @@ function handleSave() {
   border-color: var(--c-primary);
 }
 
+.skill-hint {
+  font-size: 10px;
+  line-height: 1.3;
+  margin-top: 2px;
+}
+
 /* Settings Group */
 .settings-group {
-  background: rgba(0,0,0,0.15);
+  background: var(--bg-main);
   border: 1px solid var(--c-border);
   border-radius: 8px;
   padding: 10px;
@@ -423,7 +460,7 @@ function handleSave() {
 }
 
 .select-mini {
-  background: rgba(0,0,0,0.2);
+  background: var(--bg-main);
   border: 1px solid var(--c-border);
   border-radius: 4px;
   padding: 4px 6px;

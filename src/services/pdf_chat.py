@@ -43,7 +43,9 @@ from src.services.llm import get_llm_service, ModelTier
 def chunk_text(
     text: str,
     chunk_size: int = 500,
-    overlap: int = 50
+    overlap: int = 50,
+    method: str = "recursive",
+    embedding_service=None,
 ) -> list[dict]:
     """将文本分割成重叠的块
 
@@ -51,6 +53,8 @@ def chunk_text(
         text: 原始文本
         chunk_size: 每块的目标字符数
         overlap: 块之间的重叠字符数
+        method: 分块方法 "recursive" | "sliding_window" | "semantic"
+        embedding_service: EmbeddingService 实例（semantic 方法必需）
 
     Returns:
         块列表，每块包含 {id, text, start, end}
@@ -58,6 +62,225 @@ def chunk_text(
     if not text:
         return []
 
+    if method == "semantic":
+        # 超过 50K 字符自动降级到 recursive（语义分块太慢）
+        if len(text) > 50000:
+            logger.info(f"[chunk] 文本过长 ({len(text)} chars)，语义分块降级为 recursive")
+            return _chunk_recursive(text, chunk_size, overlap)
+        if embedding_service is None:
+            logger.warning("[chunk] semantic 方法缺少 embedding_service，降级为 recursive")
+            return _chunk_recursive(text, chunk_size, overlap)
+        return _chunk_semantic(text, chunk_size, overlap, embedding_service)
+
+    if method == "recursive":
+        return _chunk_recursive(text, chunk_size, overlap)
+    return _chunk_sliding_window(text, chunk_size, overlap)
+
+
+def _chunk_recursive(
+    text: str,
+    chunk_size: int = 500,
+    overlap: int = 50,
+) -> list[dict]:
+    """RecursiveCharacterTextSplitter 实现
+
+    按分隔符层级递归分割文本：
+    1. 先按最大粒度分隔符(段落)分割
+    2. 若分割后的片段仍超过 chunk_size，用下一级分隔符继续分割
+    3. 合并小片段直到接近 chunk_size
+    """
+    separators = ["\n\n", "\n", "。", "！", "？", ".", "!", "?", "；", ";", " ", ""]
+
+    # 递归分割
+    raw_chunks = _split_recursive(text, separators, chunk_size)
+
+    # 合并小片段 + 添加重叠
+    merged = _merge_with_overlap(raw_chunks, chunk_size, overlap)
+
+    # 构建结果
+    results = []
+    offset = 0
+    for idx, chunk_text_str in enumerate(merged):
+        start = text.find(chunk_text_str, offset)
+        if start == -1:
+            start = offset
+        end = start + len(chunk_text_str)
+        results.append({
+            "id": f"chunk_{idx}",
+            "text": chunk_text_str,
+            "start": start,
+            "end": end,
+        })
+        offset = max(offset, start + 1)
+
+    return results
+
+
+def _split_recursive(text: str, separators: list[str], chunk_size: int) -> list[str]:
+    """按分隔符层级递归分割文本"""
+    if not text or len(text) <= chunk_size:
+        return [text] if text.strip() else []
+
+    # 找到当前层级有效的分隔符
+    sep = ""
+    for s in separators:
+        if s == "":
+            sep = s
+            break
+        if s in text:
+            sep = s
+            break
+
+    # 按分隔符分割
+    if sep:
+        parts = text.split(sep)
+    else:
+        # 最后手段：按字符切割
+        parts = [text[i:i + chunk_size] for i in range(0, len(text), chunk_size)]
+
+    # 递归处理超长的片段
+    result = []
+    remaining_seps = separators[separators.index(sep) + 1:] if sep in separators else [""]
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if len(part) <= chunk_size:
+            result.append(part)
+        else:
+            # 用下一级分隔符递归分割
+            sub_chunks = _split_recursive(part, remaining_seps, chunk_size)
+            result.extend(sub_chunks)
+
+    return result
+
+
+def _merge_with_overlap(chunks: list[str], chunk_size: int, overlap: int) -> list[str]:
+    """合并小片段并添加重叠"""
+    if not chunks:
+        return []
+
+    merged = []
+    current = chunks[0]
+
+    for i in range(1, len(chunks)):
+        candidate = current + " " + chunks[i]
+        if len(candidate) <= chunk_size:
+            current = candidate
+        else:
+            merged.append(current.strip())
+            # 添加重叠：从上一块末尾取 overlap 个字符
+            if overlap > 0 and len(current) > overlap:
+                overlap_text = current[-overlap:]
+                current = overlap_text + " " + chunks[i]
+            else:
+                current = chunks[i]
+
+    if current.strip():
+        merged.append(current.strip())
+
+    return merged
+
+
+def _chunk_semantic(
+    text: str,
+    chunk_size: int = 500,
+    overlap: int = 50,
+    embedding_service=None,
+    similarity_threshold: float = 0.5,
+) -> list[dict]:
+    """语义分块：基于相邻句子的语义相似度在低谷处切分
+
+    流程:
+    1. 按句子切分（中英文句末标点）
+    2. 批量 embed 所有句子
+    3. 计算相邻句子余弦相似度
+    4. 在相似度低谷处（< threshold）切分
+    5. 合并过小的块，拆分过大的块（回退到 recursive）
+    """
+    import re as _re
+
+    # Step 1: 按句子切分
+    sentence_pattern = r'(?<=[。！？.!?\n])\s*'
+    raw_sentences = _re.split(sentence_pattern, text)
+    sentences = [s.strip() for s in raw_sentences if s.strip()]
+
+    if len(sentences) <= 1:
+        return _chunk_recursive(text, chunk_size, overlap)
+
+    # Step 2: 批量 embed
+    embeddings = embedding_service.embed_batch(sentences)
+
+    # Step 3: 计算相邻句子余弦相似度
+    similarities = []
+    for i in range(len(embeddings) - 1):
+        sim = float(np.dot(embeddings[i], embeddings[i + 1]))
+        similarities.append(sim)
+
+    # 动态阈值: 使用 mean - 1*std 和固定阈值的较大者
+    if similarities:
+        mean_sim = np.mean(similarities)
+        std_sim = np.std(similarities)
+        dynamic_threshold = max(similarity_threshold, mean_sim - std_sim)
+    else:
+        dynamic_threshold = similarity_threshold
+
+    # Step 4: 在相似度低谷处切分
+    groups: list[list[str]] = []
+    current_group: list[str] = [sentences[0]]
+
+    for i in range(len(similarities)):
+        if similarities[i] < dynamic_threshold:
+            groups.append(current_group)
+            current_group = [sentences[i + 1]]
+        else:
+            current_group.append(sentences[i + 1])
+
+    if current_group:
+        groups.append(current_group)
+
+    # Step 5: 合并过小的块，拆分过大的块
+    min_chunk_size = chunk_size // 4
+    merged_texts: list[str] = []
+
+    for group in groups:
+        group_text = " ".join(group)
+        if len(group_text) < min_chunk_size and merged_texts:
+            # 合并到上一个块
+            merged_texts[-1] = merged_texts[-1] + " " + group_text
+        elif len(group_text) > chunk_size * 2:
+            # 过大则回退到 recursive 切分
+            sub_chunks = _chunk_recursive(group_text, chunk_size, overlap)
+            for sc in sub_chunks:
+                merged_texts.append(sc["text"])
+        else:
+            merged_texts.append(group_text)
+
+    # 构建结果（格式与其他方法一致）
+    results = []
+    offset = 0
+    for idx, chunk_text_str in enumerate(merged_texts):
+        start = text.find(chunk_text_str[:50], offset)
+        if start == -1:
+            start = offset
+        end = start + len(chunk_text_str)
+        results.append({
+            "id": f"chunk_{idx}",
+            "text": chunk_text_str,
+            "start": start,
+            "end": end,
+        })
+        offset = max(offset, start + 1)
+
+    return results
+
+
+def _chunk_sliding_window(
+    text: str,
+    chunk_size: int = 500,
+    overlap: int = 50
+) -> list[dict]:
+    """原始滑窗分块方法（保留作为 fallback）"""
     chunks = []
     start = 0
     chunk_idx = 0
@@ -74,11 +297,11 @@ def chunk_text(
                     end = last_sep + 1
                     break
 
-        chunk_text = text[start:end].strip()
-        if chunk_text:
+        chunk_text_str = text[start:end].strip()
+        if chunk_text_str:
             chunks.append({
                 "id": f"chunk_{chunk_idx}",
-                "text": chunk_text,
+                "text": chunk_text_str,
                 "start": start,
                 "end": end,
             })
@@ -283,6 +506,7 @@ class PDFChatService:
         mcp_servers: Optional[list[str]] = None,
         regenerate: bool = False,
         reasoning_effort: Optional[str] = None,
+        skill_id: Optional[str] = None,
         assistant_id: Optional[str] = None,
         context_count: Optional[int] = None,
         enable_pdf_context: bool = True,
@@ -433,6 +657,14 @@ class PDFChatService:
             except Exception:
                 pass  # 记忆服务不可用时静默跳过
 
+        # 记录 Skill 使用
+        if skill_id:
+            try:
+                from src.services.skill_service import get_skill_service
+                get_skill_service().record_usage(skill_id)
+            except Exception:
+                pass
+
         # 获取 MCP 工具（如果启用）
         mcp_tools = []
         hub_system_prompt = None
@@ -446,9 +678,11 @@ class PDFChatService:
             )
 
         # 注入知识库搜索工具（当选择了知识库时）
+        # 策略：优先 Tool Calling，如果没有工具支持则回退到 Prompt 注入
+        kb_injected_context = ""
         if _kb_tool_ids:
             try:
-                from src.services.kb_tool import get_kb_tool_definition
+                from src.services.kb_tool import get_kb_tool_definition, inject_kb_context
                 from src.services.knowledge_base import get_knowledge_base_service
                 kb_svc = get_knowledge_base_service()
                 kb_names = []
@@ -456,11 +690,28 @@ class PDFChatService:
                     kb_info = kb_svc.get_knowledge_base(kid)
                     if kb_info:
                         kb_names.append(kb_info.get("name", kid))
-                kb_tool_def = get_kb_tool_definition(kb_names)
-                mcp_tools.append(kb_tool_def)
-                logger.info(f"[PDF Chat] 知识库工具已注入: kb_ids={_kb_tool_ids}, kb_names={kb_names}")
+                
+                # 判断是否有工具调用能力（有 MCP 工具 或 mcp_mode 非 off）
+                has_tool_support = bool(mcp_tools) or (mcp_mode and mcp_mode != 'off')
+                
+                if has_tool_support:
+                    # Tool Calling 模式：注入工具定义，让 LLM 决定是否搜索
+                    kb_tool_def = get_kb_tool_definition(kb_names)
+                    mcp_tools.append(kb_tool_def)
+                    logger.info(f"[PDF Chat] 知识库工具已注入(Tool Calling): kb_ids={_kb_tool_ids}, kb_names={kb_names}")
+                else:
+                    # Prompt 注入模式：直接搜索知识库，结果注入系统提示
+                    logger.info(f"[PDF Chat] 知识库使用 Prompt 注入模式: kb_ids={_kb_tool_ids}")
+                    kb_injected_context = await inject_kb_context(
+                        query=message,
+                        base_ids=_kb_tool_ids,
+                    )
+                    if kb_injected_context:
+                        logger.info(f"[PDF Chat] 知识库上下文已注入: {len(kb_injected_context)} chars")
+                    else:
+                        logger.info(f"[PDF Chat] 知识库搜索无结果，跳过注入")
             except Exception as e:
-                logger.warning(f"[PDF Chat] 知识库工具注入失败: {e}")
+                logger.warning(f"[PDF Chat] 知识库集成失败: {e}")
 
         # 构建提示词（Auto 模式时注入 Hub 系统提示）
         effective_system_prompt = system_prompt
@@ -476,6 +727,12 @@ class PDFChatService:
                 effective_system_prompt = f"{effective_system_prompt}\n\n{memory_context}"
             else:
                 effective_system_prompt = memory_context
+        # 注入知识库上下文到系统提示（Prompt 注入模式）
+        if kb_injected_context:
+            if effective_system_prompt:
+                effective_system_prompt = f"{effective_system_prompt}\n\n{kb_injected_context}"
+            else:
+                effective_system_prompt = kb_injected_context
         prompt = self._build_prompt(
             message, context, history, selection, intent, effective_system_prompt,
             attachment_context=attachment_context,
@@ -537,6 +794,12 @@ class PDFChatService:
                     yield event
                 elif event["type"] == "tool_result":
                     yield event
+                    # 捕获知识库搜索结果用于引用渲染
+                    if event.get("tool") == "knowledge_search" and event.get("result"):
+                        try:
+                            kb_search_results = self._parse_kb_citations(event["result"])
+                        except Exception:
+                            pass
                 elif event["type"] in ("pending_approval", "notice"):
                     yield event
 
@@ -547,7 +810,7 @@ class PDFChatService:
 
             # 知识库引用
             if kb_search_results:
-                yield {"type": "kb_citations", "citations": kb_search_results}
+                yield {"type": "kb_citations", "kb_citations": kb_search_results}
 
             yield {"type": "done", "message_id": assistant_message.id}
         except GeneratorExit:

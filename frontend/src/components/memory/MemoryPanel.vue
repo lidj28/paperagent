@@ -247,7 +247,7 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   padding: 12px 16px;
-  background: linear-gradient(135deg, rgba(0, 255, 255, 0.05) 0%, rgba(0, 0, 0, 0.2) 100%);
+  background: var(--bg-panel);
   border: 1px solid var(--c-border);
   border-radius: 12px;
 }
@@ -337,7 +337,7 @@ onMounted(() => {
 /* Add Form */
 .add-form {
   padding: 12px;
-  background: rgba(0, 0, 0, 0.2);
+  background: var(--bg-main);
   border: 1px solid var(--c-border);
   border-radius: 10px;
 }
@@ -449,7 +449,7 @@ onMounted(() => {
   align-items: center;
   gap: 10px;
   padding: 8px 12px;
-  background: rgba(0, 0, 0, 0.15);
+  background: var(--bg-panel);
   border: 1px solid transparent;
   border-radius: 8px;
   transition: all 0.2s;
@@ -457,7 +457,7 @@ onMounted(() => {
 
 .fact-item:hover {
   border-color: var(--c-border);
-  background: rgba(0, 0, 0, 0.25);
+  background: var(--c-primary-dim);
 }
 
 .fact-content {
@@ -483,7 +483,7 @@ onMounted(() => {
   font-size: 10px;
   color: var(--c-text-muted);
   padding: 2px 6px;
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--c-primary-dim);
   border-radius: 4px;
 }
 
@@ -584,7 +584,7 @@ onMounted(() => {
   align-items: center;
   gap: 10px;
   padding: 10px 14px;
-  background: rgba(0, 0, 0, 0.2);
+  background: var(--bg-panel);
   border: 1px solid var(--c-border);
   border-radius: 10px;
   cursor: pointer;

@@ -377,6 +377,7 @@ async def chat(session_id: str, request: ChatRequest):
                 mcp_servers=request.mcp_servers,
                 regenerate=request.regenerate,
                 reasoning_effort=request.reasoning_effort,
+                skill_id=request.skill_id,
                 assistant_id=request.assistant_id,
                 context_count=request.context_count,
                 enable_pdf_context=request.enable_pdf_context,

@@ -269,6 +269,7 @@ function formatContextLength(len: number): string {
 <style scoped>
 .model-selector {
   position: relative;
+  min-width: 0;
 }
 
 .selector-trigger {
@@ -286,7 +287,7 @@ function formatContextLength(len: number): string {
 }
 
 .model-selector.compact .selector-trigger {
-  min-width: auto;
+  min-width: 80px;
   padding: 4px 10px;
   font-size: 0.8rem;
 }

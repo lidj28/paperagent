@@ -13,8 +13,19 @@ export interface KBBaseResponse {
   description?: string
   chunk_size: number
   chunk_overlap: number
+  chunk_method?: string
   top_k: number
   threshold: number
+  semantic_weight?: number
+  keyword_weight?: number
+  rerank_strategy?: string
+  reranker_model_id?: string
+  reranker_provider_id?: string
+  reranker_base_url?: string
+  reranker_api_key?: string
+  query_rewrite_enabled?: boolean
+  index_type?: string
+  enable_graph_rag?: boolean
   document_count: number
   created_at: string
   updated_at: string
@@ -33,6 +44,7 @@ export interface KBItemResponse {
   error?: string
   chunk_count?: number
   retry_count?: number
+  metadata_json?: string
   created_at: string
   updated_at: string
 }
@@ -69,6 +81,7 @@ export async function createBase(data: {
   description?: string
   chunk_size?: number
   chunk_overlap?: number
+  chunk_method?: string
   top_k?: number
   threshold?: number
 }): Promise<{ success: boolean; base: KBBaseResponse }> {
@@ -96,8 +109,19 @@ export async function updateBase(baseId: string, data: {
   description?: string
   chunk_size?: number
   chunk_overlap?: number
+  chunk_method?: string
   top_k?: number
   threshold?: number
+  semantic_weight?: number
+  keyword_weight?: number
+  rerank_strategy?: string
+  reranker_model_id?: string
+  reranker_provider_id?: string
+  reranker_base_url?: string
+  reranker_api_key?: string
+  query_rewrite_enabled?: boolean
+  index_type?: string
+  enable_graph_rag?: boolean
 }): Promise<{ success: boolean; message: string }> {
   const response = await api.patch(`/kb/bases/${baseId}`, data)
   return response.data
@@ -161,6 +185,18 @@ export async function addNote(
 }
 
 /**
+ * 导入目录
+ */
+export async function importDirectory(
+  baseId: string,
+  path: string,
+  recursive: boolean = true,
+): Promise<{ success: boolean; queued: number; skipped: number; files: any[] }> {
+  const response = await api.post(`/kb/bases/${baseId}/directory`, { path, recursive })
+  return response.data
+}
+
+/**
  * 列出知识库条目
  */
 export async function listItems(baseId: string): Promise<{
@@ -209,6 +245,56 @@ export async function retryItem(baseId: string, itemId: string): Promise<{
 }
 
 /**
+ * 重新处理文档（增量更新）
+ */
+export async function reprocessItem(baseId: string, itemId: string): Promise<{
+  success: boolean
+  message: string
+}> {
+  const response = await api.post(`/kb/bases/${baseId}/items/${itemId}/reprocess`)
+  return response.data
+}
+
+/**
+ * SSE 监听条目处理进度
+ *
+ * 连接 /api/kb/bases/{baseId}/items/{itemId}/progress SSE 端点，
+ * 实时推送 {status, progress, error, chunk_count}。
+ *
+ * @returns 一个关闭函数，调用即断开 SSE 连接
+ */
+export function watchItemProgress(
+  baseId: string,
+  itemId: string,
+  onProgress: (data: { status: string; progress: number; error?: string; chunk_count?: number }) => void,
+  onDone: (data: { status: string; progress: number; error?: string; chunk_count?: number }) => void,
+  onError?: (err: Event) => void,
+): () => void {
+  const url = `/api/kb/bases/${baseId}/items/${itemId}/progress`
+  const es = new EventSource(url)
+
+  es.addEventListener('progress', (e: MessageEvent) => {
+    try {
+      onProgress(JSON.parse(e.data))
+    } catch { /* ignore parse error */ }
+  })
+
+  es.addEventListener('done', (e: MessageEvent) => {
+    try {
+      onDone(JSON.parse(e.data))
+    } catch { /* ignore */ }
+    es.close()
+  })
+
+  es.onerror = (err) => {
+    if (onError) onError(err)
+    es.close()
+  }
+
+  return () => es.close()
+}
+
+/**
  * 向量检索
  */
 export async function search(
@@ -227,5 +313,45 @@ export async function search(
     top_k: topK,
     threshold,
   })
+  return response.data
+}
+
+// ==================== Graph RAG ====================
+
+export interface GraphNode {
+  id: string
+  name: string
+  type: string
+  chunkCount: number
+  properties?: Record<string, unknown>
+}
+
+export interface GraphEdge {
+  id: string
+  source: string
+  target: string
+  relation: string
+}
+
+/**
+ * 获取知识图谱可视化数据
+ */
+export async function getGraph(baseId: string, limit = 500): Promise<{
+  success: boolean
+  nodes: GraphNode[]
+  edges: GraphEdge[]
+}> {
+  const response = await api.get(`/kb/bases/${baseId}/graph`, { params: { limit } })
+  return response.data
+}
+
+/**
+ * 获取实体关联的 chunks
+ */
+export async function getEntityChunks(baseId: string, entityId: string): Promise<{
+  success: boolean
+  chunks: Array<{ chunk_id: string; content: string; item_id: string; page?: number }>
+}> {
+  const response = await api.get(`/kb/bases/${baseId}/graph/entity/${entityId}/chunks`)
   return response.data
 }

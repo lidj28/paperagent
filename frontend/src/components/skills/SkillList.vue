@@ -5,9 +5,8 @@
  * 对标 Cherry-Studio 助手列表
  */
 import { ref, computed } from 'vue'
-import type { SkillCategory } from '@/types/skill'
+import type { SkillCategory, Skill } from '@/types/skill'
 import { SKILL_CATEGORIES } from '@/types/skill'
-import type { Skill } from '@/api/skills'
 
 const props = defineProps<{
   skills: Skill[]
@@ -20,6 +19,9 @@ const emit = defineEmits<{
   delete: [skillId: string]
   create: []
   duplicate: [skill: Skill]
+  export: [skill: Skill]
+  exportAll: []
+  import: []
 }>()
 
 // State
@@ -118,6 +120,14 @@ function formatDate(dateStr?: string): string {
             <span class="material-symbols-outlined">view_list</span>
           </button>
         </div>
+        <button class="btn-secondary" title="导入技能" @click="emit('import')">
+          <span class="material-symbols-outlined">upload</span>
+          导入
+        </button>
+        <button class="btn-secondary" title="导出全部" @click="emit('exportAll')">
+          <span class="material-symbols-outlined">download</span>
+          导出
+        </button>
         <button class="btn-primary" @click="emit('create')">
           <span class="material-symbols-outlined">add</span>
           新建技能
@@ -194,6 +204,10 @@ function formatDate(dateStr?: string): string {
                 <span class="material-symbols-outlined">content_copy</span>
                 复制
               </button>
+              <button @click.stop="emit('export', skill)">
+                <span class="material-symbols-outlined">download</span>
+                导出
+              </button>
               <button v-if="!skill.isSystem" class="danger" @click.stop="emit('delete', skill.id || skill.name)">
                 <span class="material-symbols-outlined">delete</span>
                 删除
@@ -262,6 +276,9 @@ function formatDate(dateStr?: string): string {
         <div class="skill-actions">
           <button class="icon-btn" title="编辑" @click.stop="emit('edit', skill)">
             <span class="material-symbols-outlined">edit</span>
+          </button>
+          <button class="icon-btn" title="导出" @click.stop="emit('export', skill)">
+            <span class="material-symbols-outlined">download</span>
           </button>
           <button v-if="!skill.isSystem" class="icon-btn danger" title="删除" @click.stop="emit('delete', skill.id || skill.name)">
             <span class="material-symbols-outlined">delete</span>
@@ -344,6 +361,30 @@ function formatDate(dateStr?: string): string {
 
 .toggle-btn .material-symbols-outlined {
   font-size: 18px;
+}
+
+.btn-secondary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 12px;
+  background: transparent;
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  color: var(--c-text-muted);
+  font-size: 0.82rem;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.btn-secondary:hover {
+  border-color: var(--c-primary);
+  color: var(--c-primary);
+  background: var(--c-primary-dim);
+}
+
+.btn-secondary .material-symbols-outlined {
+  font-size: 16px;
 }
 
 .btn-primary {

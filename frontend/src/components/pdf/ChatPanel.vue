@@ -25,8 +25,10 @@ import {
 } from '@/api/pdfChat'
 import * as mcpApi from '@/api/mcp'
 import ModelSelector from '@/components/chat/ModelSelector.vue'
+import SkillSelector from '@/components/skills/SkillSelector.vue'
 import AssistantSelector from '@/components/assistant/AssistantSelector.vue'
-import { useAssistantsStore } from '@/stores/assistants'
+import VariableInputDialog from '@/components/skills/VariableInputDialog.vue'
+import { useSkillsStore } from '@/stores/skills'
 import AttachmentBar from '@/components/pdf-chat/chat/AttachmentBar.vue'
 import BlockRenderer from '@/components/chat/blocks/BlockRenderer.vue'
 import MarkdownRenderer from '@/components/chat/MarkdownRenderer.vue'
@@ -67,24 +69,113 @@ const threadsLoading = ref(false)
 const providersStore = useProvidersStore()
 const messagesStore = useMessagesStore()
 const settingsStore = useSettingsStore()
-const assistantsStore = useAssistantsStore()
+const skillsStore = useSkillsStore()
 const { systemPrompt } = usePdfChatSystemPrompt(toRef(props, 'sessionId'))
 
-// Assistant selection state
-const selectedAssistantId = ref<string | null>(null)
-const selectedAssistant = computed(() =>
-  selectedAssistantId.value
-    ? assistantsStore.assistants.find(a => a.id === selectedAssistantId.value) ?? null
+// Skill selection state
+const selectedSkillId = ref<string | null>(null)
+const selectedSkill = computed(() =>
+  selectedSkillId.value
+    ? skillsStore.getSkill(selectedSkillId.value) ?? null
     : null
 )
 
-// Effective system prompt: assistant prompt overrides per-session prompt
+// Assistant selection state (persistent role with memory)
+const selectedAssistantId = ref<string | null>(null)
+// Prompt variable values (for {{variable}} substitution)
+const skillVariableValues = ref<Record<string, string>>({})
+const showVariablePanel = ref(false)
+
+// --- Header overflow menu ---
+const headerLeftRef = ref<HTMLElement | null>(null)
+const headerCompact = ref(false)
+const showOverflowMenu = ref(false)
+const overflowBtnRef = ref<HTMLElement | null>(null)
+const overflowMenuStyle = ref<Record<string, string>>({})
+let _headerRO: ResizeObserver | null = null
+
+function updateHeaderCompact() {
+  if (!headerLeftRef.value) return
+  headerCompact.value = headerLeftRef.value.offsetWidth < 280
+}
+
+function openOverflowMenu() {
+  if (!overflowBtnRef.value) return
+  const rect = overflowBtnRef.value.getBoundingClientRect()
+  const menuW = 220
+  let left = rect.left
+  if (left + menuW > window.innerWidth - 8) left = window.innerWidth - 8 - menuW
+  overflowMenuStyle.value = {
+    position: 'fixed',
+    top: `${rect.bottom + 6}px`,
+    left: `${left}px`,
+    width: `${menuW}px`,
+  }
+  showOverflowMenu.value = !showOverflowMenu.value
+}
+
+function onOverflowOutsideClick(e: MouseEvent) {
+  if (!showOverflowMenu.value) return
+  const t = e.target as HTMLElement
+  if (overflowBtnRef.value?.contains(t)) return
+  const panel = document.querySelector('.header-overflow-dropdown')
+  if (panel?.contains(t)) return
+  showOverflowMenu.value = false
+}
+
+// Whether the active skill has variables
+const hasSkillVariables = computed(() =>
+  selectedSkill.value?.promptVariables && selectedSkill.value.promptVariables.length > 0
+)
+
+// When skill changes, load default variable values
+watch(selectedSkillId, (newId) => {
+  if (newId) {
+    skillVariableValues.value = skillsStore.getDefaultVariables(newId)
+    // Auto-show the panel if the new skill has variables
+    const skill = skillsStore.getSkill(newId)
+    showVariablePanel.value = !!(skill?.promptVariables?.length)
+  } else {
+    skillVariableValues.value = {}
+    showVariablePanel.value = false
+  }
+})
+
+// Effective system prompt: skill prompt (with variable substitution) overrides per-session prompt
 const effectiveSystemPrompt = computed(() => {
-  if (selectedAssistant.value?.systemPrompt) {
-    return selectedAssistant.value.systemPrompt
+  if (selectedSkill.value) {
+    return skillsStore.buildSystemPrompt(selectedSkill.value.id, skillVariableValues.value)
   }
   return systemPrompt.value
 })
+
+// Effective knowledge base IDs: skill bindings + user manual selection (deduplicated)
+const effectiveKnowledgeBaseIds = computed(() => {
+  const skillKBs = selectedSkill.value?.knowledgeBaseIds ?? []
+  const userKBs = knowledgeEnabled.value ? selectedKnowledgeBases.value : []
+  const merged = [...new Set([...skillKBs, ...userKBs])]
+  return merged.length > 0 ? merged : undefined
+})
+
+// Effective MCP mode: skill overrides user toggle
+const effectiveMcpMode = computed(() =>
+  selectedSkill.value?.mcpMode && selectedSkill.value.mcpMode !== 'off'
+    ? selectedSkill.value.mcpMode
+    : mcpMode.value
+)
+
+// Effective MCP servers: skill binding or user selection
+const effectiveMcpServers = computed(() => {
+  if (selectedSkill.value?.mcpServerIds?.length) {
+    return selectedSkill.value.mcpServerIds
+  }
+  return effectiveMcpMode.value === 'manual' ? selectedMcpServers.value : undefined
+})
+
+// Effective context count: skill overrides assistant
+const effectiveContextCount = computed(() =>
+  selectedSkill.value?.maxContextMessages ?? undefined
+)
 
 // Chat state (streaming + error)
 const state = ref({
@@ -107,6 +198,37 @@ const sessionPageCount = ref<number>(0)
 
 // Message editing state
 const editingMessageId = ref<string | null>(null)
+
+// Citation expansion state (track which messages have expanded citation footers)
+const expandedCitations = ref<Set<string>>(new Set())
+
+function toggleCitationExpand(msgId: string) {
+  if (expandedCitations.value.has(msgId)) {
+    expandedCitations.value.delete(msgId)
+  } else {
+    expandedCitations.value.add(msgId)
+  }
+  // Trigger reactivity
+  expandedCitations.value = new Set(expandedCitations.value)
+}
+
+function scrollToCitation(msgId: string, citationIndex: number) {
+  // Expand the citations section if not already
+  if (!expandedCitations.value.has(msgId)) {
+    expandedCitations.value.add(msgId)
+    expandedCitations.value = new Set(expandedCitations.value)
+  }
+  // Scroll to and highlight the citation item after DOM update
+  nextTick(() => {
+    const msgEl = messagesContainer.value?.querySelector(`[data-message-id="${msgId}"]`)
+    if (!msgEl) return
+    const citeEl = msgEl.querySelector(`.kb-citation-item[data-cite-idx="${citationIndex}"]`) as HTMLElement
+    if (!citeEl) return
+    citeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    citeEl.classList.add('kb-cite-highlight')
+    setTimeout(() => citeEl.classList.remove('kb-cite-highlight'), 2000)
+  })
+}
 
 // Export dialog state
 const showExportDialog = ref(false)
@@ -451,10 +573,16 @@ const quickPrompts = [
 // Initialize on mount
 onMounted(async () => {
   providersStore.initialize()
-  assistantsStore.initialize()
+  skillsStore.initialize()
   await loadDocumentText()
   await loadThreads()
   scrollToBottom()
+  // Header overflow observer
+  if (headerLeftRef.value) {
+    _headerRO = new ResizeObserver(() => updateHeaderCompact())
+    _headerRO.observe(headerLeftRef.value)
+  }
+  document.addEventListener('click', onOverflowOutsideClick)
 })
 
 onUnmounted(() => {
@@ -463,6 +591,8 @@ onUnmounted(() => {
     abortController.value = null
   }
   stopApprovalPolling()
+  _headerRO?.disconnect()
+  document.removeEventListener('click', onOverflowOutsideClick)
 })
 
 // Cleanup on unmount
@@ -693,25 +823,31 @@ async function handleSend() {
     ]
     const finalAttachments = allAttachments.length > 0 ? allAttachments : undefined
 
+    // Record skill usage
+    if (selectedSkill.value) {
+      skillsStore.recordUsage(selectedSkill.value.id)
+    }
+
     const generator = streamChat(
       props.sessionId,
       text,
       currentSelection,
       currentThreadId.value,
       abortController.value.signal,
-      selectedAssistant.value?.mcpMode || mcpMode.value,
-      mcpMode.value === 'manual' ? selectedMcpServers.value : undefined,
+      effectiveMcpMode.value,
+      effectiveMcpServers.value,
       providerConfig,
       effectiveSystemPrompt.value || undefined,
       undefined,
       thinkingEffort.value !== 'off' ? thinkingEffort.value : undefined,
+      selectedSkillId.value || undefined,
       selectedAssistantId.value || undefined,
-      selectedAssistant.value?.settings?.contextCount,
+      effectiveContextCount.value,
       contextRange.value !== -2,
       finalAttachments,
       savedSelections,
       contextRange.value >= 0 ? contextRange.value : contextRange.value === -1 ? -1 : undefined,
-      knowledgeEnabled.value && selectedKnowledgeBases.value.length > 0 ? selectedKnowledgeBases.value : undefined,
+      effectiveKnowledgeBaseIds.value,
     )
 
     for await (const event of generator) {
@@ -1132,19 +1268,20 @@ async function handleRegenerate(originalAssistantMsgId: string) {
       undefined, // selection
       currentThreadId.value,
       abortController.value.signal,
-      selectedAssistant.value?.mcpMode || mcpMode.value,
-      mcpMode.value === 'manual' ? selectedMcpServers.value : undefined,
+      effectiveMcpMode.value,
+      effectiveMcpServers.value,
       providerConfig,
       effectiveSystemPrompt.value || undefined,
       true, // regenerate: skip creating duplicate user message
       thinkingEffort.value !== 'off' ? thinkingEffort.value : undefined,
+      selectedSkillId.value || undefined,
       selectedAssistantId.value || undefined,
-      selectedAssistant.value?.settings?.contextCount,
+      effectiveContextCount.value,
       contextRange.value !== -2,
       undefined, // attachments
       undefined, // selections
       contextRange.value >= 0 ? contextRange.value : contextRange.value === -1 ? -1 : undefined,
-      knowledgeEnabled.value && selectedKnowledgeBases.value.length > 0 ? selectedKnowledgeBases.value : undefined,
+      effectiveKnowledgeBaseIds.value,
     )
 
     for await (const event of generator) {
@@ -1338,7 +1475,7 @@ async function handleDeleteMessage(messageId: string) {
     <div class="chat-main">
       <!-- Header -->
       <div class="chat-header">
-        <div class="header-left">
+        <div ref="headerLeftRef" class="header-left">
           <button
             class="header-btn"
             :class="{ active: showThreadSidebar }"
@@ -1349,10 +1486,24 @@ async function handleDeleteMessage(messageId: string) {
             <span v-if="threads.length > 1" class="thread-count">{{ threads.length }}</span>
           </button>
           <ModelSelector :compact="true" :show-provider-name="false" />
-          <AssistantSelector
-            :assistants="assistantsStore.assistants"
-            v-model="selectedAssistantId"
-          />
+          <template v-if="!headerCompact">
+            <SkillSelector v-model="selectedSkillId" />
+            <AssistantSelector v-model="selectedAssistantId" />
+            <button
+              v-if="hasSkillVariables"
+              class="header-btn var-toggle"
+              :class="{ active: showVariablePanel }"
+              title="变量设置"
+              @click="showVariablePanel = !showVariablePanel"
+            >
+              <span class="material-symbols-outlined">data_object</span>
+            </button>
+          </template>
+          <div v-else ref="overflowBtnRef" class="overflow-trigger">
+            <button class="header-btn" title="更多选项" @click.stop="openOverflowMenu">
+              <span class="material-symbols-outlined">more_horiz</span>
+            </button>
+          </div>
         </div>
         <div class="header-right">
           <button class="header-btn" title="导出对话" @click="showExportDialog = true">
@@ -1363,6 +1514,39 @@ async function handleDeleteMessage(messageId: string) {
           </button>
         </div>
       </div>
+
+      <!-- Overflow menu (teleported to body) -->
+      <Teleport to="body">
+        <Transition name="fade-slide">
+          <div v-if="showOverflowMenu && headerCompact" class="header-overflow-dropdown" :style="overflowMenuStyle">
+            <div class="overflow-item">
+              <span class="overflow-label">
+                <span class="material-symbols-outlined">psychology</span>
+                技能
+              </span>
+              <SkillSelector v-model="selectedSkillId" />
+            </div>
+            <div class="overflow-item">
+              <span class="overflow-label">
+                <span class="material-symbols-outlined">assistant</span>
+                助手
+              </span>
+              <AssistantSelector v-model="selectedAssistantId" />
+            </div>
+            <div v-if="hasSkillVariables" class="overflow-item">
+              <button
+                class="header-btn var-toggle"
+                :class="{ active: showVariablePanel }"
+                title="变量设置"
+                @click="showVariablePanel = !showVariablePanel; showOverflowMenu = false"
+              >
+                <span class="material-symbols-outlined">data_object</span>
+                <span class="overflow-btn-label">变量设置</span>
+              </button>
+            </div>
+          </div>
+        </Transition>
+      </Teleport>
 
     <!-- Messages -->
     <div ref="messagesContainer" class="messages-container">
@@ -1408,6 +1592,7 @@ async function handleDeleteMessage(messageId: string) {
         <div class="message-body">
           <div class="message-header">
             <span class="role-name">{{ msg.role === 'user' ? 'You' : 'AI' }}</span>
+            <span v-if="msg.role === 'assistant' && (msg as any).kbCitations?.length" class="kb-badge">📚 基于知识库</span>
             <span class="message-time">{{ formatTime(msg.createdAt) }}</span>
             <span v-if="msg.status === 'streaming'" class="streaming-indicator">
               <span class="dot"></span>
@@ -1450,12 +1635,14 @@ async function handleDeleteMessage(messageId: string) {
                 v-if="msg.content"
                 :content="msg.content"
                 :is-streaming="msg.status === 'streaming'"
+                @citationClick="(idx: number) => scrollToCitation(msg.id, idx)"
               />
             </template>
             <template v-else-if="msg.role === 'assistant'">
               <MarkdownRenderer
                 :content="msg.content"
                 :is-streaming="msg.status === 'streaming'"
+                @citationClick="(idx: number) => scrollToCitation(msg.id, idx)"
               />
             </template>
             <template v-else>
@@ -1479,20 +1666,27 @@ async function handleDeleteMessage(messageId: string) {
           </div>
 
           <!-- Knowledge Base Citations -->
-          <div v-if="msg.role === 'assistant' && (msg as any).kbCitations?.length" class="kb-citations">
-            <div class="kb-citations-header">
+          <div v-if="msg.role === 'assistant' && (msg as any).kbCitations?.length" class="kb-citations" :data-msg-id="msg.id">
+            <div class="kb-citations-header" @click="toggleCitationExpand(msg.id)">
               <span class="material-symbols-outlined">menu_book</span>
-              <span>知识库引用</span>
+              <span>参考来源</span>
+              <span class="kb-cite-count">{{ (msg as any).kbCitations.length }} 条</span>
+              <span class="material-symbols-outlined kb-cite-chevron" :class="{ expanded: expandedCitations.has(msg.id) }">expand_more</span>
             </div>
-            <div v-for="(cite, cIdx) in (msg as any).kbCitations" :key="cIdx" class="kb-citation-item">
-              <div class="kb-cite-source">
-                <span class="material-symbols-outlined">description</span>
-                <span>{{ cite.source }}</span>
-                <span v-if="cite.page != null" class="kb-cite-page">第{{ cite.page }}页</span>
-                <span class="kb-cite-score">{{ (cite.score * 100).toFixed(0) }}%</span>
+            <Transition name="kc-slide">
+              <div v-if="expandedCitations.has(msg.id)" class="kb-citations-body">
+                <div v-for="(cite, cIdx) in (msg as any).kbCitations" :key="cIdx" class="kb-citation-item" :data-cite-idx="cIdx + 1">
+                  <div class="kb-cite-source">
+                    <span class="kb-cite-number">[{{ cIdx + 1 }}]</span>
+                    <span class="material-symbols-outlined">description</span>
+                    <span>{{ cite.source }}</span>
+                    <span v-if="cite.page != null" class="kb-cite-page">第{{ cite.page }}页</span>
+                    <span class="kb-cite-score">{{ (cite.score * 100).toFixed(0) }}%</span>
+                  </div>
+                  <div class="kb-cite-snippet">{{ cite.snippet }}</div>
+                </div>
               </div>
-              <div class="kb-cite-snippet">{{ cite.snippet }}</div>
-            </div>
+            </Transition>
           </div>
 
           <!-- Message actions (only show when not editing) -->
@@ -1554,6 +1748,15 @@ async function handleDeleteMessage(messageId: string) {
       />
 
       <!-- Context range dropdown (integrated into input row below) -->
+
+      <!-- Skill variable input panel -->
+      <VariableInputDialog
+        v-if="hasSkillVariables"
+        v-model="skillVariableValues"
+        :variables="selectedSkill!.promptVariables"
+        :visible="showVariablePanel"
+        @close="showVariablePanel = false"
+      />
 
       <!-- Command panel -->
       <div v-if="showCommandPanel" class="command-panel">
@@ -1867,8 +2070,8 @@ async function handleDeleteMessage(messageId: string) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 8px 12px;
+  gap: 4px;
+  padding: 6px 8px;
   border-bottom: var(--border-base);
   background: var(--bg-panel);
 }
@@ -1876,13 +2079,20 @@ async function handleDeleteMessage(messageId: string) {
 .header-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
 }
 
 .header-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.overflow-trigger {
+  flex-shrink: 0;
 }
 
 /* Thread count badge */
@@ -1900,6 +2110,7 @@ async function handleDeleteMessage(messageId: string) {
 .header-btn {
   width: 28px;
   height: 28px;
+  min-width: 28px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1909,6 +2120,7 @@ async function handleDeleteMessage(messageId: string) {
   cursor: pointer;
   border-radius: 4px;
   transition: all 0.15s ease;
+  flex-shrink: 0;
 }
 
 .header-btn:hover {
@@ -2837,38 +3049,96 @@ async function handleDeleteMessage(messageId: string) {
 }
 
 /* Knowledge Base Citations */
+.kb-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 0.65rem;
+  padding: 1px 6px;
+  background: rgba(142, 68, 173, 0.12);
+  color: #8e44ad;
+  border-radius: 4px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
 .kb-citations {
   margin-top: 8px;
-  padding: 8px 10px;
+  padding: 0;
   background: var(--bg-panel, rgba(255,255,255,0.03));
   border: 1px solid var(--c-border, rgba(255,255,255,0.1));
+  border-left: 3px solid #8e44ad;
   border-radius: 8px;
   font-size: 12px;
+  overflow: hidden;
 }
 
 .kb-citations-header {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-bottom: 6px;
+  padding: 8px 10px;
   font-weight: 600;
   color: var(--c-text-secondary);
   font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s ease;
 }
 
-.kb-citations-header .material-symbols-outlined {
+.kb-citations-header:hover {
+  background: var(--bg-main);
+}
+
+.kb-cite-count {
+  font-size: 0.65rem;
+  padding: 1px 5px;
+  background: rgba(142, 68, 173, 0.12);
+  color: #8e44ad;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.kb-cite-chevron {
+  font-size: 18px;
+  color: var(--c-text-muted);
+  margin-left: auto;
+  transition: transform 0.2s ease;
+}
+
+.kb-cite-chevron.expanded {
+  transform: rotate(180deg);
+}
+
+.kb-citations-body {
+  border-top: 1px solid var(--c-border, rgba(255,255,255,0.06));
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.kb-citations-header .material-symbols-outlined:first-child {
   font-size: 14px;
 }
 
 .kb-citation-item {
-  padding: 6px 0;
+  padding: 6px 10px;
   border-top: 1px solid var(--c-border, rgba(255,255,255,0.06));
+  transition: background 0.3s ease;
 }
 
 .kb-citation-item:first-of-type {
   border-top: none;
+}
+
+.kb-citation-item.kb-cite-highlight {
+  background: rgba(142, 68, 173, 0.15);
+}
+
+.kb-cite-number {
+  font-weight: 700;
+  color: #8e44ad;
+  font-size: 11px;
+  flex-shrink: 0;
 }
 
 .kb-cite-source {
@@ -2907,6 +3177,23 @@ async function handleDeleteMessage(messageId: string) {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
+}
+
+/* Citation collapse transition */
+.kc-slide-enter-active,
+.kc-slide-leave-active {
+  transition: max-height 0.25s ease, opacity 0.2s ease;
+  overflow: hidden;
+}
+.kc-slide-enter-from,
+.kc-slide-leave-to {
+  max-height: 0;
+  opacity: 0;
+}
+.kc-slide-enter-to,
+.kc-slide-leave-from {
+  max-height: 300px;
+  opacity: 1;
 }
 </style>
 
@@ -3105,5 +3392,55 @@ async function handleDeleteMessage(messageId: string) {
 
 [data-theme="light"] .context-dropdown-wrap .attach-btn.active {
   color: #0284c7;
+}
+
+/* Header overflow dropdown (teleported to body) */
+.header-overflow-dropdown {
+  background: var(--bg-card, #1a1a2e);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  z-index: 10000;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.header-overflow-dropdown .overflow-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+
+.header-overflow-dropdown .overflow-label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--c-text-muted);
+  white-space: nowrap;
+  min-width: 52px;
+}
+
+.header-overflow-dropdown .overflow-label .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.header-overflow-dropdown .overflow-item .selector-select {
+  flex: 1;
+  max-width: none;
+}
+
+.header-overflow-dropdown .overflow-item .selector-icon {
+  display: none;
+}
+
+.header-overflow-dropdown .overflow-btn-label {
+  font-size: 12px;
+  color: var(--c-text);
+  margin-left: 4px;
 }
 </style>

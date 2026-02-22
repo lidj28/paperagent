@@ -266,7 +266,7 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   padding: 12px 16px;
-  background: linear-gradient(135deg, rgba(0, 255, 255, 0.05) 0%, rgba(0, 0, 0, 0.2) 100%);
+  background: var(--bg-panel);
   border: 1px solid var(--c-border);
   border-radius: 12px;
 }
@@ -329,7 +329,7 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  background: rgba(0, 0, 0, 0.2);
+  background: var(--bg-main);
   border: 1px solid var(--c-border);
   padding: 8px 14px;
   border-radius: 10px;
@@ -427,7 +427,7 @@ onMounted(() => {
 }
 
 .template-item {
-  background: rgba(0, 0, 0, 0.15);
+  background: var(--bg-panel);
   border: 1px solid var(--c-border);
   border-radius: 10px;
   transition: all 0.2s;
@@ -440,7 +440,7 @@ onMounted(() => {
 
 .template-item.expanded {
   border-color: var(--c-primary);
-  background: rgba(0, 0, 0, 0.25);
+  background: var(--c-primary-dim);
 }
 
 .template-header {
@@ -500,7 +500,8 @@ onMounted(() => {
 .template-content {
   margin: 12px 0;
   padding: 12px;
-  background: rgba(0, 0, 0, 0.3);
+  background: var(--bg-main);
+  border: 1px solid var(--c-border);
   border-radius: 8px;
   font-family: 'JetBrains Mono', monospace;
   font-size: 12px;
@@ -670,7 +671,7 @@ onMounted(() => {
 }
 
 .input {
-  background: rgba(0, 0, 0, 0.3);
+  background: var(--bg-main);
   border: 1px solid var(--c-border);
   border-radius: 8px;
   padding: 10px 14px;

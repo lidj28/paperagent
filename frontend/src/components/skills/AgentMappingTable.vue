@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { AGENT_SKILL_MAPPINGS, type Skill } from '@/api/skills'
+import { AGENT_SKILL_MAPPINGS } from '@/api/skills'
+import type { Skill } from '@/types/skill'
 
 const props = defineProps<{
   skills: Skill[]

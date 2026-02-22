@@ -7,6 +7,7 @@ import { ref, computed, watch, onMounted } from 'vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import type { KnowledgeBase, KnowledgeItem } from '@/types/knowledge'
 import * as kbApi from '@/api/knowledgeBase'
+// KnowledgeGraph imported on demand
 
 const props = defineProps<{
   base: KnowledgeBase
@@ -18,7 +19,7 @@ const emit = defineEmits<{
 
 const knowledgeStore = useKnowledgeStore()
 
-const activeTab = ref<'documents' | 'search' | 'settings'>('documents')
+const activeTab = ref<'documents' | 'search' | 'graph' | 'settings'>('documents')
 const isEditing = ref(false)
 const editName = ref('')
 const editDescription = ref('')
@@ -33,17 +34,40 @@ const showNoteInput = ref(false)
 const noteTitle = ref('')
 const noteContent = ref('')
 
+// Directory import form
+const showDirInput = ref(false)
+const dirPath = ref('')
+const dirRecursive = ref(true)
+const dirImporting = ref(false)
+const dirResult = ref<{ queued: number; skipped: number } | null>(null)
+
 // Search test
 const searchQuery = ref('')
+
+// Weight change handlers (linked: semantic + keyword = 1.0)
+function onSemanticWeightChange(val: number) {
+  const semantic = Math.round(val * 100) / 100
+  const keyword = Math.round((1 - semantic) * 100) / 100
+  emit('update', { semanticWeight: semantic, keywordWeight: keyword })
+}
+
+function onKeywordWeightChange(val: number) {
+  const keyword = Math.round(val * 100) / 100
+  const semantic = Math.round((1 - keyword) * 100) / 100
+  emit('update', { semanticWeight: semantic, keywordWeight: keyword })
+}
 const searchResults = ref<any[]>([])
 const isSearching = ref(false)
 const searchTime = ref(0)
+const hasSearched = ref(false)
+const searchError = ref('')
 
 // Drag & drop
 const isDragOver = ref(false)
 const isUploading = ref(false)
 const uploadCount = ref(0)
 const uploadTotal = ref(0)
+const uploadProgress = ref(0)  // 0-100 当前文件的字节级进度
 
 // Item filter
 const itemFilter = ref<'all' | 'completed' | 'processing' | 'failed'>('all')
@@ -78,6 +102,8 @@ watch(() => props.base.id, (id) => {
     activeTab.value = 'documents'
     searchQuery.value = ''
     searchResults.value = []
+    hasSearched.value = false
+    searchError.value = ''
   }
 }, { immediate: true })
 
@@ -113,18 +139,20 @@ async function uploadFiles(files: File[]) {
   isUploading.value = true
   uploadCount.value = 0
   uploadTotal.value = files.length
-  const results = await Promise.allSettled(
-    files.map(async (file) => {
-      try {
-        await knowledgeStore.addDocument(props.base.id, file)
-      } finally {
-        uploadCount.value++
-      }
-    })
-  )
-  const failed = results.filter(r => r.status === 'rejected')
-  if (failed.length > 0) {
-    console.error(`Upload: ${failed.length}/${files.length} failed`)
+  uploadProgress.value = 0
+  for (const file of files) {
+    try {
+      uploadProgress.value = 0
+      await kbApi.uploadDocument(props.base.id, file, (pct: number) => {
+        uploadProgress.value = pct
+      })
+      // 刷新 items
+      await knowledgeStore.fetchBaseDetail(props.base.id)
+    } catch (e: any) {
+      console.error('Upload failed:', file.name, e)
+    } finally {
+      uploadCount.value++
+    }
   }
   isUploading.value = false
 }
@@ -173,10 +201,33 @@ async function addNote() {
   }
 }
 
+// Directory import
+async function importDirectory() {
+  if (!dirPath.value.trim()) return
+  dirImporting.value = true
+  dirResult.value = null
+  try {
+    const { importDirectory: apiImportDir } = await import('@/api/knowledgeBase')
+    const res = await apiImportDir(props.base.id, dirPath.value.trim(), dirRecursive.value)
+    dirResult.value = { queued: res.queued, skipped: res.skipped }
+    if (res.queued > 0) {
+      knowledgeStore.fetchBaseDetail(props.base.id)
+    }
+    dirPath.value = ''
+  } catch (e: any) {
+    console.error('Directory import failed:', e)
+    dirResult.value = { queued: 0, skipped: -1 }
+  } finally {
+    dirImporting.value = false
+  }
+}
+
 // Search test
 async function handleSearch() {
   if (!searchQuery.value.trim()) return
   isSearching.value = true
+  searchError.value = ''
+  hasSearched.value = true
   const start = Date.now()
   try {
     const res = await kbApi.search(searchQuery.value.trim(), [props.base.id], props.base.topK, props.base.threshold)
@@ -184,6 +235,7 @@ async function handleSearch() {
     searchTime.value = Date.now() - start
   } catch (e: any) {
     console.error('Search failed:', e)
+    searchError.value = e?.response?.data?.detail || e?.message || '搜索失败'
     searchResults.value = []
   } finally {
     isSearching.value = false
@@ -199,6 +251,10 @@ async function removeItem(itemId: string) {
 
 async function retryItem(itemId: string) {
   await knowledgeStore.retryItem(props.base.id, itemId)
+}
+
+async function reprocessItem(itemId: string) {
+  await knowledgeStore.reprocessItem(props.base.id, itemId)
 }
 
 // Helpers
@@ -320,6 +376,10 @@ function formatDate(timestamp: number | string): string {
         <span class="material-symbols-outlined">search</span>
         检索测试
       </button>
+      <button v-if="base.enableGraphRag" class="tab" :class="{ active: activeTab === 'graph' }" @click="activeTab = 'graph'">
+        <span class="material-symbols-outlined">hub</span>
+        知识图谱
+      </button>
       <button class="tab" :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'">
         <span class="material-symbols-outlined">tune</span>
         设置
@@ -341,20 +401,20 @@ function formatDate(timestamp: number | string): string {
           ref="fileInputRef"
           type="file"
           multiple
-          accept=".pdf,.txt,.md,.doc,.docx,.csv,.json,.yaml,.yml,.py,.js,.ts,.html,.htm"
+          accept=".pdf,.txt,.md,.doc,.docx,.pptx,.xlsx,.csv,.json,.yaml,.yml,.py,.js,.ts,.html,.htm,.epub"
           style="display: none"
           @change="handleFileSelect"
         />
         <div class="drop-content">
           <span class="material-symbols-outlined drop-icon">{{ isUploading ? 'cloud_sync' : 'cloud_upload' }}</span>
           <div class="drop-text">
-            <p v-if="isUploading" class="drop-title">正在上传 {{ uploadCount }}/{{ uploadTotal }}...</p>
+            <p v-if="isUploading" class="drop-title">正在上传 {{ uploadCount + 1 }}/{{ uploadTotal }}（{{ uploadProgress }}%）</p>
             <p v-else class="drop-title">拖拽文件到此处上传</p>
-            <p class="drop-subtitle">或点击选择文件 · 支持 PDF、TXT、Markdown、Word 等格式</p>
+            <p class="drop-subtitle">或点击选择文件 · 支持 PDF、EPUB、TXT、Markdown、Word、HTML 等格式</p>
           </div>
         </div>
         <div v-if="isUploading" class="upload-progress-bar">
-          <div class="upload-progress" :style="{ width: `${uploadTotal ? (uploadCount / uploadTotal * 100) : 0}%` }"></div>
+          <div class="upload-progress" :style="{ width: `${uploadTotal ? ((uploadCount + uploadProgress / 100) / uploadTotal * 100) : 0}%` }"></div>
         </div>
       </div>
 
@@ -367,6 +427,10 @@ function formatDate(timestamp: number | string): string {
         <button class="action-chip" @click="showNoteInput = !showNoteInput" :class="{ active: showNoteInput }">
           <span class="material-symbols-outlined">edit_note</span>
           笔记
+        </button>
+        <button class="action-chip" @click="showDirInput = !showDirInput" :class="{ active: showDirInput }">
+          <span class="material-symbols-outlined">folder_open</span>
+          文件夹
         </button>
       </div>
 
@@ -397,6 +461,31 @@ function formatDate(timestamp: number | string): string {
           <div class="input-card-actions">
             <button class="btn-secondary sm" @click="showNoteInput = false">取消</button>
             <button class="btn-primary sm" @click="addNote" :disabled="!noteContent.trim()">添加</button>
+          </div>
+        </div>
+      </Transition>
+
+      <!-- Directory Import -->
+      <Transition name="slide">
+        <div v-if="showDirInput" class="input-card">
+          <div class="input-card-header">
+            <span class="material-symbols-outlined">folder_open</span>
+            导入文件夹
+          </div>
+          <input v-model="dirPath" type="text" placeholder="输入文件夹路径，如 D:\documents\papers" @keyup.enter="importDirectory" />
+          <label class="checkbox-row">
+            <input type="checkbox" v-model="dirRecursive" />
+            <span>递归扫描子目录</span>
+          </label>
+          <div v-if="dirResult" class="dir-result">
+            <span v-if="dirResult.skipped === -1" class="error-text">导入失败</span>
+            <span v-else>已导入 {{ dirResult.queued }} 个文件，跳过 {{ dirResult.skipped }} 个</span>
+          </div>
+          <div class="input-card-actions">
+            <button class="btn-secondary sm" @click="showDirInput = false">取消</button>
+            <button class="btn-primary sm" @click="importDirectory" :disabled="!dirPath.trim() || dirImporting">
+              {{ dirImporting ? '导入中...' : '导入' }}
+            </button>
           </div>
         </div>
       </Transition>
@@ -446,8 +535,14 @@ function formatDate(timestamp: number | string): string {
               </div>
               <div v-if="item.status === 'processing' || item.status === 'pending'" class="item-progress">
                 <div class="progress-bar">
-                  <div class="progress-fill" :style="{ width: `${item.progress || (item.status === 'pending' ? 0 : 30)}%` }"></div>
+                  <div class="progress-fill" :style="{ width: `${(item.progress ?? 0) * 100}%` }"></div>
                 </div>
+                <span class="progress-text">{{ Math.round((item.progress ?? 0) * 100) }}%</span>
+              </div>
+              <div v-if="item.lastIncremental" class="item-incremental">
+                <span class="incr-tag added">+{{ item.lastIncremental.added }}</span>
+                <span class="incr-tag removed">-{{ item.lastIncremental.removed }}</span>
+                <span class="incr-tag unchanged">={{ item.lastIncremental.unchanged }}</span>
               </div>
               <div v-if="item.status === 'failed' && item.error" class="item-error">
                 <span class="material-symbols-outlined">error</span>
@@ -455,6 +550,9 @@ function formatDate(timestamp: number | string): string {
               </div>
             </div>
             <div class="item-actions">
+              <button v-if="item.status === 'completed'" class="icon-btn sm" @click="reprocessItem(item.id)" title="重新处理（增量更新）">
+                <span class="material-symbols-outlined">sync</span>
+              </button>
               <button v-if="item.status === 'failed'" class="icon-btn sm" @click="retryItem(item.id)" title="重试">
                 <span class="material-symbols-outlined">refresh</span>
               </button>
@@ -495,9 +593,16 @@ function formatDate(timestamp: number | string): string {
           <span>正在检索...</span>
         </div>
 
+        <div v-else-if="searchError" class="search-error">
+          <span class="material-symbols-outlined">error</span>
+          <p>{{ searchError }}</p>
+          <p class="hint">请检查后端服务是否正常运行</p>
+        </div>
+
         <div v-else-if="searchResults.length > 0" class="search-results">
           <div class="results-header">
             找到 {{ searchResults.length }} 条结果
+            <span v-if="searchTime" class="search-time">（{{ searchTime }}ms）</span>
           </div>
           <div v-for="(result, idx) in searchResults" :key="idx" class="result-card">
             <div class="result-header">
@@ -505,13 +610,23 @@ function formatDate(timestamp: number | string): string {
               <span v-if="result.score" class="result-score">
                 相似度: {{ (result.score * 100).toFixed(1) }}%
               </span>
-              <span v-if="result.source" class="result-source">{{ result.source }}</span>
+              <span v-if="result.source_name || result.source" class="result-source">{{ result.source_name || result.source }}</span>
+            </div>
+            <div v-if="result.metadata && (result.metadata.page || result.metadata.section_path)" class="result-meta">
+              <span v-if="result.metadata.page" class="meta-tag page">
+                <span class="material-symbols-outlined">description</span>
+                第 {{ result.metadata.page }} 页<span v-if="result.metadata.page_end && result.metadata.page_end !== result.metadata.page">-{{ result.metadata.page_end }} 页</span>
+              </span>
+              <span v-if="result.metadata.section_path && result.metadata.section_path.length" class="meta-tag section">
+                <span class="material-symbols-outlined">account_tree</span>
+                {{ result.metadata.section_path.join(' › ') }}
+              </span>
             </div>
             <div class="result-content">{{ result.content || result.text }}</div>
           </div>
         </div>
 
-        <div v-else-if="searchQuery && !isSearching" class="search-empty">
+        <div v-else-if="hasSearched && !isSearching" class="search-empty">
           <span class="material-symbols-outlined">search_off</span>
           <p>未找到相关结果</p>
           <p class="hint">尝试使用不同的关键词或调整检索设置</p>
@@ -572,6 +687,134 @@ function formatDate(timestamp: number | string): string {
               <span class="range-value">{{ base.threshold }}</span>
             </div>
           </div>
+          <div class="setting-item">
+            <div class="setting-label">
+              <label>语义权重</label>
+              <span class="setting-hint">向量语义搜索的权重</span>
+            </div>
+            <div class="setting-control">
+              <input
+                type="range"
+                :value="base.semanticWeight ?? 0.7"
+                min="0"
+                max="1"
+                step="0.05"
+                class="range-input"
+                @change="onSemanticWeightChange(Number(($event.target as HTMLInputElement).value))"
+              />
+              <span class="range-value">{{ (base.semanticWeight ?? 0.7).toFixed(2) }}</span>
+            </div>
+          </div>
+          <div class="setting-item">
+            <div class="setting-label">
+              <label>关键词权重</label>
+              <span class="setting-hint">BM25 关键词搜索的权重</span>
+            </div>
+            <div class="setting-control">
+              <input
+                type="range"
+                :value="base.keywordWeight ?? 0.3"
+                min="0"
+                max="1"
+                step="0.05"
+                class="range-input"
+                @change="onKeywordWeightChange(Number(($event.target as HTMLInputElement).value))"
+              />
+              <span class="range-value">{{ (base.keywordWeight ?? 0.3).toFixed(2) }}</span>
+            </div>
+          </div>
+          <div class="setting-item">
+            <div class="setting-label">
+              <label>查询改写</label>
+              <span class="setting-hint">LLM 自动分析和优化检索查询</span>
+            </div>
+            <div class="setting-control">
+              <label class="toggle-switch">
+                <input
+                  type="checkbox"
+                  :checked="base.queryRewriteEnabled ?? true"
+                  @change="emit('update', { queryRewriteEnabled: ($event.target as HTMLInputElement).checked })"
+                />
+                <span class="toggle-slider"></span>
+              </label>
+              <span class="toggle-label">{{ (base.queryRewriteEnabled ?? true) ? '已启用' : '已关闭' }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="section-header">
+            <span class="material-symbols-outlined">database</span>
+            <div>
+              <h4>索引设置</h4>
+              <p class="section-desc">控制向量索引的类型和性能</p>
+            </div>
+          </div>
+          <div class="setting-item">
+            <div class="setting-label">
+              <label>向量后端</label>
+              <span class="setting-hint">FAISS 为本地内存索引；Qdrant 支持持久化和大规模数据</span>
+            </div>
+            <div class="setting-control">
+              <select
+                class="select-input"
+                :value="base.vectorBackend || 'faiss'"
+                @change="emit('update', { vectorBackend: ($event.target as HTMLSelectElement).value })"
+              >
+                <option value="faiss">FAISS（默认）</option>
+                <option value="qdrant">Qdrant</option>
+              </select>
+            </div>
+          </div>
+          <template v-if="(base.vectorBackend || 'faiss') === 'qdrant'">
+            <div class="setting-item">
+              <div class="setting-label">
+                <label>Qdrant 地址</label>
+                <span class="setting-hint">留空则使用嵌入式模式（本地磁盘，无需 Docker）</span>
+              </div>
+              <div class="setting-control">
+                <input
+                  type="text"
+                  class="text-input"
+                  placeholder="http://localhost:6333（留空=嵌入式）"
+                  :value="base.qdrantUrl || ''"
+                  @change="emit('update', { qdrantUrl: ($event.target as HTMLInputElement).value })"
+                />
+              </div>
+            </div>
+            <div class="setting-item">
+              <div class="setting-label">
+                <label>Qdrant API Key</label>
+                <span class="setting-hint">远程模式时的认证密钥（可选）</span>
+              </div>
+              <div class="setting-control">
+                <input
+                  type="password"
+                  class="text-input"
+                  placeholder="可选"
+                  :value="base.qdrantApiKey || ''"
+                  @change="emit('update', { qdrantApiKey: ($event.target as HTMLInputElement).value })"
+                />
+              </div>
+            </div>
+          </template>
+          <div v-if="(base.vectorBackend || 'faiss') !== 'qdrant'" class="setting-item">
+            <div class="setting-label">
+              <label>索引类型</label>
+              <span class="setting-hint">Flat 精确搜索；HNSW 近似搜索（大数据集更快）；Auto 自动切换</span>
+            </div>
+            <div class="setting-control">
+              <select
+                class="select-input"
+                :value="base.indexType || 'auto'"
+                @change="emit('update', { indexType: ($event.target as HTMLSelectElement).value })"
+              >
+                <option value="auto">Auto（推荐）</option>
+                <option value="flat">Flat（精确）</option>
+                <option value="hnsw">HNSW（高性能）</option>
+              </select>
+            </div>
+          </div>
         </div>
 
         <div class="settings-section">
@@ -618,6 +861,116 @@ function formatDate(timestamp: number | string): string {
               <span class="range-value">{{ base.chunkOverlap }}</span>
             </div>
           </div>
+          <div class="setting-item">
+            <div class="setting-label">
+              <label>分块方法</label>
+              <span class="setting-hint">文本分割算法</span>
+            </div>
+            <div class="setting-control">
+              <select
+                class="select-input"
+                :value="base.chunkMethod || 'recursive'"
+                @change="emit('update', { chunkMethod: ($event.target as HTMLSelectElement).value })"
+              >
+                <option value="recursive">递归分隔符（推荐）</option>
+                <option value="sliding_window">滑动窗口</option>
+                <option value="semantic">语义分块（基于语义相似度智能分块，效果更好但速度较慢）</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="section-header">
+            <span class="material-symbols-outlined">swap_vert</span>
+            <div>
+              <h4>重排序 (Reranker)</h4>
+              <p class="section-desc">使用外部 Reranker 模型对搜索结果重新排序以提升相关性</p>
+            </div>
+          </div>
+          <div class="setting-item">
+            <div class="setting-label">
+              <label>重排策略</label>
+              <span class="setting-hint">选择重排序方式</span>
+            </div>
+            <div class="setting-control">
+              <select
+                class="select-input"
+                :value="base.rerankStrategy || 'none'"
+                @change="emit('update', { rerankStrategy: ($event.target as HTMLSelectElement).value })"
+              >
+                <option value="none">无</option>
+                <option value="mmr">MMR 多样性</option>
+                <option value="reranker">外部 Reranker</option>
+              </select>
+            </div>
+          </div>
+          <template v-if="(base.rerankStrategy || 'none') === 'reranker'">
+            <div class="setting-item">
+              <div class="setting-label">
+                <label>提供商</label>
+                <span class="setting-hint">Reranker API 类型</span>
+              </div>
+              <div class="setting-control">
+                <select
+                  class="select-input"
+                  :value="base.rerankerProviderId || 'default'"
+                  @change="emit('update', { rerankerProviderId: ($event.target as HTMLSelectElement).value })"
+                >
+                  <option value="default">通用 (OpenAI 兼容)</option>
+                  <option value="jina">Jina</option>
+                  <option value="voyage">VoyageAI</option>
+                  <option value="bailian">阿里百炼</option>
+                  <option value="tei">TEI (HuggingFace)</option>
+                </select>
+              </div>
+            </div>
+            <div class="setting-item">
+              <div class="setting-label">
+                <label>模型名</label>
+                <span class="setting-hint">Reranker 模型 ID</span>
+              </div>
+              <div class="setting-control">
+                <input
+                  type="text"
+                  class="text-input"
+                  placeholder="如 jina-reranker-v2-base-multilingual"
+                  :value="base.rerankerModelId || ''"
+                  @change="emit('update', { rerankerModelId: ($event.target as HTMLInputElement).value })"
+                />
+              </div>
+            </div>
+            <div class="setting-item">
+              <div class="setting-label">
+                <label>API 地址</label>
+                <span class="setting-hint">Reranker 服务地址</span>
+              </div>
+              <div class="setting-control">
+                <input
+                  type="text"
+                  class="text-input"
+                  placeholder="https://api.jina.ai"
+                  :value="base.rerankerBaseUrl || ''"
+                  @change="emit('update', { rerankerBaseUrl: ($event.target as HTMLInputElement).value })"
+                />
+              </div>
+            </div>
+            <div class="setting-item">
+              <div class="setting-label">
+                <label>API Key</label>
+                <span class="setting-hint">API 密钥</span>
+              </div>
+              <div class="setting-control">
+                <input
+                  type="password"
+                  class="text-input"
+                  placeholder="sk-..."
+                  :value="base.rerankerApiKey || ''"
+                  @change="emit('update', { rerankerApiKey: ($event.target as HTMLInputElement).value })"
+                />
+              </div>
+            </div>
+          </template>
         </div>
       </div>
     </div>
@@ -1039,6 +1392,31 @@ function formatDate(timestamp: number | string): string {
   justify-content: flex-end;
 }
 
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85rem;
+  color: var(--c-text-muted);
+  cursor: pointer;
+}
+
+.checkbox-row input[type="checkbox"] {
+  accent-color: var(--c-primary);
+}
+
+.dir-result {
+  font-size: 0.8rem;
+  padding: 6px 10px;
+  background: var(--bg-main);
+  border-radius: 6px;
+  color: var(--c-text-muted);
+}
+
+.dir-result .error-text {
+  color: var(--c-alert);
+}
+
 /* Item Filters */
 .item-filters {
   display: flex;
@@ -1192,6 +1570,17 @@ function formatDate(timestamp: number | string): string {
 
 .item-progress {
   margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.progress-text {
+  font-size: 0.72rem;
+  color: var(--c-primary);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  min-width: 32px;
 }
 
 .progress-bar {
@@ -1204,7 +1593,7 @@ function formatDate(timestamp: number | string): string {
 .progress-fill {
   height: 100%;
   background: var(--c-primary);
-  transition: width 0.3s ease;
+  transition: width 0.5s ease;
   border-radius: 2px;
 }
 
@@ -1219,6 +1608,35 @@ function formatDate(timestamp: number | string): string {
 
 .item-error .material-symbols-outlined {
   font-size: 14px;
+}
+
+.item-incremental {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.incr-tag {
+  font-size: 0.7rem;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.incr-tag.added {
+  background: rgba(16, 185, 129, 0.1);
+  color: #10b981;
+}
+
+.incr-tag.removed {
+  background: rgba(255, 62, 62, 0.1);
+  color: var(--c-alert);
+}
+
+.incr-tag.unchanged {
+  background: var(--bg-main);
+  color: var(--c-text-muted);
 }
 
 .item-actions {
@@ -1356,6 +1774,38 @@ function formatDate(timestamp: number | string): string {
   overflow: hidden;
 }
 
+.result-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.meta-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.72rem;
+  padding: 2px 8px;
+  border-radius: 4px;
+  color: var(--c-text-muted);
+  background: var(--bg-main);
+}
+
+.meta-tag .material-symbols-outlined {
+  font-size: 13px;
+}
+
+.meta-tag.page {
+  background: rgba(59, 130, 246, 0.1);
+  color: #3b82f6;
+}
+
+.meta-tag.section {
+  background: rgba(139, 92, 246, 0.1);
+  color: #8b5cf6;
+}
+
 .search-empty,
 .search-placeholder {
   display: flex;
@@ -1385,6 +1835,37 @@ function formatDate(timestamp: number | string): string {
   font-size: 0.82rem;
   color: var(--c-text-muted);
   margin-top: 6px;
+}
+
+.search-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 48px 24px;
+  text-align: center;
+  color: var(--c-alert);
+}
+
+.search-error .material-symbols-outlined {
+  font-size: 48px;
+  opacity: 0.5;
+  margin-bottom: 12px;
+}
+
+.search-error p {
+  margin: 0;
+  font-size: 0.92rem;
+}
+
+.search-error .hint {
+  font-size: 0.82rem;
+  color: var(--c-text-muted);
+  margin-top: 6px;
+}
+
+.search-time {
+  font-size: 0.78rem;
+  color: var(--c-text-muted);
 }
 
 /* Settings */
@@ -1500,8 +1981,91 @@ function formatDate(timestamp: number | string): string {
   font-variant-numeric: tabular-nums;
 }
 
+.select-input {
+  flex: 1;
+  padding: 7px 10px;
+  background: var(--bg-main);
+  border: 1px solid var(--c-border);
+  border-radius: 7px;
+  color: var(--c-text-main);
+  font-size: 0.85rem;
+  outline: none;
+  cursor: pointer;
+  max-width: 280px;
+}
+
+.select-input:focus { border-color: var(--c-primary); }
+
+.text-input {
+  flex: 1;
+  padding: 7px 10px;
+  background: var(--bg-main);
+  border: 1px solid var(--c-border);
+  border-radius: 7px;
+  color: var(--c-text-main);
+  font-size: 0.85rem;
+  outline: none;
+  max-width: 280px;
+}
+
+.text-input:focus { border-color: var(--c-primary); }
+
+.text-input::placeholder {
+  color: var(--c-text-muted);
+  font-size: 0.8rem;
+}
+
 .spinning {
   animation: spin 1s linear infinite;
+}
+
+/* Toggle Switch */
+.toggle-switch {
+  position: relative;
+  display: inline-block;
+  width: 40px;
+  height: 22px;
+  flex-shrink: 0;
+}
+
+.toggle-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.toggle-slider {
+  position: absolute;
+  cursor: pointer;
+  inset: 0;
+  background: var(--c-border);
+  border-radius: 11px;
+  transition: 0.2s;
+}
+
+.toggle-slider::before {
+  content: "";
+  position: absolute;
+  height: 16px;
+  width: 16px;
+  left: 3px;
+  bottom: 3px;
+  background: white;
+  border-radius: 50%;
+  transition: 0.2s;
+}
+
+.toggle-switch input:checked + .toggle-slider {
+  background: var(--c-primary);
+}
+
+.toggle-switch input:checked + .toggle-slider::before {
+  transform: translateX(18px);
+}
+
+.toggle-label {
+  font-size: 0.82rem;
+  color: var(--c-text-muted);
 }
 
 @keyframes spin {

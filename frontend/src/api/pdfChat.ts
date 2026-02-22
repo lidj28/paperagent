@@ -259,6 +259,7 @@ export async function* streamChat(
   systemPrompt?: string,
   regenerate?: boolean,
   reasoningEffort?: string,
+  skillId?: string,
   assistantId?: string,
   contextCount?: number,
   enablePdfContext?: boolean,
@@ -286,6 +287,7 @@ export async function* streamChat(
       // Thinking/reasoning support
       reasoning_effort: reasoningEffort && reasoningEffort !== 'off' ? reasoningEffort : undefined,
       // Assistant context management
+      skill_id: skillId,
       assistant_id: assistantId,
       context_count: contextCount,
       // PDF context control

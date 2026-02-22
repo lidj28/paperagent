@@ -39,6 +39,8 @@ export interface KnowledgeItem {
   createdAt: number
   /** Updated timestamp */
   updatedAt: number
+  /** Last incremental update stats */
+  lastIncremental?: { added: number; removed: number; unchanged: number }
 }
 
 /**
@@ -60,10 +62,38 @@ export interface KnowledgeBase {
   chunkSize: number
   /** Overlap between chunks */
   chunkOverlap: number
+  /** Chunking method */
+  chunkMethod: string
   /** Top-K results for retrieval */
   topK: number
   /** Similarity threshold (0-1) */
   threshold: number
+  /** Semantic search weight (0-1) */
+  semanticWeight: number
+  /** Keyword search weight (0-1) */
+  keywordWeight: number
+  /** Rerank strategy */
+  rerankStrategy: string
+  /** Reranker model ID */
+  rerankerModelId: string
+  /** Reranker provider ID */
+  rerankerProviderId: string
+  /** Reranker API base URL */
+  rerankerBaseUrl: string
+  /** Reranker API key */
+  rerankerApiKey: string
+  /** Whether LLM query rewriting is enabled */
+  queryRewriteEnabled: boolean
+  /** Vector index type: flat, hnsw, auto */
+  indexType: string
+  /** Vector backend: faiss or qdrant */
+  vectorBackend: string
+  /** Qdrant server URL (empty = embedded mode) */
+  qdrantUrl: string
+  /** Qdrant API key */
+  qdrantApiKey: string
+  /** Whether Graph RAG (knowledge graph enhanced retrieval) is enabled */
+  enableGraphRag: boolean
   /** Items in this knowledge base */
   items: KnowledgeItem[]
   /** Total document count */
@@ -205,12 +235,14 @@ export const DEFAULT_KNOWLEDGE_CONFIG = {
   chunkOverlap: 50,
   topK: 5,
   threshold: 0.5,
+  semanticWeight: 0.7,
+  keywordWeight: 0.3,
 }
 
 // ==================== File Type Support ====================
 
 export const SUPPORTED_FILE_TYPES = {
-  document: ['.pdf', '.docx', '.doc', '.txt', '.md', '.rtf'],
+  document: ['.pdf', '.docx', '.doc', '.txt', '.md', '.rtf', '.epub'],
   code: ['.py', '.js', '.ts', '.java', '.cpp', '.c', '.go', '.rs', '.rb'],
   data: ['.csv', '.json', '.yaml', '.yml', '.xml'],
   other: ['.log', '.html', '.htm'],

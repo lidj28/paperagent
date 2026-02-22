@@ -28,6 +28,7 @@
     --c-warning: #faad14;
 
     --c-text-main: #FFFFFF;
+    --c-text: #FFFFFF;
     --c-text-muted: #94A3B8;
     --c-border: rgba(255, 255, 255, 0.15);
 
@@ -55,6 +56,7 @@
     --c-warning: #d48806;
 
     --c-text-main: #111827;
+    --c-text: #111827;
     --c-text-muted: #374151;
     --c-border: rgba(0, 0, 0, 0.15);
 

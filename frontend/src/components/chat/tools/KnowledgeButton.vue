@@ -3,7 +3,7 @@
  * Knowledge Base Button Component
  * Compact icon toggle with dropdown for knowledge base selection
  */
-import { ref, computed, inject } from 'vue'
+import { ref, computed, inject, watch, nextTick, onBeforeUnmount } from 'vue'
 import type { Ref } from 'vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
 
@@ -34,6 +34,49 @@ const showPanel = computed({
 const knowledgeBases = computed(() => knowledgeStore.allBases)
 const selectedCount = computed(() => props.selectedBases?.length || 0)
 
+// --- Teleport positioning ---
+const btnRef = ref<HTMLElement | null>(null)
+const panelStyle = ref<Record<string, string>>({})
+
+function updatePanelPosition() {
+  if (!btnRef.value) return
+  const rect = btnRef.value.getBoundingClientRect()
+  const panelWidth = 260
+  let left = rect.left + rect.width / 2 - panelWidth / 2
+  // Clamp to viewport
+  if (left < 8) left = 8
+  if (left + panelWidth > window.innerWidth - 8) left = window.innerWidth - 8 - panelWidth
+  panelStyle.value = {
+    position: 'fixed',
+    bottom: `${window.innerHeight - rect.top + 8}px`,
+    left: `${left}px`,
+    width: `${panelWidth}px`,
+  }
+}
+
+watch(showPanel, async (val) => {
+  if (val) {
+    await nextTick()
+    updatePanelPosition()
+  }
+})
+
+// Close panel on outside click
+function onDocumentClick(e: MouseEvent) {
+  if (!showPanel.value) return
+  const target = e.target as HTMLElement
+  if (btnRef.value?.contains(target)) return
+  // Check if click is inside the teleported panel
+  const panel = document.querySelector('.kb-selection-panel-teleported')
+  if (panel?.contains(target)) return
+  showPanel.value = false
+}
+
+document.addEventListener('click', onDocumentClick)
+onBeforeUnmount(() => {
+  document.removeEventListener('click', onDocumentClick)
+})
+
 function togglePanel() {
   if (props.disabled) return
   showPanel.value = !showPanel.value
@@ -59,52 +102,54 @@ function isSelected(baseId: string): boolean {
 </script>
 
 <template>
-  <div class="knowledge-btn-wrapper">
+  <div ref="btnRef" class="knowledge-btn-wrapper">
     <button
       class="tool-btn"
       :class="{ active: enabled }"
       :disabled="disabled"
       :title="enabled ? `知识库 (${selectedCount} 已选)` : '开启知识库'"
-      @click="togglePanel"
+      @click.stop="togglePanel"
     >
       <span class="material-symbols-outlined">menu_book</span>
       <span v-if="selectedCount > 0" class="count-badge">{{ selectedCount }}</span>
     </button>
 
-    <!-- Selection Panel -->
-    <Transition name="fade-slide">
-      <div v-if="showPanel" class="selection-panel">
-        <div class="panel-header">
-          <span class="material-symbols-outlined">menu_book</span>
-          <span>选择知识库</span>
-        </div>
+    <!-- Selection Panel (teleported to body to escape overflow: hidden) -->
+    <Teleport to="body">
+      <Transition name="fade-slide">
+        <div v-if="showPanel" class="selection-panel kb-selection-panel-teleported" :style="panelStyle">
+          <div class="panel-header">
+            <span class="material-symbols-outlined">menu_book</span>
+            <span>选择知识库</span>
+          </div>
 
-        <div v-if="knowledgeBases.length === 0" class="empty-state">
-          <span class="material-symbols-outlined">folder_off</span>
-          <span>暂无知识库</span>
-        </div>
+          <div v-if="knowledgeBases.length === 0" class="empty-state">
+            <span class="material-symbols-outlined">folder_off</span>
+            <span>暂无知识库</span>
+          </div>
 
-        <div v-else class="base-list">
-          <label
-            v-for="base in knowledgeBases"
-            :key="base.id"
-            class="base-item"
-            :class="{ selected: isSelected(base.id) }"
-          >
-            <input
-              type="checkbox"
-              :checked="isSelected(base.id)"
-              @change="selectBase(base.id)"
-            />
-            <span class="material-symbols-outlined base-icon">folder</span>
-            <div class="base-info">
-              <span class="base-name">{{ base.name }}</span>
-              <span class="base-count">{{ base.documentCount || 0 }} 文档</span>
-            </div>
-          </label>
+          <div v-else class="base-list">
+            <label
+              v-for="base in knowledgeBases"
+              :key="base.id"
+              class="base-item"
+              :class="{ selected: isSelected(base.id) }"
+            >
+              <input
+                type="checkbox"
+                :checked="isSelected(base.id)"
+                @change="selectBase(base.id)"
+              />
+              <span class="material-symbols-outlined base-icon">folder</span>
+              <div class="base-info">
+                <span class="base-name">{{ base.name }}</span>
+                <span class="base-count">{{ base.documentCount || 0 }} 文档</span>
+              </div>
+            </label>
+          </div>
         </div>
-      </div>
-    </Transition>
+      </Transition>
+    </Teleport>
   </div>
 </template>
 
@@ -162,26 +207,21 @@ function isSelected(baseId: string): boolean {
   background: var(--c-primary);
   border-radius: 8px;
 }
+</style>
 
-/* Selection Panel */
-.selection-panel {
-  position: absolute;
-  bottom: 100%;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 260px;
+<!-- Unscoped styles for teleported panel -->
+<style>
+.kb-selection-panel-teleported {
   max-height: 300px;
-  max-width: calc(100vw - 32px);
-  background: var(--bg-card);
+  background: var(--bg-card, #1a1a2e);
   border: 1px solid var(--c-border);
   border-radius: 10px;
-  margin-bottom: 8px;
   overflow: hidden;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
-  z-index: 100;
+  z-index: 10000;
 }
 
-.panel-header {
+.kb-selection-panel-teleported .panel-header {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -189,15 +229,15 @@ function isSelected(baseId: string): boolean {
   border-bottom: 1px solid var(--c-border);
   font-size: 13px;
   font-weight: 600;
-  color: var(--c-text-main);
+  color: var(--c-text-main, #fff);
   background: var(--bg-panel);
 }
 
-.panel-header .material-symbols-outlined {
+.kb-selection-panel-teleported .panel-header .material-symbols-outlined {
   font-size: 18px;
 }
 
-.empty-state {
+.kb-selection-panel-teleported .empty-state {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -207,18 +247,18 @@ function isSelected(baseId: string): boolean {
   font-size: 12px;
 }
 
-.empty-state .material-symbols-outlined {
+.kb-selection-panel-teleported .empty-state .material-symbols-outlined {
   font-size: 32px;
   opacity: 0.5;
 }
 
-.base-list {
+.kb-selection-panel-teleported .base-list {
   max-height: 240px;
   overflow-y: auto;
   padding: 6px;
 }
 
-.base-item {
+.kb-selection-panel-teleported .base-item {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -228,30 +268,30 @@ function isSelected(baseId: string): boolean {
   transition: background 0.15s ease;
 }
 
-.base-item:hover {
+.kb-selection-panel-teleported .base-item:hover {
   background: var(--bg-panel-hover);
 }
 
-.base-item.selected {
-  background: var(--c-primary-soft);
+.kb-selection-panel-teleported .base-item.selected {
+  background: var(--c-primary-soft, var(--c-primary-dim));
 }
 
-.base-item input[type="checkbox"] {
+.kb-selection-panel-teleported .base-item input[type="checkbox"] {
   width: 16px;
   height: 16px;
   accent-color: var(--c-primary);
 }
 
-.base-icon {
+.kb-selection-panel-teleported .base-icon {
   font-size: 18px;
   color: var(--c-text-muted);
 }
 
-.base-item.selected .base-icon {
+.kb-selection-panel-teleported .base-item.selected .base-icon {
   color: var(--c-primary);
 }
 
-.base-info {
+.kb-selection-panel-teleported .base-info {
   flex: 1;
   min-width: 0;
   display: flex;
@@ -259,16 +299,16 @@ function isSelected(baseId: string): boolean {
   gap: 2px;
 }
 
-.base-name {
+.kb-selection-panel-teleported .base-name {
   font-size: 13px;
   font-weight: 500;
-  color: var(--c-text-main);
+  color: var(--c-text-main, #fff);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.base-count {
+.kb-selection-panel-teleported .base-count {
   font-size: 11px;
   color: var(--c-text-muted);
 }
@@ -282,6 +322,6 @@ function isSelected(baseId: string): boolean {
 .fade-slide-enter-from,
 .fade-slide-leave-to {
   opacity: 0;
-  transform: translateX(-50%) translateY(8px);
+  transform: translateY(8px);
 }
 </style>

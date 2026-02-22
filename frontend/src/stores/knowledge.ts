@@ -26,8 +26,22 @@ function mapBase(b: KBBaseResponse, items?: KBItemResponse[]): KnowledgeBase {
     embeddingProviderId: '',
     chunkSize: b.chunk_size,
     chunkOverlap: b.chunk_overlap,
+    chunkMethod: b.chunk_method ?? 'recursive',
     topK: b.top_k,
     threshold: b.threshold,
+    semanticWeight: b.semantic_weight ?? 0.7,
+    keywordWeight: b.keyword_weight ?? 0.3,
+    rerankStrategy: b.rerank_strategy ?? 'none',
+    rerankerModelId: b.reranker_model_id ?? '',
+    rerankerProviderId: b.reranker_provider_id ?? '',
+    rerankerBaseUrl: b.reranker_base_url ?? '',
+    rerankerApiKey: b.reranker_api_key ?? '',
+    queryRewriteEnabled: b.query_rewrite_enabled ?? true,
+    indexType: b.index_type ?? 'auto',
+    vectorBackend: (b as any).vector_backend ?? 'faiss',
+    qdrantUrl: (b as any).qdrant_url ?? '',
+    qdrantApiKey: (b as any).qdrant_api_key ?? '',
+    enableGraphRag: b.enable_graph_rag ?? false,
     items: items ? items.map(mapItem) : [],
     documentCount: b.document_count,
     createdAt: b.created_at,
@@ -36,6 +50,13 @@ function mapBase(b: KBBaseResponse, items?: KBItemResponse[]): KnowledgeBase {
 }
 
 function mapItem(i: KBItemResponse): KnowledgeItem {
+  let lastIncremental: KnowledgeItem['lastIncremental'] = undefined
+  try {
+    const meta = i.metadata_json ? JSON.parse(i.metadata_json) : {}
+    if (meta.last_incremental) {
+      lastIncremental = meta.last_incremental
+    }
+  } catch { /* ignore */ }
   return {
     id: i.id,
     baseId: i.base_id,
@@ -49,6 +70,7 @@ function mapItem(i: KBItemResponse): KnowledgeItem {
     error: i.error,
     chunkCount: i.chunk_count,
     retryCount: i.retry_count,
+    lastIncremental,
     createdAt: new Date(i.created_at).getTime(),
     updatedAt: new Date(i.updated_at).getTime(),
   }
@@ -63,8 +85,8 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
   const isLoading = ref(false)
   const error = ref<string | null>(null)
 
-  // Polling timers for processing items
-  const pollingTimers = ref<Map<string, ReturnType<typeof setInterval>>>(new Map())
+  // SSE close functions for processing items: item_id -> close()
+  const sseCleanups = ref<Map<string, () => void>>(new Map())
 
   // ==================== Getters ====================
 
@@ -128,10 +150,10 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
       const base = mapBase(res.base, res.items)
       bases.value.set(baseId, base)
 
-      // 如果有处理中的条目，开始轮询
+      // 如果有处理中的条目，启动 SSE 监听
       const hasProcessing = base.items.some(i => i.status === 'processing' || i.status === 'pending')
       if (hasProcessing) {
-        startPolling(baseId)
+        startWatching(baseId)
       }
 
       return base
@@ -161,8 +183,18 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
       description: updates.description,
       chunk_size: updates.chunkSize,
       chunk_overlap: updates.chunkOverlap,
+      chunk_method: updates.chunkMethod,
       top_k: updates.topK,
       threshold: updates.threshold,
+      semantic_weight: updates.semanticWeight,
+      keyword_weight: updates.keywordWeight,
+      rerank_strategy: updates.rerankStrategy,
+      reranker_model_id: updates.rerankerModelId,
+      reranker_provider_id: updates.rerankerProviderId,
+      reranker_base_url: updates.rerankerBaseUrl,
+      reranker_api_key: updates.rerankerApiKey,
+      query_rewrite_enabled: updates.queryRewriteEnabled,
+      index_type: updates.indexType,
     })
     // 更新本地状态
     const base = bases.value.get(baseId)
@@ -173,7 +205,7 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
 
   async function deleteBase(baseId: string): Promise<void> {
     await kbApi.deleteBase(baseId)
-    stopPolling(baseId)
+    stopWatching(baseId)
     bases.value.delete(baseId)
     if (activeBaseId.value === baseId) {
       activeBaseId.value = null
@@ -191,8 +223,8 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
       base.documentCount++
       base.updatedAt = new Date().toISOString()
     }
-    // 开始轮询状态
-    startPolling(baseId)
+    // 启动 SSE 监听处理进度
+    startWatching(baseId)
     return item
   }
 
@@ -205,7 +237,7 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
       base.documentCount++
       base.updatedAt = new Date().toISOString()
     }
-    startPolling(baseId)
+    startWatching(baseId)
     return item
   }
 
@@ -245,49 +277,104 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
         item.error = undefined
       }
     }
-    startPolling(baseId)
+    startWatching(baseId)
   }
 
-  // ==================== Polling ====================
+  async function reprocessItem(baseId: string, itemId: string): Promise<void> {
+    await kbApi.reprocessItem(baseId, itemId)
+    const base = bases.value.get(baseId)
+    if (base) {
+      const item = base.items.find(i => i.id === itemId)
+      if (item) {
+        item.status = 'pending'
+        item.progress = 0
+        item.error = undefined
+      }
+    }
+    startWatching(baseId)
+  }
 
-  function startPolling(baseId: string) {
-    if (pollingTimers.value.has(baseId)) return
+  // ==================== SSE Progress Watching ====================
+
+  /** 为知识库中所有 pending/processing 条目启动 SSE 监听 */
+  function startWatching(baseId: string) {
+    const base = bases.value.get(baseId)
+    if (!base) return
+
+    const processingItems = base.items.filter(
+      i => i.status === 'processing' || i.status === 'pending'
+    )
+
+    for (const item of processingItems) {
+      watchItem(baseId, item.id)
+    }
+  }
+
+  /** 为单个 item 启动 SSE 监听（幂等） */
+  function watchItem(baseId: string, itemId: string) {
+    if (sseCleanups.value.has(itemId)) return
     isProcessing.value = true
 
-    const timer = setInterval(async () => {
-      try {
-        const res = await kbApi.listItems(baseId)
+    const close = kbApi.watchItemProgress(
+      baseId,
+      itemId,
+      // onProgress
+      (data) => {
         const base = bases.value.get(baseId)
-        if (!base) {
-          stopPolling(baseId)
-          return
+        if (!base) return
+        const item = base.items.find(i => i.id === itemId)
+        if (item) {
+          item.status = (data.status as ProcessingStatus) || item.status
+          item.progress = data.progress ?? item.progress
+          item.error = data.error
+          item.chunkCount = data.chunk_count ?? item.chunkCount
         }
-
-        // 更新 items
-        base.items = res.items.map(mapItem)
-        base.documentCount = res.total
-
+      },
+      // onDone
+      (data) => {
+        const base = bases.value.get(baseId)
+        if (base) {
+          const item = base.items.find(i => i.id === itemId)
+          if (item) {
+            item.status = (data.status as ProcessingStatus) || item.status
+            item.progress = data.progress ?? item.progress
+            item.error = data.error
+            item.chunkCount = data.chunk_count ?? item.chunkCount
+          }
+        }
+        sseCleanups.value.delete(itemId)
+        // 完成后刷新详情（更新统计数据）
+        fetchBaseDetail(baseId)
         // 检查是否还有处理中的
-        const hasProcessing = base.items.some(i => i.status === 'processing' || i.status === 'pending')
-        if (!hasProcessing) {
-          stopPolling(baseId)
+        if (sseCleanups.value.size === 0) {
+          isProcessing.value = false
         }
-      } catch (e) {
-        console.error('[KB Store] polling error:', e)
-      }
-    }, 3000)
+      },
+      // onError
+      () => {
+        sseCleanups.value.delete(itemId)
+        // SSE 断开时回退到刷新一次详情
+        fetchBaseDetail(baseId)
+        if (sseCleanups.value.size === 0) {
+          isProcessing.value = false
+        }
+      },
+    )
 
-    pollingTimers.value.set(baseId, timer)
+    sseCleanups.value.set(itemId, close)
   }
 
-  function stopPolling(baseId: string) {
-    const timer = pollingTimers.value.get(baseId)
-    if (timer) {
-      clearInterval(timer)
-      pollingTimers.value.delete(baseId)
+  function stopWatching(baseId: string) {
+    const base = bases.value.get(baseId)
+    if (!base) return
+    for (const item of base.items) {
+      const close = sseCleanups.value.get(item.id)
+      if (close) {
+        close()
+        sseCleanups.value.delete(item.id)
+      }
     }
-    // 更新全局 processing 状态
-    if (pollingTimers.value.size === 0) {
+    if (sseCleanups.value.size === 0) {
       isProcessing.value = false
     }
   }
@@ -328,7 +415,7 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
 
   // 自动加载，并恢复所有知识库的处理状态
   fetchBases().then(() => {
-    // 刷新后恢复：为有文档的 KB 获取详情，自动重启轮询
+    // 刷新后恢复：为有文档的 KB 获取详情，自动重启 SSE 监听
     for (const base of bases.value.values()) {
       if (base.documentCount > 0) {
         fetchBaseDetail(base.id)
@@ -365,6 +452,7 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
     addNote,
     removeItem,
     retryItem,
+    reprocessItem,
 
     // Search
     search: searchKB,

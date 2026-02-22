@@ -19,6 +19,8 @@ from src.services.database import get_database
 
 
 # ==================== 内置助手定义 ====================
+# 只保留一个默认助手，其余功能由 Skill 模板提供
+# 用户可从对应 Skill 一键创建新 Assistant
 
 BUILT_IN_ASSISTANTS = [
     {
@@ -26,74 +28,11 @@ BUILT_IN_ASSISTANTS = [
         'name': '默认助手',
         'emoji': '🤖',
         'description': '通用对话助手，适用于各种场景',
-        'systemPrompt': 'You are a helpful AI assistant. Respond in the same language as the user.',
+        'skillId': 'skill_default',
+        'systemPrompt': '',  # 从关联的 Skill 继承
         'isBuiltIn': True,
         'isDefault': True,
         'sortOrder': 0,
-    },
-    {
-        'id': 'asst_paper_analyst',
-        'name': '论文分析师',
-        'emoji': '📑',
-        'description': '专业的学术论文阅读与分析助手',
-        'systemPrompt': (
-            '你是一位专业的学术论文分析专家。你的任务是帮助用户深入理解学术论文。'
-            '请从以下维度分析论文：\n'
-            '1. 研究问题与动机\n'
-            '2. 方法论与技术路线\n'
-            '3. 实验设计与结果\n'
-            '4. 创新点与贡献\n'
-            '5. 局限性与未来工作\n'
-            '回答时请引用论文中的具体内容，使用严谨的学术语言。'
-        ),
-        'isBuiltIn': True,
-        'sortOrder': 1,
-        'settings': {
-            'contextCount': 10,
-            'maxTokens': 8192,
-            'temperature': 0.5,
-        },
-    },
-    {
-        'id': 'asst_code_helper',
-        'name': '编程助手',
-        'emoji': '💻',
-        'description': '代码编写、调试和解释助手',
-        'systemPrompt': (
-            'You are an expert programming assistant. Help users write, debug, '
-            'and understand code. Provide clear explanations and working code examples. '
-            'Follow best practices and consider edge cases. '
-            'Use the same language as the user for explanations, but keep code in English.'
-        ),
-        'isBuiltIn': True,
-        'sortOrder': 2,
-        'settings': {
-            'contextCount': 8,
-            'maxTokens': 8192,
-            'temperature': 0.3,
-        },
-    },
-    {
-        'id': 'asst_translator',
-        'name': '翻译助手',
-        'emoji': '🌐',
-        'description': '多语言翻译，保持学术风格和专业术语',
-        'systemPrompt': (
-            '你是一位专业的多语言翻译专家，特别擅长学术和技术文档翻译。\n'
-            '翻译规则：\n'
-            '1. 忠实原文含义，保持学术风格\n'
-            '2. 专业术语使用标准译法，首次出现时附注原文\n'
-            '3. 保留公式、代码和引用格式\n'
-            '4. 中译英时使用自然流畅的学术英语\n'
-            '5. 英译中时避免生硬的翻译腔'
-        ),
-        'isBuiltIn': True,
-        'sortOrder': 3,
-        'settings': {
-            'contextCount': 5,
-            'maxTokens': 4096,
-            'temperature': 0.3,
-        },
     },
 ]
 
@@ -118,6 +57,17 @@ class AssistantService:
                 }
                 self.db.add_assistant(data)
 
+        # 将已移除的旧内建助手降级为普通助手（用户可自行删除）
+        deprecated_built_in_ids = {'asst_paper_analyst', 'asst_code_helper', 'asst_translator'}
+        for asst in existing:
+            if asst['id'] in deprecated_built_in_ids and asst.get('isBuiltIn'):
+                self.db.update_assistant(asst['id'], {'isBuiltIn': False})
+
+        # 确保默认助手关联 skill_default（兼容旧数据库）
+        default_asst = next((a for a in existing if a['id'] == 'asst_default'), None)
+        if default_asst and not default_asst.get('skillId'):
+            self.db.update_assistant('asst_default', {'skillId': 'skill_default'})
+
     # ==================== Assistant CRUD ====================
 
     def create_assistant(self, data: dict) -> dict:
@@ -130,6 +80,7 @@ class AssistantService:
             'name': data['name'],
             'emoji': data.get('emoji', '🤖'),
             'description': data.get('description', ''),
+            'skillId': data.get('skillId', data.get('skill_id')),
             'systemPrompt': data.get('systemPrompt', ''),
             'modelProviderId': data.get('modelProviderId'),
             'modelId': data.get('modelId'),
@@ -150,6 +101,36 @@ class AssistantService:
     def get_assistant(self, assistant_id: str) -> Optional[dict]:
         """获取助手"""
         return self.db.get_assistant(assistant_id)
+
+    def get_resolved_config(self, assistant_id: str) -> Optional[dict]:
+        """获取助手的合并配置（Assistant 自身 + 关联 Skill 的 fallback）"""
+        assistant = self.db.get_assistant(assistant_id)
+        if not assistant:
+            return None
+
+        skill_id = assistant.get('skillId')
+        if not skill_id:
+            return assistant
+
+        from src.services.skill_service import get_skill_service
+        skill = get_skill_service().get_skill(skill_id)
+        if not skill:
+            return assistant
+
+        # 合并：Assistant 非空值优先，空值 fallback 到 Skill
+        resolved = {**assistant}
+        if not resolved.get('systemPrompt') and skill.get('systemPrompt'):
+            resolved['systemPrompt'] = skill['systemPrompt']
+        if not resolved.get('modelProviderId') and skill.get('defaultProviderId'):
+            resolved['modelProviderId'] = skill['defaultProviderId']
+        if not resolved.get('modelId') and skill.get('defaultModelId'):
+            resolved['modelId'] = skill['defaultModelId']
+        if resolved.get('mcpMode', 'off') == 'off' and skill.get('mcpMode', 'off') != 'off':
+            resolved['mcpMode'] = skill['mcpMode']
+            resolved['mcpServers'] = skill.get('mcpServerIds', [])
+        # 附带 Skill 的独有配置
+        resolved['_skill'] = skill
+        return resolved
 
     def list_assistants(self) -> list[dict]:
         """获取所有助手"""

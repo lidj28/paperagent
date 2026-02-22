@@ -119,6 +119,8 @@ export interface Skill {
   knowledgeBaseIds: string[]
   /** MCP server IDs to use */
   mcpServerIds: string[]
+  /** MCP mode: off/auto/manual */
+  mcpMode: string
   /** Enable web search for this skill */
   webSearchEnabled: boolean
   /** Web search provider preference */
@@ -310,6 +312,7 @@ export const SYSTEM_SKILLS: Omit<Skill, 'id' | 'createdAt' | 'updatedAt'>[] = [
     toolIds: [],
     knowledgeBaseIds: [],
     mcpServerIds: [],
+    mcpMode: 'off',
     tags: ['default'],
     isSystem: true,
     enabled: true,
@@ -345,6 +348,7 @@ Always cite specific sections, figures, or tables as evidence.`,
     toolIds: [],
     knowledgeBaseIds: [],
     mcpServerIds: [],
+    mcpMode: 'off',
     tags: ['research', 'academic'],
     isSystem: true,
     enabled: true,
@@ -379,6 +383,7 @@ Always cite specific sections, figures, or tables as evidence.`,
     toolIds: [],
     knowledgeBaseIds: [],
     mcpServerIds: [],
+    mcpMode: 'off',
     tags: ['coding', 'development'],
     isSystem: true,
     enabled: true,
@@ -421,6 +426,7 @@ Translate to {{targetLanguage}}.`,
     toolIds: [],
     knowledgeBaseIds: [],
     mcpServerIds: [],
+    mcpMode: 'off',
     tags: ['translation', 'academic'],
     isSystem: true,
     enabled: true,
@@ -463,6 +469,7 @@ Match the tone and style specified by the user.`,
     toolIds: [],
     knowledgeBaseIds: [],
     mcpServerIds: [],
+    mcpMode: 'off',
     tags: ['writing', 'creative'],
     isSystem: true,
     enabled: true,
@@ -508,6 +515,7 @@ export function createSkill(data: Partial<Skill>): Skill {
     toolIds: data.toolIds || [],
     knowledgeBaseIds: data.knowledgeBaseIds || [],
     mcpServerIds: data.mcpServerIds || [],
+    mcpMode: data.mcpMode || 'off',
     webSearchEnabled: data.webSearchEnabled ?? false,
     webSearchProvider: data.webSearchProvider,
     maxContextMessages: data.maxContextMessages,
