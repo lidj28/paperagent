@@ -2673,15 +2673,16 @@ class PDFChatService:
         reasoning_effort: str,
         image_urls: Optional[list[dict]] = None,
     ) -> AsyncGenerator[dict, None]:
-        """流式生成（支持 thinking 事件，httpx 直连）
+        """流式生成（支持 thinking 事件）
 
-        Responses API 用 httpx 直连（避免 SDK 序列化差异），
-        Chat Completions 仍使用 OpenAI SDK（更稳定）。
+        对齐 Cherry Studio 实现：
+        1. Responses API (httpx) — reasoning.effort + reasoning.summary
+        2. Chat Completions (httpx) — reasoning_effort 顶层参数
+        3. 全部失败 → _generate_response 纯文本回退
         """
         import httpx
         import json as _json
         from src.services.llm_adapters import format_provider_url
-        from openai import AsyncOpenAI
 
         use_responses = self._is_responses_api(provider_type)
 
@@ -2694,32 +2695,31 @@ class PDFChatService:
 
         user_text = user_prompt or prompt
 
-        # 构建 reasoning 参数
-        effective_provider_type = self._resolve_effective_provider_type(
-            provider_type, api_host, model_id
-        )
-        extra_params = self._build_reasoning_params(
-            reasoning_effort, effective_provider_type, model_id
-        )
+        # Normalize effort
+        effort = reasoning_effort.lower() if reasoning_effort else "medium"
+        if effort not in ("low", "medium", "high"):
+            effort = "medium"
+
+        # Cherry Studio headers
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key or 'sk-placeholder'}",
+            "HTTP-Referer": "https://cherry-ai.com",
+            "X-Title": "Cherry Studio",
+        }
 
         api_name = "Responses" if use_responses else "Chat Completions"
         logger.info(
             f"[PDF Chat] _stream_with_thinking ({api_name}): model={model_id}, "
-            f"images={len(image_urls) if image_urls else 0}, reasoning={reasoning_effort}, "
+            f"images={len(image_urls) if image_urls else 0}, reasoning={effort}, "
             f"base_url={base_url}"
         )
 
         thinking_started = False
 
-        try:
-            if use_responses:
-                # === Responses API via httpx（与 _stream_multimodal 保持一致）===
-                headers = {
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {api_key or 'sk-placeholder'}",
-                    "HTTP-Referer": "https://cherry-ai.com",
-                    "X-Title": "Cherry Studio",
-                }
+        # === 尝试 1: Responses API (Cherry Studio 的 OpenAIResponseAPIClient 格式) ===
+        if use_responses:
+            try:
                 input_messages = []
                 if system_prompt:
                     input_messages.append({
@@ -2738,19 +2738,23 @@ class PDFChatService:
                 else:
                     input_messages.append({"role": "user", "content": user_text})
 
+                # Cherry Studio 格式：reasoning.effort + reasoning.summary
                 body: dict = {
                     "model": model_id,
                     "input": input_messages,
                     "stream": True,
                     "max_output_tokens": 4096,
+                    "reasoning": {
+                        "effort": effort,
+                        "summary": "auto",
+                    },
                 }
-                if reasoning_effort and reasoning_effort != 'off':
-                    body["reasoning"] = {"effort": reasoning_effort}
 
                 url = f"{base_url}/responses"
-                logger.info(f"[PDF Chat] httpx POST {url} (Responses + thinking)")
+                logger.info(f"[PDF Chat] httpx POST {url} (Responses + thinking, effort={effort})")
 
-                async with httpx.AsyncClient(timeout=120.0) as hc:
+                has_content = False
+                async with httpx.AsyncClient(timeout=180.0) as hc:
                     async with hc.stream(
                         "POST", url, headers=headers,
                         content=_json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -2772,7 +2776,7 @@ class PDFChatService:
                             except _json.JSONDecodeError:
                                 continue
                             evt_type = event.get("type", "")
-                            # Reasoning text
+                            # Reasoning text (thinking content)
                             if evt_type in (
                                 "response.reasoning_text.delta",
                                 "response.reasoning_summary_text.delta",
@@ -2781,85 +2785,110 @@ class PDFChatService:
                                     thinking_started = True
                                     yield {"type": "thinking_start"}
                                 yield {"type": "thinking_delta", "content": event.get("delta", "")}
-                            # Normal text
+                                has_content = True
+                            # Normal text output
                             elif evt_type == "response.output_text.delta":
                                 if thinking_started:
                                     yield {"type": "thinking_complete"}
                                     thinking_started = False
                                 delta = event.get("delta", "")
                                 if delta:
+                                    has_content = True
                                     yield {"type": "chunk", "content": delta}
                             elif evt_type == "response.completed":
                                 break
 
+                if has_content:
+                    if thinking_started:
+                        yield {"type": "thinking_complete"}
+                    return
+                logger.warning("[PDF Chat] Responses API thinking 返回空内容，回退到 Chat Completions")
+
+            except Exception as e:
+                logger.warning(f"[PDF Chat] Responses API thinking 失败 ({e})，回退到 Chat Completions")
+
+        # === 尝试 2: Chat Completions (httpx) — reasoning_effort 顶层参数 ===
+        try:
+            sdk_messages = []
+            if system_prompt:
+                sdk_messages.append({"role": "system", "content": system_prompt})
+            if image_urls:
+                content_parts = [{"type": "text", "text": user_text}]
+                for img in image_urls:
+                    content_parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": img["url"]}
+                    })
+                sdk_messages.append({"role": "user", "content": content_parts})
             else:
-                # === Chat Completions API via SDK ===
-                cherry_headers = {
-                    "HTTP-Referer": "https://cherry-ai.com",
-                    "X-Title": "Cherry Studio",
-                }
-                client = AsyncOpenAI(
-                    api_key=api_key or "sk-placeholder",
-                    base_url=base_url,
-                    default_headers=cherry_headers,
-                )
-                sdk_messages = []
-                if system_prompt:
-                    sdk_messages.append({"role": "system", "content": system_prompt})
-                if image_urls:
-                    content_parts = [{"type": "text", "text": user_text}]
-                    for img in image_urls:
-                        content_parts.append({
-                            "type": "image_url",
-                            "image_url": {"url": img["url"]}
-                        })
-                    sdk_messages.append({"role": "user", "content": content_parts})
-                else:
-                    sdk_messages.append({"role": "user", "content": user_text})
+                sdk_messages.append({"role": "user", "content": user_text})
 
-                create_params = {
-                    "model": model_id,
-                    "messages": sdk_messages,
-                    "stream": True,
-                    "max_tokens": 4096,
-                    **extra_params,
-                }
+            # Chat Completions 用 reasoning_effort 顶层参数（Cherry Studio 格式）
+            body = {
+                "model": model_id,
+                "messages": sdk_messages,
+                "stream": True,
+                "max_tokens": 4096,
+                "reasoning_effort": effort,
+            }
 
-                stream = await client.chat.completions.create(**create_params)
+            url = f"{base_url}/chat/completions"
+            logger.info(f"[PDF Chat] httpx POST {url} (Chat Completions + thinking, effort={effort})")
 
-                async for chunk in stream:
-                    if not chunk.choices:
-                        continue
-                    delta = chunk.choices[0].delta
+            thinking_started = False
 
-                    # Thinking/reasoning content (provider-specific fields)
-                    thinking_content = ""
-                    if hasattr(delta, "reasoning_content") and delta.reasoning_content:
-                        thinking_content = delta.reasoning_content
-                    elif hasattr(delta, "reasoning") and delta.reasoning:
-                        thinking_content = delta.reasoning
+            async with httpx.AsyncClient(timeout=180.0) as hc:
+                async with hc.stream(
+                    "POST", url, headers=headers,
+                    content=_json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                ) as resp:
+                    if resp.status_code != 200:
+                        error_body = await resp.aread()
+                        raise Exception(
+                            f"Chat Completions {resp.status_code}: "
+                            f"{error_body.decode('utf-8', errors='replace')[:300]}"
+                        )
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data: "):
+                            continue
+                        data_str = line[6:]
+                        if data_str.strip() == "[DONE]":
+                            break
+                        try:
+                            chunk = _json.loads(data_str)
+                        except _json.JSONDecodeError:
+                            continue
+                        choices = chunk.get("choices", [])
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta", {})
 
-                    if thinking_content:
-                        if not thinking_started:
-                            thinking_started = True
-                            yield {"type": "thinking_start"}
-                        yield {"type": "thinking_delta", "content": thinking_content}
+                        # Thinking/reasoning content
+                        thinking_content = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                        if thinking_content:
+                            if not thinking_started:
+                                thinking_started = True
+                                yield {"type": "thinking_start"}
+                            yield {"type": "thinking_delta", "content": thinking_content}
 
-                    # Text content
-                    if delta.content:
-                        if thinking_started:
-                            yield {"type": "thinking_complete"}
-                            thinking_started = False
-                        yield {"type": "chunk", "content": delta.content}
-
-                await client.close()
+                        # Text content
+                        content = delta.get("content")
+                        if content:
+                            if thinking_started:
+                                yield {"type": "thinking_complete"}
+                                thinking_started = False
+                            yield {"type": "chunk", "content": content}
 
             if thinking_started:
                 yield {"type": "thinking_complete"}
+            return
 
         except Exception as e:
-            logger.error(f"[PDF Chat] _stream_with_thinking failed: {e}", exc_info=True)
-            # Fallback to regular streaming (which also uses httpx for images)
+            error_msg = str(e)
+            logger.error(f"[PDF Chat] Chat Completions thinking 也失败: {error_msg}", exc_info=True)
+
+            # === 尝试 3: 回退到纯文本流式（无 reasoning）===
+            yield {"type": "chunk", "content": f"\n\n[思考模式失败: {error_msg[:150]}，回退到普通模式]\n\n"}
             async for chunk in self._generate_response(
                 prompt, None, model_id, provider_type, api_host, api_key,
                 image_urls=image_urls,
