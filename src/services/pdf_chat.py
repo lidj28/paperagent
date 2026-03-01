@@ -2422,7 +2422,7 @@ class PDFChatService:
         # Provider-specific handling first
         if pt == "openai-response":
             return wrap_newapi_params({
-                "reasoning": {"effort": effort, "summary": "auto"},
+                "reasoning": {"effort": effort, "summary": "concise"},
             })
 
         if pt in ("openrouter",):
@@ -2749,7 +2749,7 @@ class PDFChatService:
                     "max_output_tokens": 4096,
                     "reasoning": {
                         "effort": effort,
-                        "summary": "auto",
+                        "summary": "concise",
                     },
                 }
 
@@ -2779,8 +2779,13 @@ class PDFChatService:
                             except _json.JSONDecodeError:
                                 continue
                             evt_type = event.get("type", "")
+                            # Reasoning summary part separator (Cherry Studio alignment)
+                            if evt_type == "response.reasoning_summary_part.added":
+                                if thinking_started:
+                                    # Inject separator between reasoning parts
+                                    yield {"type": "thinking_delta", "content": "\n\n"}
                             # Reasoning text (thinking content)
-                            if evt_type in (
+                            elif evt_type in (
                                 "response.reasoning_text.delta",
                                 "response.reasoning_summary_text.delta",
                             ):
