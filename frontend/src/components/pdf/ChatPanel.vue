@@ -728,6 +728,14 @@ async function handleSend() {
   const text = inputText.value.trim()
   if (!text || !canSend.value || !currentThreadId.value) return
 
+  // Capture image preview data URLs BEFORE clearing (attachments.value has .preview for images)
+  const previewMap = new Map<string, string>()
+  for (const att of attachments.value) {
+    if (att.type === 'image' && att.preview) {
+      previewMap.set(att.name, att.preview)
+    }
+  }
+
   // Collect attachments before clearing
   const pendingAttachments = hasAttachments.value
     ? await getAttachmentsForSend()
@@ -737,17 +745,22 @@ async function handleSend() {
   clearAtts()
 
   // Build blocks for attachment display in user message
-  // Images → ImageBlock (with data URL preview), Files → FileBlock
+  // Images → ImageBlock (with data URL from preview or base64), Files → FileBlock
   const attBlocks: import('@/types/message').MessageBlock[] = (pendingAttachments || []).map(att => {
-    if (att.type === 'image' && att.base64) {
-      return {
-        id: crypto.randomUUID(),
-        type: MessageBlockType.IMAGE as const,
-        url: `data:${att.mimeType || 'image/png'};base64,${att.base64}`,
-        alt: att.name,
-        status: 'complete' as const,
-        createdAt: Date.now(),
-      } satisfies import('@/types/message').ImageBlock
+    if (att.type === 'image') {
+      // Prefer captured preview data URL, then construct from base64
+      const imageUrl = previewMap.get(att.name)
+        || (att.base64 ? `data:${att.mimeType || 'image/png'};base64,${att.base64}` : '')
+      if (imageUrl) {
+        return {
+          id: crypto.randomUUID(),
+          type: MessageBlockType.IMAGE as const,
+          url: imageUrl,
+          alt: att.name,
+          status: 'complete' as const,
+          createdAt: Date.now(),
+        } satisfies import('@/types/message').ImageBlock
+      }
     }
     return {
       id: crypto.randomUUID(),

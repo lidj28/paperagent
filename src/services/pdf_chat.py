@@ -835,6 +835,9 @@ class PDFChatService:
                     if len(assistant_content) - last_save_len >= 200:
                         self.db.update_pdf_chat_message_content(assistant_message.id, assistant_content)
                         last_save_len = len(assistant_content)
+                elif event["type"] in ("thinking_start", "thinking_delta", "thinking_complete"):
+                    # 思考事件直接透传给前端（显示思考块）
+                    yield event
                 elif event["type"] == "tool_call":
                     tool_calls.append(event)
                     yield event
