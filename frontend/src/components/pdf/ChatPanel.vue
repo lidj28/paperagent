@@ -202,6 +202,43 @@ const editingMessageId = ref<string | null>(null)
 // Citation expansion state (track which messages have expanded citation footers)
 const expandedCitations = ref<Set<string>>(new Set())
 
+// Image lightbox for user message thumbnails
+const expandedImageUrl = ref<string | null>(null)
+
+// File icon helpers for user message attachments
+function getFileIcon(mimeType?: string, filename?: string): string {
+  const mime = (mimeType || '').toLowerCase()
+  const ext = filename?.split('.').pop()?.toLowerCase() || ''
+  if (mime.includes('pdf') || ext === 'pdf') return 'picture_as_pdf'
+  if (['py'].includes(ext)) return 'terminal'
+  if (['js', 'jsx', 'ts', 'tsx'].includes(ext)) return 'javascript'
+  if (['json'].includes(ext)) return 'data_object'
+  if (['sql'].includes(ext)) return 'database'
+  if (['md'].includes(ext)) return 'article'
+  if (['csv'].includes(ext)) return 'table_chart'
+  if (['html', 'htm', 'css', 'scss', 'xml'].includes(ext)) return 'code'
+  if (['c', 'cpp', 'h', 'java', 'go', 'rs', 'rb', 'php'].includes(ext)) return 'code'
+  if (['sh', 'bash', 'bat', 'cmd'].includes(ext)) return 'terminal'
+  if (['yaml', 'yml', 'toml', 'ini', 'conf', 'env'].includes(ext)) return 'settings'
+  if (['log'].includes(ext)) return 'receipt_long'
+  if (mime.includes('text')) return 'description'
+  return 'attach_file'
+}
+
+function getFileIconClass(mimeType?: string): string {
+  const mime = (mimeType || '').toLowerCase()
+  if (mime.includes('pdf')) return 'icon-pdf'
+  if (mime.includes('image')) return 'icon-image'
+  if (mime.includes('text') || mime.includes('json') || mime.includes('xml') || mime.includes('javascript')) return 'icon-code'
+  return 'icon-default'
+}
+
+function formatAttSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`
+}
+
 function toggleCitationExpand(msgId: string) {
   if (expandedCitations.value.has(msgId)) {
     expandedCitations.value.delete(msgId)
@@ -699,17 +736,30 @@ async function handleSend() {
   inputText.value = ''
   clearAtts()
 
-  // Build file blocks for attachment display in user message
-  const fileBlocks: import('@/types/message').FileBlock[] = (pendingAttachments || []).map(att => ({
-    id: crypto.randomUUID(),
-    type: MessageBlockType.FILE as const,
-    filename: att.name,
-    path: att.serverPath || '',
-    mimeType: att.mimeType,
-    size: att.size || 0,
-    status: 'complete' as const,
-    createdAt: Date.now(),
-  }))
+  // Build blocks for attachment display in user message
+  // Images → ImageBlock (with data URL preview), Files → FileBlock
+  const attBlocks: import('@/types/message').MessageBlock[] = (pendingAttachments || []).map(att => {
+    if (att.type === 'image' && att.base64) {
+      return {
+        id: crypto.randomUUID(),
+        type: MessageBlockType.IMAGE as const,
+        url: `data:${att.mimeType || 'image/png'};base64,${att.base64}`,
+        alt: att.name,
+        status: 'complete' as const,
+        createdAt: Date.now(),
+      } satisfies import('@/types/message').ImageBlock
+    }
+    return {
+      id: crypto.randomUUID(),
+      type: MessageBlockType.FILE as const,
+      filename: att.name,
+      path: att.serverPath || '',
+      mimeType: att.mimeType,
+      size: att.size || 0,
+      status: 'complete' as const,
+      createdAt: Date.now(),
+    } satisfies import('@/types/message').FileBlock
+  })
 
   // Save selections for history rendering (before clearing)
   const savedSelections = props.selectionContexts && props.selectionContexts.length > 0
@@ -730,7 +780,7 @@ async function handleSend() {
     sessionId: props.sessionId,
     role: 'user',
     content: text,
-    blocks: fileBlocks,
+    blocks: attBlocks,
     status: 'complete',
     createdAt: new Date().toISOString(),
     selections: savedSelections,
@@ -1685,20 +1735,33 @@ async function handleDeleteMessage(messageId: string) {
               />
             </template>
             <template v-else>
-              {{ msg.content }}
-              <!-- Attachment indicators for user messages -->
-              <div v-if="msg.blocks && msg.blocks.some(b => b.type === 'file')" class="user-attachments">
+              <!-- User image attachments: thumbnails grid -->
+              <div v-if="msg.blocks?.some(b => b.type === 'image')" class="user-images">
+                <div
+                  v-for="block in msg.blocks.filter(b => b.type === 'image')"
+                  :key="block.id"
+                  class="user-image-thumb"
+                  @click="expandedImageUrl = (block as any).url"
+                >
+                  <img :src="(block as any).url" :alt="(block as any).alt || ''" />
+                </div>
+              </div>
+              <!-- User text -->
+              <span v-if="msg.content">{{ msg.content }}</span>
+              <!-- User file attachments: compact cards -->
+              <div v-if="msg.blocks?.some(b => b.type === 'file')" class="user-files">
                 <div
                   v-for="block in msg.blocks.filter(b => b.type === 'file')"
                   :key="block.id"
-                  class="user-att-chip"
+                  class="user-file-card"
                 >
-                  <span class="material-symbols-outlined">{{
-                    (block as any).mimeType?.startsWith('image/') ? 'image'
-                    : (block as any).mimeType === 'application/pdf' ? 'picture_as_pdf'
-                    : 'description'
-                  }}</span>
-                  <span class="att-chip-name">{{ (block as any).filename }}</span>
+                  <div class="ufc-icon" :class="getFileIconClass((block as any).mimeType)">
+                    <span class="material-symbols-outlined">{{ getFileIcon((block as any).mimeType, (block as any).filename) }}</span>
+                  </div>
+                  <div class="ufc-info">
+                    <span class="ufc-name" :title="(block as any).filename">{{ (block as any).filename }}</span>
+                    <span v-if="(block as any).size" class="ufc-size">{{ formatAttSize((block as any).size) }}</span>
+                  </div>
                 </div>
               </div>
             </template>
@@ -2049,6 +2112,13 @@ async function handleDeleteMessage(messageId: string) {
       <span class="material-symbols-outlined">attach_file</span>
       <p>拖放文件到此处添加附件</p>
     </div>
+
+    <!-- Image lightbox for user attachment previews -->
+    <Teleport to="body">
+      <div v-if="expandedImageUrl" class="user-image-lightbox" @click="expandedImageUrl = null">
+        <img :src="expandedImageUrl" alt="" />
+      </div>
+    </Teleport>
 
   </div>
 </template>
@@ -2794,35 +2864,157 @@ async function handleDeleteMessage(messageId: string) {
   background: var(--c-primary-dim);
 }
 
-/* User message attachment chips */
-.user-attachments {
+/* User message image thumbnails */
+.user-images {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 8px;
+  margin-bottom: 6px;
 }
 
-.user-att-chip {
-  display: inline-flex;
-  align-items: center;
+.user-image-thumb {
+  width: 120px;
+  height: 120px;
+  border-radius: 10px;
+  overflow: hidden;
+  cursor: zoom-in;
+  border: 2px solid rgba(255, 255, 255, 0.12);
+  transition: border-color 0.15s ease, transform 0.15s ease;
+  flex-shrink: 0;
+}
+
+.user-image-thumb:hover {
+  border-color: rgba(255, 255, 255, 0.35);
+  transform: scale(1.03);
+}
+
+.user-image-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* User message file cards */
+.user-files {
+  display: flex;
+  flex-direction: column;
   gap: 4px;
-  padding: 2px 8px;
-  background: rgba(255, 255, 255, 0.15);
-  border-radius: 12px;
-  font-size: 0.72rem;
-  color: inherit;
-  opacity: 0.85;
+  margin-top: 6px;
 }
 
-.user-att-chip .material-symbols-outlined {
-  font-size: 14px;
+.user-file-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  max-width: 280px;
+  transition: background 0.15s ease;
 }
 
-.att-chip-name {
-  max-width: 120px;
+.user-file-card:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.ufc-icon {
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+
+.ufc-icon.icon-pdf {
+  background: rgba(239, 68, 68, 0.15);
+  color: #f87171;
+}
+
+.ufc-icon.icon-image {
+  background: rgba(139, 92, 246, 0.15);
+  color: #a78bfa;
+}
+
+.ufc-icon.icon-code {
+  background: rgba(59, 130, 246, 0.15);
+  color: #60a5fa;
+}
+
+.ufc-icon.icon-default {
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.ufc-icon .material-symbols-outlined {
+  font-size: 20px;
+}
+
+.ufc-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.ufc-name {
+  font-size: 0.78rem;
+  font-weight: 500;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  color: inherit;
+}
+
+.ufc-size {
+  font-size: 0.65rem;
+  opacity: 0.6;
+  margin-top: 1px;
+}
+
+/* Image lightbox (user attachment preview) */
+.user-image-lightbox {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.88);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 10000;
+  cursor: zoom-out;
+}
+
+.user-image-lightbox img {
+  max-width: 90vw;
+  max-height: 90vh;
+  object-fit: contain;
+  border-radius: 8px;
+}
+
+/* Light theme overrides for user attachments */
+[data-theme="light"] .user-image-thumb {
+  border-color: rgba(0, 0, 0, 0.08);
+}
+
+[data-theme="light"] .user-image-thumb:hover {
+  border-color: rgba(0, 0, 0, 0.2);
+}
+
+[data-theme="light"] .user-file-card {
+  background: rgba(0, 0, 0, 0.04);
+  border-color: rgba(0, 0, 0, 0.08);
+}
+
+[data-theme="light"] .user-file-card:hover {
+  background: rgba(0, 0, 0, 0.08);
+}
+
+[data-theme="light"] .ufc-icon.icon-default {
+  background: rgba(0, 0, 0, 0.06);
+  color: rgba(0, 0, 0, 0.5);
 }
 
 .input-row textarea {
