@@ -1,8 +1,11 @@
 /**
  * useAttachments - Composable for managing chat attachments
  *
- * Supports: images (png/jpg/gif/webp), PDFs, text files
- * Provides: add, remove, clear, paste handling, file reading
+ * Aligned with Cherry Studio's attachment handling:
+ * - Broad image support (any image/* MIME)
+ * - PDF, text, code files
+ * - Chinese error messages
+ * - Paste & drag-drop ready
  */
 import { ref, computed } from 'vue'
 
@@ -20,17 +23,32 @@ export interface Attachment {
 
 export type AttachmentType = 'image' | 'pdf' | 'text' | 'unknown'
 
-const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
-const TEXT_TYPES = ['text/plain', 'text/csv', 'text/markdown', 'application/json']
+/** Text MIME types recognised without relying on extension */
+const TEXT_MIME_TYPES = new Set([
+  'text/plain', 'text/csv', 'text/markdown', 'text/html', 'text/xml',
+  'application/json', 'application/xml', 'application/javascript',
+  'application/x-yaml', 'application/x-sh',
+])
+
+/** Extensions treated as text / code (Cherry Studio style – broad coverage) */
+const TEXT_EXTS = /\.(txt|md|csv|json|py|js|jsx|ts|tsx|yaml|yml|log|xml|html|htm|css|scss|less|sh|bash|zsh|bat|cmd|ps1|c|cpp|h|hpp|java|kt|go|rs|rb|php|swift|r|sql|lua|toml|ini|cfg|conf|env|gitignore|dockerfile)$/i
+
 const MAX_IMAGE_SIZE = 50 * 1024 * 1024   // 50 MB
 const MAX_PDF_SIZE = 200 * 1024 * 1024    // 200 MB
 const MAX_TEXT_SIZE = 10 * 1024 * 1024    // 10 MB
 const MAX_ATTACHMENTS = 10
 
+/**
+ * Detect attachment type – aligned with Cherry Studio:
+ * 1. Any image/* MIME → image (not just png/jpeg/gif/webp)
+ * 2. PDF by MIME or extension
+ * 3. Text/code by MIME set or extension regex
+ */
 function getAttachmentType(file: File): AttachmentType {
-  if (IMAGE_TYPES.includes(file.type)) return 'image'
-  if (file.type === 'application/pdf' || file.name.endsWith('.pdf')) return 'pdf'
-  if (TEXT_TYPES.includes(file.type) || /\.(txt|md|csv|json|py|js|ts|yaml|yml|log)$/i.test(file.name)) return 'text'
+  // Cherry Studio: file.type.startsWith('image/')
+  if (file.type.startsWith('image/')) return 'image'
+  if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) return 'pdf'
+  if (TEXT_MIME_TYPES.has(file.type) || TEXT_EXTS.test(file.name)) return 'text'
   return 'unknown'
 }
 
@@ -114,19 +132,20 @@ export function useAttachments() {
     error.value = null
 
     if (attachments.value.length >= MAX_ATTACHMENTS) {
-      error.value = `Maximum ${MAX_ATTACHMENTS} attachments allowed`
+      error.value = `最多添加 ${MAX_ATTACHMENTS} 个附件`
       return false
     }
 
     const type = getAttachmentType(file)
     if (type === 'unknown') {
-      error.value = 'Unsupported file type'
+      const ext = file.name.includes('.') ? file.name.split('.').pop() : file.type || '未知'
+      error.value = `不支持的文件类型: .${ext}`
       return false
     }
 
     const maxSize = getMaxSizeForType(type)
     if (file.size > maxSize) {
-      error.value = `File too large (max ${maxSize / 1024 / 1024}MB for ${type})`
+      error.value = `文件过大（${type} 类型最大 ${maxSize / 1024 / 1024}MB）`
       return false
     }
 
@@ -167,7 +186,7 @@ export function useAttachments() {
   }
 
   /**
-   * Handle paste event - extract images from clipboard
+   * Handle paste event — extract images and files from clipboard (Cherry Studio style)
    */
   async function handlePaste(event: ClipboardEvent): Promise<boolean> {
     const items = event.clipboardData?.items
@@ -175,9 +194,18 @@ export function useAttachments() {
 
     let handled = false
     for (const item of Array.from(items)) {
+      // Images from clipboard (screenshot paste, etc.)
       if (item.type.startsWith('image/')) {
         const file = item.getAsFile()
         if (file) {
+          await addFile(file)
+          handled = true
+        }
+      }
+      // Files from clipboard (copy-paste from file explorer)
+      else if (item.kind === 'file') {
+        const file = item.getAsFile()
+        if (file && getAttachmentType(file) !== 'unknown') {
           await addFile(file)
           handled = true
         }
@@ -213,7 +241,7 @@ export function useAttachments() {
           })
         } catch (e) {
           console.error(`Failed to upload ${att.name}:`, e)
-          error.value = `Failed to upload ${att.name}`
+          error.value = `上传失败: ${att.name}`
         }
       } else {
         // Small file: send as base64

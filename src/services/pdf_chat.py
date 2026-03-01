@@ -391,7 +391,12 @@ class PDFChatService:
         api_host: Optional[str],
         model_id: Optional[str],
     ) -> str:
-        """Resolve provider type for adapters (handles OpenAI o-series routing)."""
+        """Resolve provider type for adapters (handles OpenAI o-series routing).
+
+        When user explicitly configured the model as openai-response (endpointType),
+        we preserve that choice. Only auto-detected o-series upgrades get downgraded
+        for proxy hosts.
+        """
         if not provider_type:
             return ""
 
@@ -400,9 +405,11 @@ class PDFChatService:
         is_direct_openai = not api_host or "api.openai.com" in (api_host or "")
 
         effective = pt
+        auto_upgraded = False  # Track if we auto-upgraded from openai to openai-response
         if pt == "openai":
             if re.match(r"^o\d", model_lower) and is_direct_openai:
                 effective = "openai-response"
+                auto_upgraded = True
                 logger.info(
                     f"[PDF Chat] Detected OpenAI reasoning model {model_id} (direct), "
                     "switching to openai-response adapter"
@@ -413,7 +420,9 @@ class PDFChatService:
                     "keeping openai-chat adapter"
                 )
 
-        if effective == "openai-response" and not is_direct_openai:
+        # Only downgrade auto-detected openai-response for proxies.
+        # If user explicitly set endpointType=openai-response, respect their choice.
+        if auto_upgraded and effective == "openai-response" and not is_direct_openai:
             logger.warning(
                 f"[PDF Chat] openai-response adapter not compatible with proxy {api_host}, "
                 "downgrading to openai-chat"
@@ -552,6 +561,44 @@ class PDFChatService:
         intent = await self._classify_intent(message, selection)
         yield {"type": "intent", "intent": intent.value}
 
+        # 处理附件内容（在保存用户消息之前，以便持久化附件上下文）
+        attachment_context = ""
+        attachment_image_urls = []  # 图片附件的 data URL 列表
+        attachment_blocks = []  # 附件文件块（用于前端展示）
+        if attachments:
+            att_result = self._process_attachments(attachments)
+            attachment_context = att_result["text_context"]
+            attachment_image_urls = att_result["image_urls"]
+            # 构建文件块元数据供前端展示
+            for att in attachments:
+                att_name = att.name if hasattr(att, 'name') else att.get('name', 'unknown')
+                att_mime = att.mime_type if hasattr(att, 'mime_type') else att.get('mime_type', '')
+                att_size = att.size if hasattr(att, 'size') else att.get('size', 0)
+                att_server_path = att.server_path if hasattr(att, 'server_path') else att.get('server_path', '')
+                import uuid
+                attachment_blocks.append({
+                    "id": str(uuid.uuid4()),
+                    "type": "file",
+                    "filename": att_name,
+                    "path": att_server_path or '',
+                    "mimeType": att_mime,
+                    "size": att_size,
+                    "status": "complete",
+                    "createdAt": int(datetime.now().timestamp() * 1000),
+                })
+        elif regenerate and thread_id:
+            # 重新生成时，从最近的用户消息中恢复附件上下文
+            try:
+                thread_msgs = self.db.get_pdf_chat_thread_messages(thread_id, limit=50)
+                # 找到最后一条用户消息
+                for msg in reversed(thread_msgs):
+                    if msg["role"] == "user" and msg.get("attachment_context"):
+                        attachment_context = msg["attachment_context"]
+                        logger.info(f"[PDF Chat] 重新生成: 从历史用户消息恢复附件上下文 ({len(attachment_context)} 字符)")
+                        break
+            except Exception as e:
+                logger.warning(f"[PDF Chat] 恢复附件上下文失败: {e}")
+
         # 保存用户消息 (regenerate 时跳过，避免重复)
         if not regenerate:
             user_message = PDFChatMessage(
@@ -564,6 +611,11 @@ class PDFChatService:
             )
             user_msg_data = user_message.model_dump()
             user_msg_data['thread_id'] = thread_id
+            # 持久化附件上下文和文件块
+            if attachment_context:
+                user_msg_data['attachment_context'] = attachment_context
+            if attachment_blocks:
+                user_msg_data['blocks'] = attachment_blocks
             self.db.add_pdf_chat_message(user_msg_data)
 
         # 加载索引
@@ -640,13 +692,7 @@ class PDFChatService:
         # 注入记忆上下文（如果助手启用了记忆）
         memory_context = ""
 
-        # 处理附件内容（注入到上下文中）
-        attachment_context = ""
-        attachment_image_urls = []  # 图片附件的 data URL 列表
-        if attachments:
-            att_result = self._process_attachments(attachments)
-            attachment_context = att_result["text_context"]
-            attachment_image_urls = att_result["image_urls"]
+        # attachment_context 和 attachment_image_urls 已在上方处理附件时生成
         if assistant_id:
             try:
                 from src.services.assistant_service import get_assistant_service
@@ -1468,9 +1514,13 @@ class PDFChatService:
 
         history = []
         for msg in messages:
+            content = msg["content"]
+            # 将持久化的附件上下文注入用户消息（保证后续对话能引用附件内容）
+            if msg["role"] == "user" and msg.get("attachment_context"):
+                content = f"{content}\n\n### 附件内容\n{msg['attachment_context']}"
             history.append({
                 "role": msg["role"],
-                "content": msg["content"],
+                "content": content,
             })
 
         return history
@@ -1481,9 +1531,13 @@ class PDFChatService:
 
         history = []
         for msg in messages:
+            content = msg["content"]
+            # 将持久化的附件上下文注入用户消息
+            if msg["role"] == "user" and msg.get("attachment_context"):
+                content = f"{content}\n\n### 附件内容\n{msg['attachment_context']}"
             history.append({
                 "role": msg["role"],
-                "content": msg["content"],
+                "content": content,
             })
 
         return history
@@ -1497,59 +1551,145 @@ class PDFChatService:
         api_host: Optional[str] = None,
         api_key: Optional[str] = None,
         image_urls: Optional[list[dict]] = None,
+        system_prompt: Optional[str] = None,
+        user_prompt: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """生成LLM响应（真正的流式输出）
 
         使用 LLM 服务的流式生成 API，实现真正的流式输出。
-        当有图片附件时，使用适配器构建多模态消息。
+        当有图片附件时，使用适配器构建多模态消息（参考 Cherry Studio 的消息分离方式）。
 
         Args:
-            prompt: 提示词
+            prompt: 完整提示词（当 system_prompt/user_prompt 不可用时使用）
             provider_id: LLM提供商ID (如果为None则使用默认)
             model_id: 模型ID (如果为None则使用默认)
             provider_type: Provider类型 (openai/anthropic/gemini等)
             api_host: API Host URL
             api_key: API Key
             image_urls: 图片附件的 data URL 列表
+            system_prompt: 系统提示词（独立消息，优先于 prompt 中的混合）
+            user_prompt: 用户消息文本（优先于 prompt 中的混合）
         """
-        # 有图片时，必须使用适配器构建多模态消息
-        if image_urls and provider_type and (api_key or (provider_type or "").lower() == "ollama"):
-            try:
-                from src.services.llm_adapters import (
-                    create_adapter_for_provider,
-                    CompletionRequest,
-                    Message,
-                    MessageRole,
-                    MessageContent,
-                )
-                effective_provider_type = self._resolve_effective_provider_type(
-                    provider_type, api_host, model_id
-                )
-                adapter = create_adapter_for_provider(
-                    provider_type=effective_provider_type,
-                    api_key=api_key or "",
-                    api_host=api_host,
-                    default_model=model_id,
-                )
-                # 构建多模态用户消息
-                content_parts = [MessageContent(type="text", text=prompt)]
-                for img in image_urls:
-                    content_parts.append(MessageContent(type="image_url", image_url=img["url"]))
-                messages = [Message(role=MessageRole.USER, content=content_parts)]
-                logger.info(f"[PDF Chat] 多模态流式生成: text + {len(image_urls)} 张图片")
+        has_adapter = provider_type and (api_key or (provider_type or "").lower() == "ollama")
 
-                request = CompletionRequest(
-                    messages=messages,
-                    model=model_id,
-                    max_tokens=4096,
-                )
-                async for chunk in adapter.stream(request):
-                    if chunk.text:
-                        yield chunk.text
+        # 有图片但没有适配器时，记录警告（图片将无法传递给 LLM）
+        if image_urls and not has_adapter:
+            logger.warning(
+                f"[PDF Chat] 有 {len(image_urls)} 张图片但无法构建适配器 "
+                f"(provider_type={provider_type}, has_key={bool(api_key)})，图片将被忽略"
+            )
+
+        # 有图片时，使用 httpx 直接发请求（绕过 SDK，复刻 Cherry Studio）
+        if image_urls and has_adapter:
+            import httpx
+            import json as _json
+            from src.services.llm_adapters import format_provider_url
+
+            prefer_responses = self._is_responses_api(provider_type)
+            text_content = user_prompt or prompt
+
+            # 格式化 URL
+            base_url = format_provider_url(provider_type, api_host) if api_host else api_host
+            if base_url and not base_url.rstrip("/").endswith("/v1"):
+                base_url = base_url.rstrip("/") + "/v1"
+            if base_url and not base_url.startswith(("http://", "https://")):
+                base_url = f"https://{base_url}"
+
+            req_headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key or 'sk-placeholder'}",
+                "HTTP-Referer": "https://cherry-ai.com",
+                "X-Title": "Cherry Studio",
+            }
+
+            logger.info(
+                f"[PDF Chat] _generate_response 多模态(httpx): prefer_responses={prefer_responses}, "
+                f"text_len={len(text_content)}, images={len(image_urls)}, model={model_id}"
+            )
+
+            responded = False
+
+            if prefer_responses:
+                try:
+                    url = f"{base_url}/responses"
+                    input_messages = []
+                    if system_prompt:
+                        input_messages.append({
+                            "role": "developer",
+                            "content": [{"type": "input_text", "text": system_prompt}]
+                        })
+                    content_parts = [{"type": "input_text", "text": text_content}]
+                    for img in image_urls:
+                        content_parts.append({"type": "input_image", "detail": "auto", "image_url": img["url"]})
+                    input_messages.append({"role": "user", "content": content_parts})
+                    body = {"model": model_id, "input": input_messages, "stream": True}
+
+                    async with httpx.AsyncClient(timeout=120.0) as hc:
+                        async with hc.stream("POST", url, headers=req_headers,
+                                              content=_json.dumps(body, ensure_ascii=False).encode("utf-8")) as resp:
+                            if resp.status_code != 200:
+                                error_body = await resp.aread()
+                                raise Exception(f"Responses API {resp.status_code}: {error_body.decode('utf-8', errors='replace')[:300]}")
+                            async for line in resp.aiter_lines():
+                                if not line or not line.startswith("data: "):
+                                    continue
+                                data_str = line[6:]
+                                if data_str.strip() == "[DONE]":
+                                    break
+                                try:
+                                    event = _json.loads(data_str)
+                                except _json.JSONDecodeError:
+                                    continue
+                                if event.get("type") == "response.output_text.delta":
+                                    delta = event.get("delta", "")
+                                    if delta:
+                                        responded = True
+                                        yield delta
+                                elif event.get("type") == "response.completed":
+                                    break
+                    if responded:
+                        return
+                    logger.warning("[PDF Chat] Responses API 空响应，回退到 Chat Completions")
+                except Exception as e:
+                    logger.warning(f"[PDF Chat] Responses API 失败 ({e})，回退到 Chat Completions")
+
+            # Chat Completions fallback
+            try:
+                url = f"{base_url}/chat/completions"
+                sdk_messages = []
+                if system_prompt:
+                    sdk_messages.append({"role": "system", "content": system_prompt})
+                content_parts = [{"type": "text", "text": text_content}]
+                for img in image_urls:
+                    content_parts.append({"type": "image_url", "image_url": {"url": img["url"]}})
+                sdk_messages.append({"role": "user", "content": content_parts})
+                body = {"model": model_id, "messages": sdk_messages, "stream": True, "max_tokens": 4096}
+
+                async with httpx.AsyncClient(timeout=120.0) as hc:
+                    async with hc.stream("POST", url, headers=req_headers,
+                                          content=_json.dumps(body, ensure_ascii=False).encode("utf-8")) as resp:
+                        if resp.status_code != 200:
+                            error_body = await resp.aread()
+                            raise Exception(f"Chat Completions {resp.status_code}: {error_body.decode('utf-8', errors='replace')[:300]}")
+                        async for line in resp.aiter_lines():
+                            if not line or not line.startswith("data: "):
+                                continue
+                            data_str = line[6:]
+                            if data_str.strip() == "[DONE]":
+                                break
+                            try:
+                                chunk = _json.loads(data_str)
+                            except _json.JSONDecodeError:
+                                continue
+                            choices = chunk.get("choices", [])
+                            if choices:
+                                content = choices[0].get("delta", {}).get("content")
+                                if content:
+                                    yield content
                 return
             except Exception as e:
-                logger.warning(f"[PDF Chat] 多模态流式生成失败，回退到纯文本: {e}")
-                # 回退到纯文本流式生成
+                logger.error(f"[PDF Chat] Chat Completions 多模态也失败: {e}", exc_info=True)
+                yield f"\n[图片处理失败: {str(e)[:200]}，回退到纯文本模式]\n"
 
         try:
             # 使用 LLM 服务的流式生成
@@ -1758,10 +1898,25 @@ class PDFChatService:
                     image_urls=image_urls,
                 ):
                     yield event
+            elif image_urls and use_adapter:
+                # 有图片附件时使用适配器构建多模态消息（参考 Cherry Studio）
+                # 必须分离 system/user 消息，不能把所有内容塞进一个 text
+                async for event in self._stream_multimodal(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt or prompt,
+                    model_id=model_id,
+                    provider_type=provider_type,
+                    api_host=api_host,
+                    api_key=api_key,
+                    image_urls=image_urls,
+                ):
+                    yield event
             else:
                 async for chunk in self._generate_response(
                     prompt, provider_id, model_id, provider_type, api_host, api_key,
                     image_urls=image_urls,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
                 ):
                     yield {"type": "chunk", "content": chunk}
             return
@@ -1789,6 +1944,7 @@ class PDFChatService:
                 mcp_tools,
                 mcp_mode,
                 kb_tool_ids=kb_tool_ids,
+                image_urls=image_urls,
             ):
                 yield event
             return
@@ -1814,10 +1970,30 @@ class PDFChatService:
                 mcp_mode=mcp_mode,
                 reasoning_effort=reasoning_effort,
                 image_urls=image_urls,
+                kb_tool_ids=kb_tool_ids,
             ):
                 yield event
         else:
             # 回退到默认的 Anthropic SDK（通过 self.llm.generate_with_tools）
+            # 注意: Anthropic SDK 不支持多模态图片，当有图片时使用 Prompt Tool Use 代替
+            if image_urls:
+                logger.info("[PDF Chat] Anthropic SDK 不支持图片，回退到 Prompt Tool Use 模式")
+                yield {"type": "notice", "content": "当前路径不支持图片工具调用，已切换到 XML 工具模式"}
+                async for event in self._generate_response_with_prompt_tool_use(
+                    prompt,
+                    provider_id,
+                    model_id,
+                    provider_type or "",
+                    api_host,
+                    api_key,
+                    mcp_tools,
+                    mcp_mode,
+                    kb_tool_ids=kb_tool_ids,
+                    image_urls=image_urls,
+                ):
+                    yield event
+                return
+
             try:
                 result, tool_calls_history = await self.llm.generate_with_tools(
                     prompt=prompt,
@@ -1853,7 +2029,10 @@ class PDFChatService:
                 logger.error(f"Anthropic SDK 工具调用失败: {e}")
                 # 回退到普通生成
                 async for chunk in self._generate_response(
-                    prompt, provider_id, model_id, provider_type, api_host, api_key
+                    prompt, provider_id, model_id, provider_type, api_host, api_key,
+                    image_urls=image_urls,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
                 ):
                     yield {"type": "chunk", "content": chunk}
 
@@ -1872,6 +2051,7 @@ class PDFChatService:
         user_prompt: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         image_urls: Optional[list[dict]] = None,
+        kb_tool_ids: Optional[list[str]] = None,
     ) -> AsyncGenerator[dict, None]:
         """使用 LLM 适配器进行带工具的生成
 
@@ -1885,6 +2065,7 @@ class PDFChatService:
             api_key: API Key
             mcp_tools: Claude API 格式的工具定义列表
             max_tool_rounds: 最大工具调用轮数
+            kb_tool_ids: 知识库相关工具 ID 列表
         """
         import logging
         logger = logging.getLogger(__name__)
@@ -2172,13 +2353,17 @@ class PDFChatService:
                     mcp_tools,
                     mcp_mode,
                     kb_tool_ids=kb_tool_ids,
+                    image_urls=image_urls,
                 ):
                     yield event
             except Exception as fallback_error:
                 logger.error(f"[PDF Chat] Prompt Tool Use 也失败，回退到无工具模式: {fallback_error}")
                 yield {"type": "notice", "content": f"工具调用完全失败，回退到普通对话: {str(fallback_error)[:100]}"}
                 async for chunk in self._generate_response(
-                    prompt, None, model_id, provider_type, api_host, api_key
+                    prompt, None, model_id, provider_type, api_host, api_key,
+                    image_urls=image_urls,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
                 ):
                     yield {"type": "chunk", "content": chunk}
         finally:
@@ -2287,6 +2472,195 @@ class PDFChatService:
 
         return {}
 
+    def _is_responses_api(self, provider_type: str) -> bool:
+        """Check if provider uses the OpenAI Responses API instead of Chat Completions.
+
+        Returns True when the user explicitly configured the model's endpointType
+        as 'openai-response', indicating the proxy supports the /v1/responses endpoint.
+        """
+        return (provider_type or "").lower() in ("openai-response", "openai-responses")
+
+    async def _stream_multimodal(
+        self,
+        system_prompt: Optional[str],
+        user_prompt: str,
+        model_id: Optional[str],
+        provider_type: str,
+        api_host: Optional[str],
+        api_key: str,
+        image_urls: list[dict],
+    ) -> AsyncGenerator[dict, None]:
+        """流式生成多模态消息（绕过 SDK，用 httpx 复刻 Cherry Studio 的 HTTP 请求）
+
+        fallback 链：
+        1. openai-response → Responses API (POST /v1/responses)  — raw httpx
+        2. 其他 / 回退     → Chat Completions (POST /v1/chat/completions) — raw httpx
+        3. 全部失败        → 纯文本回退
+        """
+        import httpx
+        import json as _json
+        from src.services.llm_adapters import format_provider_url
+
+        prefer_responses = self._is_responses_api(provider_type)
+
+        # 构建 base URL（与 Cherry Studio 保持一致）
+        raw_host = api_host or ""
+        base_url = format_provider_url(provider_type, api_host) if api_host else api_host
+        if base_url and not base_url.rstrip("/").endswith("/v1"):
+            base_url = base_url.rstrip("/") + "/v1"
+        if base_url and not base_url.startswith(("http://", "https://")):
+            base_url = f"https://{base_url}"
+
+        # Cherry Studio 风格 headers
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key or 'sk-placeholder'}",
+            "HTTP-Referer": "https://cherry-ai.com",
+            "X-Title": "Cherry Studio",
+        }
+
+        logger.info(
+            f"[PDF Chat] 多模态流式生成(httpx): prefer_responses={prefer_responses}, "
+            f"system={'yes' if system_prompt else 'no'}, "
+            f"text_len={len(user_prompt)}, images={len(image_urls)}, "
+            f"base_url={base_url}, model={model_id}"
+        )
+
+        # === 尝试 1: Responses API (Cherry Studio 的 OpenAIResponseAPIClient 格式) ===
+        if prefer_responses:
+            try:
+                url = f"{base_url}/responses"
+                input_messages = []
+                if system_prompt:
+                    input_messages.append({
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": system_prompt}]
+                    })
+                content_parts = [{"type": "input_text", "text": user_prompt}]
+                for img in image_urls:
+                    content_parts.append({
+                        "type": "input_image",
+                        "detail": "auto",
+                        "image_url": img["url"],
+                    })
+                input_messages.append({"role": "user", "content": content_parts})
+
+                body = {
+                    "model": model_id,
+                    "input": input_messages,
+                    "stream": True,
+                }
+
+                logger.info(f"[PDF Chat] httpx POST {url} (Responses API)")
+
+                async with httpx.AsyncClient(timeout=120.0) as client:
+                    async with client.stream(
+                        "POST", url, headers=headers,
+                        content=_json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                    ) as resp:
+                        if resp.status_code != 200:
+                            error_body = await resp.aread()
+                            raise Exception(
+                                f"Responses API {resp.status_code}: {error_body.decode('utf-8', errors='replace')[:300]}"
+                            )
+
+                        has_content = False
+                        async for line in resp.aiter_lines():
+                            if not line or not line.startswith("data: "):
+                                continue
+                            data_str = line[6:]
+                            if data_str.strip() == "[DONE]":
+                                break
+                            try:
+                                event = _json.loads(data_str)
+                            except _json.JSONDecodeError:
+                                continue
+                            # Responses API: response.output_text.delta
+                            evt_type = event.get("type", "")
+                            if evt_type == "response.output_text.delta":
+                                delta = event.get("delta", "")
+                                if delta:
+                                    has_content = True
+                                    yield {"type": "chunk", "content": delta}
+                            # 也处理 response.completed
+                            elif evt_type == "response.completed":
+                                break
+
+                        if has_content:
+                            return
+                        logger.warning("[PDF Chat] Responses API 返回空内容，回退到 Chat Completions")
+
+            except Exception as e:
+                logger.warning(f"[PDF Chat] Responses API 失败 ({e})，回退到 Chat Completions")
+
+        # === 尝试 2: Chat Completions API (Cherry Studio 的 OpenAIApiClient 格式) ===
+        try:
+            url = f"{base_url}/chat/completions"
+            sdk_messages = []
+            if system_prompt:
+                sdk_messages.append({"role": "system", "content": system_prompt})
+            content_parts = [{"type": "text", "text": user_prompt}]
+            for img in image_urls:
+                content_parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": img["url"]}
+                })
+            sdk_messages.append({"role": "user", "content": content_parts})
+
+            body = {
+                "model": model_id,
+                "messages": sdk_messages,
+                "stream": True,
+                "max_tokens": 4096,
+            }
+
+            logger.info(f"[PDF Chat] httpx POST {url} (Chat Completions)")
+
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                async with client.stream(
+                    "POST", url, headers=headers,
+                    content=_json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                ) as resp:
+                    if resp.status_code != 200:
+                        error_body = await resp.aread()
+                        raise Exception(
+                            f"Chat Completions {resp.status_code}: {error_body.decode('utf-8', errors='replace')[:300]}"
+                        )
+
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data: "):
+                            continue
+                        data_str = line[6:]
+                        if data_str.strip() == "[DONE]":
+                            break
+                        try:
+                            chunk = _json.loads(data_str)
+                        except _json.JSONDecodeError:
+                            continue
+                        choices = chunk.get("choices", [])
+                        if choices:
+                            delta = choices[0].get("delta", {})
+                            content = delta.get("content")
+                            if content:
+                                yield {"type": "chunk", "content": content}
+
+            return
+        except Exception as e:
+            error_msg = str(e)
+            logger.error(f"[PDF Chat] Chat Completions 多模态也失败: {error_msg}", exc_info=True)
+
+            # 告知用户图片处理失败，回退到纯文本
+            yield {"type": "chunk", "content": f"\n\n[图片处理失败: {error_msg[:200]}，回退到纯文本模式]\n\n"}
+            try:
+                full_prompt = (system_prompt + "\n\n" if system_prompt else "") + user_prompt
+                async for chunk in self._generate_response(
+                    full_prompt, None, model_id, provider_type, api_host, api_key,
+                ):
+                    yield {"type": "chunk", "content": chunk}
+            except Exception as fallback_err:
+                logger.error(f"[PDF Chat] 多模态回退也失败: {fallback_err}")
+                yield {"type": "chunk", "content": f"\n[LLM 调用失败: {str(fallback_err)[:100]}]"}
+
     async def _stream_with_thinking(
         self,
         prompt: str,
@@ -2299,88 +2673,200 @@ class PDFChatService:
         reasoning_effort: str,
         image_urls: Optional[list[dict]] = None,
     ) -> AsyncGenerator[dict, None]:
-        """使用适配器流式生成（支持 thinking 事件）
+        """流式生成（支持 thinking 事件，httpx 直连）
 
-        当没有工具但启用了 reasoning 时使用此方法，
-        以便从 adapter.stream() 中捕获 thinking 内容。
+        Responses API 用 httpx 直连（避免 SDK 序列化差异），
+        Chat Completions 仍使用 OpenAI SDK（更稳定）。
         """
-        from src.services.llm_adapters import (
-            create_adapter_for_provider,
-            CompletionRequest,
-            Message,
-            MessageRole,
-            MessageContent,
+        import httpx
+        import json as _json
+        from src.services.llm_adapters import format_provider_url
+        from openai import AsyncOpenAI
+
+        use_responses = self._is_responses_api(provider_type)
+
+        # 格式化 URL
+        base_url = format_provider_url(provider_type, api_host) if api_host else api_host
+        if base_url and not base_url.rstrip("/").endswith("/v1"):
+            base_url = base_url.rstrip("/") + "/v1"
+        if base_url and not base_url.startswith(("http://", "https://")):
+            base_url = f"https://{base_url}"
+
+        user_text = user_prompt or prompt
+
+        # 构建 reasoning 参数
+        effective_provider_type = self._resolve_effective_provider_type(
+            provider_type, api_host, model_id
+        )
+        extra_params = self._build_reasoning_params(
+            reasoning_effort, effective_provider_type, model_id
         )
 
-        adapter = None
+        api_name = "Responses" if use_responses else "Chat Completions"
+        logger.info(
+            f"[PDF Chat] _stream_with_thinking ({api_name}): model={model_id}, "
+            f"images={len(image_urls) if image_urls else 0}, reasoning={reasoning_effort}, "
+            f"base_url={base_url}"
+        )
+
+        thinking_started = False
+
         try:
-            effective_provider_type = self._resolve_effective_provider_type(
-                provider_type, api_host, model_id
-            )
-            adapter = create_adapter_for_provider(
-                provider_type=effective_provider_type,
-                api_key=api_key or "",
-                api_host=api_host,
-                default_model=model_id,
-            )
+            if use_responses:
+                # === Responses API via httpx（与 _stream_multimodal 保持一致）===
+                headers = {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key or 'sk-placeholder'}",
+                    "HTTP-Referer": "https://cherry-ai.com",
+                    "X-Title": "Cherry Studio",
+                }
+                input_messages = []
+                if system_prompt:
+                    input_messages.append({
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": system_prompt}]
+                    })
+                if image_urls:
+                    content_parts = [{"type": "input_text", "text": user_text}]
+                    for img in image_urls:
+                        content_parts.append({
+                            "type": "input_image",
+                            "detail": "auto",
+                            "image_url": img["url"],
+                        })
+                    input_messages.append({"role": "user", "content": content_parts})
+                else:
+                    input_messages.append({"role": "user", "content": user_text})
 
-            messages = []
-            if system_prompt:
-                messages.append(Message(role=MessageRole.SYSTEM, content=system_prompt))
+                body: dict = {
+                    "model": model_id,
+                    "input": input_messages,
+                    "stream": True,
+                    "max_output_tokens": 4096,
+                }
+                if reasoning_effort and reasoning_effort != 'off':
+                    body["reasoning"] = {"effort": reasoning_effort}
 
-            # 构建用户消息（支持多模态）
-            user_text = user_prompt or prompt
-            if image_urls:
-                content_parts = [MessageContent(type="text", text=user_text)]
-                for img in image_urls:
-                    content_parts.append(MessageContent(type="image_url", image_url=img["url"]))
-                messages.append(Message(role=MessageRole.USER, content=content_parts))
+                url = f"{base_url}/responses"
+                logger.info(f"[PDF Chat] httpx POST {url} (Responses + thinking)")
+
+                async with httpx.AsyncClient(timeout=120.0) as hc:
+                    async with hc.stream(
+                        "POST", url, headers=headers,
+                        content=_json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                    ) as resp:
+                        if resp.status_code != 200:
+                            error_body = await resp.aread()
+                            raise Exception(
+                                f"Responses API {resp.status_code}: "
+                                f"{error_body.decode('utf-8', errors='replace')[:300]}"
+                            )
+                        async for line in resp.aiter_lines():
+                            if not line or not line.startswith("data: "):
+                                continue
+                            data_str = line[6:]
+                            if data_str.strip() == "[DONE]":
+                                break
+                            try:
+                                event = _json.loads(data_str)
+                            except _json.JSONDecodeError:
+                                continue
+                            evt_type = event.get("type", "")
+                            # Reasoning text
+                            if evt_type in (
+                                "response.reasoning_text.delta",
+                                "response.reasoning_summary_text.delta",
+                            ):
+                                if not thinking_started:
+                                    thinking_started = True
+                                    yield {"type": "thinking_start"}
+                                yield {"type": "thinking_delta", "content": event.get("delta", "")}
+                            # Normal text
+                            elif evt_type == "response.output_text.delta":
+                                if thinking_started:
+                                    yield {"type": "thinking_complete"}
+                                    thinking_started = False
+                                delta = event.get("delta", "")
+                                if delta:
+                                    yield {"type": "chunk", "content": delta}
+                            elif evt_type == "response.completed":
+                                break
+
             else:
-                messages.append(Message(role=MessageRole.USER, content=user_text))
+                # === Chat Completions API via SDK ===
+                cherry_headers = {
+                    "HTTP-Referer": "https://cherry-ai.com",
+                    "X-Title": "Cherry Studio",
+                }
+                client = AsyncOpenAI(
+                    api_key=api_key or "sk-placeholder",
+                    base_url=base_url,
+                    default_headers=cherry_headers,
+                )
+                sdk_messages = []
+                if system_prompt:
+                    sdk_messages.append({"role": "system", "content": system_prompt})
+                if image_urls:
+                    content_parts = [{"type": "text", "text": user_text}]
+                    for img in image_urls:
+                        content_parts.append({
+                            "type": "image_url",
+                            "image_url": {"url": img["url"]}
+                        })
+                    sdk_messages.append({"role": "user", "content": content_parts})
+                else:
+                    sdk_messages.append({"role": "user", "content": user_text})
 
-            extra_params = self._build_reasoning_params(
-                reasoning_effort, effective_provider_type, model_id
-            )
+                create_params = {
+                    "model": model_id,
+                    "messages": sdk_messages,
+                    "stream": True,
+                    "max_tokens": 4096,
+                    **extra_params,
+                }
 
-            request = CompletionRequest(
-                messages=messages,
-                model=model_id,
-                max_tokens=4096,
-                extra=extra_params,
-            )
+                stream = await client.chat.completions.create(**create_params)
 
-            thinking_started = False
+                async for chunk in stream:
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
 
-            async for chunk in adapter.stream(request):
-                # Emit thinking events
-                if chunk.thinking:
-                    if not thinking_started:
-                        thinking_started = True
-                        yield {"type": "thinking_start"}
-                    yield {"type": "thinking_delta", "content": chunk.thinking}
+                    # Thinking/reasoning content (provider-specific fields)
+                    thinking_content = ""
+                    if hasattr(delta, "reasoning_content") and delta.reasoning_content:
+                        thinking_content = delta.reasoning_content
+                    elif hasattr(delta, "reasoning") and delta.reasoning:
+                        thinking_content = delta.reasoning
 
-                # Emit text chunks
-                if chunk.text:
-                    # Finish thinking before first text chunk
-                    if thinking_started:
-                        yield {"type": "thinking_complete"}
-                        thinking_started = False
-                    yield {"type": "chunk", "content": chunk.text}
+                    if thinking_content:
+                        if not thinking_started:
+                            thinking_started = True
+                            yield {"type": "thinking_start"}
+                        yield {"type": "thinking_delta", "content": thinking_content}
 
-            # If thinking never completed (no text followed)
+                    # Text content
+                    if delta.content:
+                        if thinking_started:
+                            yield {"type": "thinking_complete"}
+                            thinking_started = False
+                        yield {"type": "chunk", "content": delta.content}
+
+                await client.close()
+
             if thinking_started:
                 yield {"type": "thinking_complete"}
 
         except Exception as e:
-            logger.error(f"[PDF Chat] _stream_with_thinking failed: {e}")
-            # Fallback to regular streaming
+            logger.error(f"[PDF Chat] _stream_with_thinking failed: {e}", exc_info=True)
+            # Fallback to regular streaming (which also uses httpx for images)
             async for chunk in self._generate_response(
-                prompt, None, model_id, provider_type, api_host, api_key
+                prompt, None, model_id, provider_type, api_host, api_key,
+                image_urls=image_urls,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt or prompt,
             ):
                 yield {"type": "chunk", "content": chunk}
-        finally:
-            if adapter:
-                await adapter.close()
 
     def _convert_claude_tools_to_adapter(self, claude_tools: list[dict]) -> list:
         """将 Claude API 格式的工具定义转换为适配器的 ToolDefinition 格式
@@ -2426,6 +2912,7 @@ class PDFChatService:
         mcp_mode: Optional[str] = None,
         max_tool_rounds: int = 5,
         kb_tool_ids: Optional[list[str]] = None,
+        image_urls: Optional[list[dict]] = None,
     ) -> AsyncGenerator[dict, None]:
         """使用 Prompt Tool Use (XML格式) 生成带工具调用的响应
 
@@ -2464,6 +2951,11 @@ class PDFChatService:
 
         # 构建增强的 prompt（系统提示 + 用户指令）
         enhanced_prompt = tools_prompt or prompt
+
+        # 当有图片时，生成不含用户问题的工具系统提示（用于 system/user 消息分离）
+        tools_system_only = None
+        if image_urls:
+            tools_system_only = format_tools_prompt(mcp_tools, user_system_prompt="", mcp_mode=mcp_mode)
 
         mcp_manager = get_mcp_manager()
         mcp_settings = get_mcp_settings()
@@ -2506,9 +2998,16 @@ class PDFChatService:
             had_tool_calls = False
             text_already_streamed = False  # 防止最终轮文本重复输出
 
-            # 生成响应
+            # 生成响应（仅第一轮附带图片，避免重复传输）
+            round_image_urls = image_urls if round_num == 0 else None
+            # 当有图片时，分离 system/user 消息（参考 Cherry Studio）
+            round_system = tools_system_only if round_image_urls else None
+            round_user = prompt if round_image_urls else None
             async for chunk in self._generate_response(
-                enhanced_prompt, provider_id, model_id, provider_type, api_host, api_key
+                enhanced_prompt, provider_id, model_id, provider_type, api_host, api_key,
+                image_urls=round_image_urls,
+                system_prompt=round_system,
+                user_prompt=round_user,
             ):
                 extractor.feed(chunk)
 

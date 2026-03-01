@@ -20,7 +20,26 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)}MB`
 }
 
-function getTypeIcon(type: string): string {
+function getTypeIcon(type: string, filename?: string): string {
+  // Cherry Studio style: pick icon by extension for richer feedback
+  if (filename) {
+    const ext = filename.split('.').pop()?.toLowerCase()
+    switch (ext) {
+      case 'py': return 'terminal'
+      case 'js': case 'jsx': case 'ts': case 'tsx': return 'javascript'
+      case 'html': case 'htm': return 'html'
+      case 'css': case 'scss': case 'less': return 'css'
+      case 'json': return 'data_object'
+      case 'yaml': case 'yml': case 'toml': case 'ini': return 'settings'
+      case 'sql': return 'database'
+      case 'md': return 'article'
+      case 'sh': case 'bash': case 'zsh': case 'bat': case 'cmd': return 'terminal'
+      case 'c': case 'cpp': case 'h': case 'hpp': case 'java': case 'go': case 'rs': case 'rb': case 'php': case 'swift': case 'kt': return 'code'
+      case 'log': return 'receipt_long'
+      case 'csv': return 'table_chart'
+      case 'xml': return 'code'
+    }
+  }
   switch (type) {
     case 'image': return 'image'
     case 'pdf': return 'picture_as_pdf'
@@ -45,7 +64,7 @@ function getTypeIcon(type: string): string {
 
       <!-- File icon for non-images -->
       <div v-else class="att-icon">
-        <span class="material-symbols-outlined">{{ getTypeIcon(att.type) }}</span>
+        <span class="material-symbols-outlined">{{ getTypeIcon(att.type, att.name) }}</span>
       </div>
 
       <!-- File info -->
@@ -55,7 +74,7 @@ function getTypeIcon(type: string): string {
       </div>
 
       <!-- Remove button -->
-      <button class="att-remove" title="Remove" @click="emit('remove', att.id)">
+      <button class="att-remove" title="移除" @click="emit('remove', att.id)">
         <span class="material-symbols-outlined">close</span>
       </button>
     </div>

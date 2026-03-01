@@ -34,6 +34,7 @@ export interface SessionDetail {
   created_at: string
   updated_at?: string
   last_message_at?: string
+  paper_id?: string
 }
 
 export interface ChatMessage {
@@ -122,9 +123,9 @@ export async function uploadPdf(file: File, title?: string): Promise<UploadRespo
     formData.append('title', title)
   }
 
-  const response = await api.post('/pdf-chat/upload', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' },
-  })
+  // Let Axios auto-detect FormData and set Content-Type with correct boundary
+  // (Cherry Studio pattern: never manually set multipart/form-data header)
+  const response = await api.post('/pdf-chat/upload', formData)
   return response.data
 }
 
@@ -517,6 +518,31 @@ export async function fetchRegionImageBase64(
     reader.onerror = reject
     reader.readAsDataURL(blob)
   })
+}
+
+// ==================== Paper Analysis (linked paper) ====================
+
+export interface SessionPaperAnalysis {
+  has_analysis: boolean
+  paper_id: string | null
+  title?: string
+  score?: number
+  recommendation?: string
+  is_analyzed?: boolean
+  analysis?: Record<string, any>
+  topics?: string | string[]
+  authors?: string | string[]
+  published_date?: string
+  source?: string
+  has_code?: boolean
+  code_url?: string
+  citation_count?: number
+  url?: string
+}
+
+export async function getSessionPaperAnalysis(sessionId: string): Promise<SessionPaperAnalysis> {
+  const response = await api.get(`/pdf-chat/sessions/${sessionId}/paper-analysis`)
+  return response.data
 }
 
 // ==================== Structure & Parse API ====================

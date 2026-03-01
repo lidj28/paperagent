@@ -130,9 +130,11 @@ class OpenAIResponsesAdapter(LLMAdapter):
                         "text": c.text or ""
                     })
                 elif c.type == "image_url":
+                    # Cherry Studio: input_image 必须带 detail: "auto"
                     content_parts.append({
                         "type": "input_image",
-                        "image_url": c.image_url
+                        "detail": "auto",
+                        "image_url": c.image_url,
                     })
                 elif c.type == "tool_use":
                     # 助手的工具调用 → Response API function_call 格式

@@ -560,7 +560,15 @@ const {
   clearAttachments: clearAtts,
   handlePaste,
   getAttachmentsForSend,
+  error: attachmentError,
 } = useAttachments()
+
+// Auto-dismiss attachment errors after 3s
+watch(attachmentError, (err) => {
+  if (err) {
+    setTimeout(() => { if (attachmentError.value === err) attachmentError.value = null }, 3000)
+  }
+})
 
 // Quick prompts
 const quickPrompts = [
@@ -1120,6 +1128,31 @@ async function handleFileAttach(event: Event) {
   input.value = ''
 }
 
+// Drag-and-drop attachments (Cherry Studio style)
+const isDragOver = ref(false)
+
+function handleDragOver(e: DragEvent) {
+  e.preventDefault()
+  e.stopPropagation()
+  isDragOver.value = true
+}
+
+function handleDragLeave(e: DragEvent) {
+  e.preventDefault()
+  e.stopPropagation()
+  isDragOver.value = false
+}
+
+async function handleDrop(e: DragEvent) {
+  e.preventDefault()
+  e.stopPropagation()
+  isDragOver.value = false
+  const files = e.dataTransfer?.files
+  if (files && files.length > 0) {
+    await addFiles(files)
+  }
+}
+
 function handleQuickPrompt(prompt: string) {
   inputText.value = prompt
   handleSend()
@@ -1454,7 +1487,13 @@ async function handleDeleteMessage(messageId: string) {
 </script>
 
 <template>
-  <div class="chat-panel" :class="{ 'sidebar-open': showThreadSidebar }">
+  <div
+    class="chat-panel"
+    :class="{ 'sidebar-open': showThreadSidebar, 'drag-over': isDragOver }"
+    @dragover="handleDragOver"
+    @dragleave="handleDragLeave"
+    @drop="handleDrop"
+  >
     <!-- Thread Sidebar -->
     <Transition name="slide-left">
       <div v-if="showThreadSidebar" class="thread-sidebar" :style="{ width: sidebarWidth + 'px' }">
@@ -1781,12 +1820,12 @@ async function handleDeleteMessage(messageId: string) {
         </div>
       </div>
 
-      <!-- Hidden file input for attachments -->
+      <!-- Hidden file input for attachments (broad accept like Cherry Studio) -->
       <input
         ref="fileInputRef"
         type="file"
         multiple
-        accept="image/*,.pdf,.txt,.md,.csv,.json,.py,.js,.ts,.yaml,.yml,.log"
+        accept="image/*,.pdf,.txt,.md,.csv,.json,.py,.js,.jsx,.ts,.tsx,.yaml,.yml,.log,.xml,.html,.htm,.css,.scss,.sh,.c,.cpp,.h,.java,.go,.rs,.rb,.php,.sql,.lua,.toml,.ini,.env"
         style="display: none;"
         @change="handleFileAttach"
       />
@@ -1796,6 +1835,14 @@ async function handleDeleteMessage(messageId: string) {
         :attachments="attachments"
         @remove="removeAttachment"
       />
+
+      <!-- Attachment error toast (auto-dismiss) -->
+      <Transition name="att-error">
+        <div v-if="attachmentError" class="attachment-error" @click="attachmentError = null">
+          <span class="material-symbols-outlined">warning</span>
+          {{ attachmentError }}
+        </div>
+      </Transition>
 
       <!-- Selection context indicator (multiple quotes) -->
       <div v-if="selectionContexts && selectionContexts.length > 0" class="selection-indicator-group">
@@ -1996,6 +2043,12 @@ async function handleDeleteMessage(messageId: string) {
         </div>
       </Transition>
     </Teleport>
+
+    <!-- Drag overlay -->
+    <div v-if="isDragOver" class="chat-drag-overlay">
+      <span class="material-symbols-outlined">attach_file</span>
+      <p>拖放文件到此处添加附件</p>
+    </div>
 
   </div>
 </template>
@@ -2355,6 +2408,66 @@ async function handleDeleteMessage(messageId: string) {
 
 .error-bar .material-symbols-outlined {
   font-size: 18px;
+}
+
+/* Attachment error toast */
+.attachment-error {
+  padding: 6px 14px;
+  background: rgba(255, 165, 0, 0.12);
+  color: #f59e0b;
+  font-size: 0.8rem;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.attachment-error .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.att-error-enter-active,
+.att-error-leave-active {
+  transition: all 0.2s ease;
+}
+.att-error-enter-from,
+.att-error-leave-to {
+  opacity: 0;
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+/* Drag overlay */
+.chat-drag-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 242, 255, 0.06);
+  border: 2px dashed var(--c-primary, #00f2ff);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  pointer-events: none;
+}
+
+.chat-drag-overlay .material-symbols-outlined {
+  font-size: 40px;
+  color: var(--c-primary, #00f2ff);
+  opacity: 0.7;
+}
+
+.chat-drag-overlay p {
+  margin-top: 8px;
+  font-size: 0.85rem;
+  color: var(--c-primary, #00f2ff);
+}
+
+.chat-panel.drag-over {
+  outline: 2px dashed var(--c-primary, #00f2ff);
+  outline-offset: -2px;
 }
 
 /* Input area */
