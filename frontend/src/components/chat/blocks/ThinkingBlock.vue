@@ -2,10 +2,11 @@
 /**
  * Thinking Block Component
  * Collapsible AI reasoning/thinking process display
- * Enhanced with real-time timer and animations
+ * Enhanced with real-time timer, Markdown rendering, and Cherry Studio-style UI
  */
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import type { ThinkingBlock } from '@/types/message'
+import MarkdownRenderer from '@/components/chat/MarkdownRenderer.vue'
 
 const props = defineProps<{
   block: ThinkingBlock
@@ -70,11 +71,19 @@ const formattedDuration = computed(() => {
   }
 })
 
-// Truncated preview for collapsed state
+// Truncated preview for collapsed state — first line or first 120 chars
 const preview = computed(() => {
-  const text = props.block.content
-  if (text.length <= 100) return text
-  return text.slice(0, 100) + '...'
+  const text = props.block.content.replace(/^\*\*.*?\*\*\s*/, '').trim()
+  const firstLine = text.split('\n')[0]
+  if (firstLine.length <= 120) return firstLine
+  return firstLine.slice(0, 120) + '...'
+})
+
+// Status label
+const statusLabel = computed(() => {
+  if (isThinking.value) return '思考中...'
+  if (formattedDuration.value) return `已深度思考 (用时 ${formattedDuration.value})`
+  return '思考过程'
 })
 
 // Check if currently thinking (streaming with no content yet or actively streaming)
@@ -110,22 +119,20 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="thinking-block" :class="{ collapsed, streaming: isStreaming, thinking: isThinking }">
+  <!-- Cherry Studio: 空内容的思考块不显示 -->
+  <div v-if="block.content || isThinking" class="thinking-block" :class="{ collapsed, streaming: isStreaming, thinking: isThinking }">
     <div class="thinking-header" @click="toggleCollapsed">
       <div class="header-left">
         <!-- Thinking animation -->
         <div class="thinking-icon" :class="{ active: isThinking }">
           <span class="material-symbols-outlined icon">psychology</span>
-          <div v-if="isThinking" class="thinking-rings">
-            <div class="ring ring-1"></div>
-            <div class="ring ring-2"></div>
-            <div class="ring ring-3"></div>
+          <div v-if="isThinking" class="thinking-dots">
+            <span class="dot"></span>
+            <span class="dot"></span>
+            <span class="dot"></span>
           </div>
         </div>
-        <span class="label">{{ isThinking ? '思考中...' : '思考过程' }}</span>
-        <span v-if="formattedDuration" class="duration" :class="{ active: isThinking }">
-          {{ formattedDuration }}
-        </span>
+        <span class="label">{{ statusLabel }}</span>
       </div>
       <div class="header-actions">
         <button
@@ -144,12 +151,12 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-if="collapsed && !isThinking" class="thinking-preview">
+    <div v-if="collapsed && !isThinking && preview" class="thinking-preview">
       {{ preview }}
     </div>
 
     <div v-else-if="!collapsed" class="thinking-content">
-      <pre>{{ block.content }}</pre>
+      <MarkdownRenderer :content="block.content" class="thinking-markdown" />
       <span v-if="isThinking" class="thinking-cursor"></span>
     </div>
   </div>
@@ -158,17 +165,16 @@ onUnmounted(() => {
 <style scoped>
 .thinking-block {
   background: var(--bg-card);
-  border: 1px solid var(--c-border);
-  border-left: 3px solid #9b59b6;
+  border: 1px solid color-mix(in srgb, #a855f7 20%, var(--c-border));
   margin: 0.75em 0;
   overflow: hidden;
-  border-radius: 0 8px 8px 0;
-  transition: border-color 0.3s ease;
+  border-radius: 10px;
+  transition: all 0.3s ease;
 }
 
 .thinking-block.thinking {
-  border-left-color: #a855f7;
-  box-shadow: 0 0 20px rgba(168, 85, 247, 0.1);
+  border-color: color-mix(in srgb, #a855f7 40%, var(--c-border));
+  box-shadow: 0 0 16px rgba(168, 85, 247, 0.08);
 }
 
 .thinking-header {
@@ -188,110 +194,65 @@ onUnmounted(() => {
 .header-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
-/* Thinking icon with animation rings */
+/* Thinking icon */
 .thinking-icon {
   position: relative;
-  width: 24px;
-  height: 24px;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
 .icon {
-  font-size: 20px;
-  color: #9b59b6;
+  font-size: 18px;
+  color: #a855f7;
   z-index: 1;
-  transition: color 0.3s ease;
 }
 
 .thinking-icon.active .icon {
-  color: #a855f7;
   animation: iconPulse 2s ease-in-out infinite;
 }
 
 @keyframes iconPulse {
   0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.1); }
+  50% { transform: scale(1.15); }
 }
 
-/* Animated rings around icon */
-.thinking-rings {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: 100%;
-  height: 100%;
+/* Animated dots (Cherry Studio style) */
+.thinking-dots {
+  display: flex;
+  gap: 3px;
+  margin-left: 2px;
 }
 
-.ring {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  border: 2px solid #a855f7;
+.thinking-dots .dot {
+  width: 4px;
+  height: 4px;
   border-radius: 50%;
-  opacity: 0;
+  background: #a855f7;
+  animation: dotBounce 1.4s ease-in-out infinite;
 }
 
-.ring-1 {
-  width: 100%;
-  height: 100%;
-  animation: ringExpand 2s ease-out infinite;
-}
+.thinking-dots .dot:nth-child(2) { animation-delay: 0.16s; }
+.thinking-dots .dot:nth-child(3) { animation-delay: 0.32s; }
 
-.ring-2 {
-  width: 100%;
-  height: 100%;
-  animation: ringExpand 2s ease-out infinite 0.5s;
-}
-
-.ring-3 {
-  width: 100%;
-  height: 100%;
-  animation: ringExpand 2s ease-out infinite 1s;
-}
-
-@keyframes ringExpand {
-  0% {
-    transform: translate(-50%, -50%) scale(0.8);
-    opacity: 0.6;
-  }
-  100% {
-    transform: translate(-50%, -50%) scale(2);
-    opacity: 0;
-  }
+@keyframes dotBounce {
+  0%, 80%, 100% { opacity: 0.3; transform: scale(0.8); }
+  40% { opacity: 1; transform: scale(1.1); }
 }
 
 .label {
-  font-size: 0.85rem;
+  font-size: 0.82rem;
   font-weight: 500;
-  color: var(--c-text-main);
-}
-
-.duration {
-  font-size: 0.75rem;
   color: var(--c-text-muted);
-  padding: 2px 8px;
-  background: var(--bg-main);
-  border-radius: 10px;
-  font-family: 'Fira Code', monospace;
-  transition: all 0.3s ease;
-}
-
-.duration.active {
-  background: rgba(168, 85, 247, 0.15);
-  color: #a855f7;
 }
 
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
 }
 
 .action-btn {
@@ -314,7 +275,7 @@ onUnmounted(() => {
 }
 
 .action-btn .material-symbols-outlined {
-  font-size: 16px;
+  font-size: 15px;
 }
 
 .toggle-btn {
@@ -335,28 +296,48 @@ onUnmounted(() => {
 }
 
 .thinking-preview {
-  padding: 0 14px 10px;
-  font-size: 0.85rem;
+  padding: 0 14px 10px 40px;
+  font-size: 0.8rem;
   color: var(--c-text-muted);
   font-style: italic;
+  line-height: 1.4;
+  opacity: 0.7;
 }
 
 .thinking-content {
-  padding: 12px 14px;
-  border-top: 1px solid var(--c-border);
-  background: var(--bg-main);
-  max-height: 400px;
+  padding: 8px 14px 12px;
+  border-top: 1px solid color-mix(in srgb, #a855f7 10%, var(--c-border));
+  max-height: 360px;
   overflow-y: auto;
 }
 
-.thinking-content pre {
-  margin: 0;
-  font-family: inherit;
-  font-size: 0.85rem;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-wrap: break-word;
+/* Markdown inside thinking block: muted, compact */
+.thinking-content :deep(.thinking-markdown) {
+  font-size: 0.82rem;
+  line-height: 1.55;
   color: var(--c-text-muted);
+}
+
+.thinking-content :deep(.thinking-markdown p) {
+  margin: 0.3em 0;
+}
+
+.thinking-content :deep(.thinking-markdown strong) {
+  color: var(--c-text-main);
+  font-weight: 600;
+}
+
+.thinking-content :deep(.thinking-markdown ul),
+.thinking-content :deep(.thinking-markdown ol) {
+  margin: 0.3em 0;
+  padding-left: 1.2em;
+}
+
+.thinking-content :deep(.thinking-markdown code) {
+  font-size: 0.78rem;
+  padding: 1px 4px;
+  background: var(--bg-main);
+  border-radius: 3px;
 }
 
 .thinking-cursor {
@@ -367,17 +348,17 @@ onUnmounted(() => {
   opacity: 0.6;
   margin-left: 2px;
   vertical-align: text-bottom;
-  animation: thinkingPulse 1.5s ease-in-out infinite;
+  animation: thinkingPulse 1.2s ease-in-out infinite;
 }
 
 @keyframes thinkingPulse {
   0%, 100% { opacity: 0.6; }
-  50% { opacity: 0.2; }
+  50% { opacity: 0.15; }
 }
 
 /* Scrollbar styling */
 .thinking-content::-webkit-scrollbar {
-  width: 6px;
+  width: 4px;
 }
 
 .thinking-content::-webkit-scrollbar-track {
@@ -386,10 +367,15 @@ onUnmounted(() => {
 
 .thinking-content::-webkit-scrollbar-thumb {
   background: var(--c-border);
-  border-radius: 3px;
+  border-radius: 2px;
 }
 
-.thinking-content::-webkit-scrollbar-thumb:hover {
-  background: var(--c-text-muted);
+/* Light theme */
+[data-theme="light"] .thinking-block {
+  background: color-mix(in srgb, #a855f7 3%, white);
+}
+
+[data-theme="light"] .thinking-block.thinking {
+  box-shadow: 0 0 12px rgba(168, 85, 247, 0.06);
 }
 </style>

@@ -8,22 +8,21 @@ const route = useRoute()
 const pdfLayout = useLayoutStore()
 
 const navItems = computed(() => [
-  { name: 'Dashboard', icon: 'dashboard', route: '/' },
-  { name: 'Library', icon: 'library_books', route: '/library' },
+  { name: '论文分析', icon: 'science', route: '/papers' },
   { name: 'PDF Reader', icon: 'picture_as_pdf', route: pdfLayout.lastSessionId ? `/pdf-reader/${pdfLayout.lastSessionId}` : '/pdf-reader' },
   { name: 'Assistants', icon: 'assistant', route: '/assistants', tooltip: 'Assistants — 带记忆的持久对话角色' },
   { name: 'Agents', icon: 'smart_toy', route: '/agents' },
   { name: 'MCP', icon: 'extension', route: '/mcp' },
   { name: 'Skills', icon: 'psychology', route: '/skills', tooltip: 'Skills — 可分享的行为配置模板' },
   { name: 'Knowledge', icon: 'menu_book', route: '/knowledge' },
-  { name: 'Scheduler', icon: 'schedule', route: '/scheduler' },
   { name: 'Settings', icon: 'settings', route: '/settings' },
 ])
 
 function isActive(path: string): boolean {
-  if (path === '/') return route.path === '/'
   // PDF reader 路径包含动态 sessionId，用基础路径匹配
   if (path.startsWith('/pdf-reader')) return route.path.startsWith('/pdf-reader')
+  // Papers: also match /papers/:id sub-routes
+  if (path === '/papers') return route.path === '/papers' || route.path.startsWith('/papers/')
   return route.path.startsWith(path)
 }
 </script>

@@ -49,6 +49,9 @@ class AgentRole(str, Enum):
     COLLECTOR = "collector"  # Deprecated: use CRAWLER
     ARCHIVIST = "archivist"  # Deprecated: use CRAWLER
 
+    # Triage layer
+    TRIAGE = "triage"              # 快速筛选
+
     # Analysis layer
     READER = "reader"
     ANALYST = "analyst"
@@ -59,6 +62,7 @@ class AgentRole(str, Enum):
     TREND_WATCHER = "trend_watcher"
     EVALUATOR = "evaluator"        # 质量检验
     SYNTHESIZER = "synthesizer"
+    RECOMMENDER = "recommender"    # 推荐生成
 
     # Output layer
     WRITER = "writer"
@@ -91,6 +95,12 @@ class AgentConfig(BaseModel):
     max_retries: int = 3
     timeout: int = 300
     temperature: float = 0.7
+
+    # Per-stage LLM 配置（用户可为每个分析阶段指定不同的 provider/model）
+    provider_id: Optional[str] = None   # 用户为该阶段配置的 provider
+    model_id: Optional[str] = None      # 用户为该阶段配置的 model
+    llm_max_tokens: Optional[int] = None   # 该阶段的 max_tokens
+    llm_temperature: Optional[float] = None  # 该阶段的 temperature
 
     # v2.0: 新增配置项
     prompt_version: Literal["v1", "v2"] = "v2"  # 提示词版本
@@ -136,6 +146,9 @@ class Agent(ABC):
         self.created_at = datetime.now()
         self.last_active_at = datetime.now()
         self.tasks_completed = 0  # 已完成任务计数
+
+        # 上一次 call_with_tools 的 tool call 历史（供 Pipeline 读取后持久化）
+        self._last_tool_calls: list[dict] = []
 
         # 高级记忆系统（支持v1和v2）
         self._memory_system: Optional["MemorySystem"] = None
@@ -246,19 +259,89 @@ class Agent(ABC):
         llm = get_llm_service()
         tools = self.get_available_tools()
 
+        # 从 config 中取 per-stage 的 provider/model
+        provider_id = self.config.provider_id if self.config else None
+        model_id = self.config.model_id if self.config else None
+        max_tokens = self.config.llm_max_tokens if self.config else None
+        temperature = self.config.llm_temperature if self.config else None
+
         if not tools:
             # 没有可用工具，直接调用
             response = await llm.generate(
                 prompt=prompt,
                 system_prompt=system_prompt or self.system_prompt,
+                provider_id=provider_id,
+                model_id=model_id,
+                max_tokens=max_tokens,
+                temperature=temperature,
             )
             return response, []
 
+        result, tool_calls = await llm.generate_with_tools(
+            prompt=prompt,
+            tools=tools,
+            system_prompt=system_prompt or self.system_prompt,
+            max_tool_rounds=max_tool_rounds,
+            provider_id=provider_id,
+            model_id=model_id,
+            max_tokens=max_tokens,
+        )
+        # 记录 tool calls 供 Pipeline 读取
+        self._last_tool_calls.extend(tool_calls)
+        return result, tool_calls
+
+    async def call_with_tools_pdf(
+        self,
+        prompt: str,
+        pdf_path: str,
+        system_prompt: Optional[str] = None,
+        max_tool_rounds: int = 2,
+    ) -> tuple[str, list[dict]]:
+        """PDF分析 + 工具调用
+
+        如果有可用工具，使用 generate_with_tools（支持 pdf_path 参数）；
+        否则回退到纯 analyze_pdf。
+
+        Args:
+            prompt: 分析提示
+            pdf_path: PDF 文件路径
+            system_prompt: 系统提示
+            max_tool_rounds: 最大工具调用轮数
+
+        Returns:
+            (response_text, tool_calls_history)
+        """
+        from pathlib import Path
+        from src.services.llm import get_llm_service
+
+        llm = get_llm_service()
+        tools = self.get_available_tools()
+
+        provider_id = self.config.provider_id if self.config else None
+        model_id = self.config.model_id if self.config else None
+        max_tokens = self.config.llm_max_tokens if self.config else None
+
+        if not tools:
+            # 没有可用工具，用纯 PDF 分析
+            response = await llm.analyze_pdf(
+                pdf_path=Path(pdf_path),
+                prompt=prompt,
+                system_prompt=system_prompt or self.system_prompt,
+                provider_id=provider_id,
+                model_id=model_id,
+            )
+            return response, []
+
+        # 有工具：使用 generate_with_tools + pdf_path
         return await llm.generate_with_tools(
             prompt=prompt,
             tools=tools,
             system_prompt=system_prompt or self.system_prompt,
             max_tool_rounds=max_tool_rounds,
+            provider_id=provider_id,
+            model_id=model_id,
+            max_tokens=max_tokens,
+            pdf_path=pdf_path,
         )
 
     @property

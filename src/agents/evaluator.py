@@ -808,7 +808,7 @@ class EvaluatorAgent(Agent, QualityControlMixin):
         # 记忆评估结果
         if self._memory_system:
             self._memory_system.remember(
-                type="evaluation",
+                type="result",
                 content={
                     "paper_id": analysis.paper_id,
                     "final_score": evaluation.final_score,

@@ -16,6 +16,8 @@ const props = defineProps<{
   session: SessionDetail
   /** Persistent selection contexts (quotes) — used to render highlight overlays */
   selectionContexts?: SelectionContext[]
+  /** Historical highlights from all past messages — rendered in a different color */
+  historyHighlights?: SelectionContext[]
 }>()
 
 const emit = defineEmits<{
@@ -534,6 +536,29 @@ function getPageHighlights(pageNum: number): HighlightRegion[] {
   const contexts = props.selectionContexts || []
   for (const ctx of contexts) {
     // page in SelectionContext is 0-indexed, pageNum is 1-indexed
+    if (ctx.highlightRects && ctx.highlightRects.length > 0 && (ctx.page ?? -1) + 1 === pageNum) {
+      const ratio = ctx.captureScale ? scale.value / ctx.captureScale : 1
+      results.push({
+        page: pageNum,
+        rects: ctx.highlightRects.map(r => ({
+          left: r.left * ratio,
+          top: r.top * ratio,
+          width: r.width * ratio,
+          height: r.height * ratio,
+        })),
+      })
+    }
+  }
+  return results
+}
+
+/**
+ * Get history highlights for a specific page (from all past messages)
+ */
+function getPageHistoryHighlights(pageNum: number): HighlightRegion[] {
+  const results: HighlightRegion[] = []
+  const contexts = props.historyHighlights || []
+  for (const ctx of contexts) {
     if (ctx.highlightRects && ctx.highlightRects.length > 0 && (ctx.page ?? -1) + 1 === pageNum) {
       const ratio = ctx.captureScale ? scale.value / ctx.captureScale : 1
       results.push({
@@ -1169,6 +1194,23 @@ function handleContainerClick(event: MouseEvent) {
 
           <!-- Highlight overlays for quoted text — single isolation layer prevents overlapping blending -->
           <div class="highlight-layer">
+            <!-- History highlights (all past message quotes — amber) -->
+            <template v-for="(hl, hlIdx) in getPageHistoryHighlights(pageInfo.pageNumber)" :key="`hhl-${hlIdx}`">
+              <div class="highlight-group history">
+                <div
+                  v-for="(rect, rIdx) in hl.rects"
+                  :key="`h-${hlIdx}-${rIdx}`"
+                  class="highlight-rect history"
+                  :style="{
+                    left: `${rect.left}px`,
+                    top: `${rect.top}px`,
+                    width: `${rect.width}px`,
+                    height: `${rect.height}px`,
+                  }"
+                />
+              </div>
+            </template>
+            <!-- Current pending selection highlights (cyan) -->
             <template v-for="(hl, hlIdx) in getPageHighlights(pageInfo.pageNumber)" :key="`hl-${hlIdx}`">
               <div class="highlight-group">
                 <div
@@ -1693,6 +1735,12 @@ function handleContainerClick(event: MouseEvent) {
 .highlight-rect.pending {
   background: rgb(100, 160, 255);
   opacity: 0.25;
+}
+
+/* History highlights from past messages — amber/orange tint */
+.highlight-rect.history {
+  background: rgb(255, 183, 77);
+  opacity: 0.22;
 }
 
 /* Outer border for the entire highlight group via drop-shadow on the container.

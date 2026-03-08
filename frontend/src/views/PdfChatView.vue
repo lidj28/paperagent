@@ -4,7 +4,7 @@
  *
  * VSCode 风格布局：ActivityBar + SplitPane(PDF Viewer | Side Panel)
  */
-import { ref, computed, onMounted, onActivated, onDeactivated, watch } from 'vue'
+import { ref, computed, onMounted, onActivated, onDeactivated, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 defineOptions({ name: 'PdfChatView' })
@@ -16,13 +16,16 @@ import PdfViewer from '@/components/pdf/PdfViewer.vue'
 import ChatPanel from '@/components/pdf/ChatPanel.vue'
 import DocumentList from '@/components/pdf-chat/document/DocumentList.vue'
 import PromptTemplatePanel from '@/components/pdf-chat/chat/PromptTemplatePanel.vue'
+import AnalysisPanel from '@/components/pdf-chat/analysis/AnalysisPanel.vue'
 
 import { useLayoutStore, type SidePanel } from '@/stores/pdfChatLayout'
+import { useMessagesStore } from '@/stores/messages'
 import { getSessions, getSession, uploadPdf, renameSession, type SessionInfo, type SessionDetail, type SelectionContext } from '@/api/pdfChat'
 
 const route = useRoute()
 const router = useRouter()
 const layout = useLayoutStore()
+const messagesStore = useMessagesStore()
 
 // ── Data ────────────────────────────────────────────────────────────────────
 const loading = ref(true)
@@ -40,6 +43,7 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const activityItems = computed<ActivityItem[]>(() => [
   { id: 'documents', icon: 'folder_open', label: '文档库' },
   { id: 'chat', icon: 'chat', label: '对话', disabled: !currentSession.value },
+  { id: 'analysis', icon: 'auto_awesome', label: 'Agent 分析', disabled: !currentSession.value },
   { id: 'tools', icon: 'build', label: '工具', separator: true },
   { id: 'knowledge', icon: 'library_books', label: '知识库' },
   { id: 'search', icon: 'travel_explore', label: '网络搜索' },
@@ -57,6 +61,7 @@ const panelTitle = computed(() => {
   const titles: Record<string, string> = {
     documents: '文档库',
     chat: currentSession.value?.title || '对话',
+    analysis: 'Agent 分析',
     tools: '工具',
     knowledge: '知识库',
     search: '网络搜索',
@@ -69,6 +74,7 @@ const panelIcon = computed(() => {
   const icons: Record<string, string> = {
     documents: 'folder_open',
     chat: 'chat',
+    analysis: 'auto_awesome',
     tools: 'build',
     knowledge: 'library_books',
     search: 'travel_explore',
@@ -82,6 +88,18 @@ onMounted(async () => {
   await loadSessions()
   if (currentSessionId.value) {
     await loadSession(currentSessionId.value)
+    // Jump to page if specified in query (e.g., from analysis view "p.3" link)
+    const pageQuery = route.query.page
+    if (pageQuery) {
+      const pageNum = parseInt(String(pageQuery), 10)
+      if (pageNum > 0) {
+        nextTick(() => {
+          setTimeout(() => {
+            pdfViewerRef.value?.scrollToHighlight(pageNum - 1)  // 0-based
+          }, 500)  // wait for PDF to render
+        })
+      }
+    }
   } else if (layout.lastSessionId) {
     router.replace(`/pdf-reader/${layout.lastSessionId}`)
   }
@@ -309,10 +327,44 @@ function handleUpdateSelection(index: number, text: string) {
   }
 }
 
-function handleLocateSelection(index: number) {
-  const ctx = selectionContexts.value[index]
-  if (!ctx || ctx.page == null) return
+function handleLocateSelection(ctx: SelectionContext) {
+  if (ctx.page == null) return
   pdfViewerRef.value?.scrollToHighlight(ctx.page, ctx.highlightRects, ctx.captureScale)
+}
+
+function handleAddQuote(ctx: SelectionContext) {
+  // Deduplicate: skip if same text already quoted
+  const isDuplicate = selectionContexts.value.some(
+    existing => existing.text === ctx.text && existing.elementType === 'message_quote'
+  )
+  if (!isDuplicate) {
+    selectionContexts.value = [...selectionContexts.value, ctx]
+    if (currentSessionId.value) {
+      selectionContextsCache.set(currentSessionId.value, [...selectionContexts.value])
+    }
+  }
+}
+
+// ── History Highlights ──────────────────────────────────────────────────────
+const showHistoryHighlights = ref(false)
+
+const historyHighlights = computed<SelectionContext[]>(() => {
+  if (!showHistoryHighlights.value || !currentSessionId.value) return []
+  const msgs = messagesStore.getMessagesForSession(currentSessionId.value)
+  const result: SelectionContext[] = []
+  for (const msg of msgs) {
+    if (msg.role !== 'user' || !msg.selections) continue
+    for (const sel of msg.selections) {
+      if (sel.highlightRects && sel.highlightRects.length > 0) {
+        result.push(sel as SelectionContext)
+      }
+    }
+  }
+  return result
+})
+
+function handleToggleHistoryHighlights() {
+  showHistoryHighlights.value = !showHistoryHighlights.value
 }
 
 // ── Prompt Template Selection ───────────────────────────────────────────────
@@ -403,7 +455,7 @@ function handlePromptTemplateUse(prompt: string) {
             </div>
 
             <!-- PDF Viewer -->
-            <PdfViewer ref="pdfViewerRef" v-else :session="currentSession" :selection-contexts="selectionContexts" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
+            <PdfViewer ref="pdfViewerRef" v-else :session="currentSession" :selection-contexts="selectionContexts" :history-highlights="historyHighlights" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
           </div>
         </template>
 
@@ -445,11 +497,20 @@ function handlePromptTemplateUse(prompt: string) {
               :session-id="currentSession.id"
               :pending-prompt="pendingPrompt"
               :selection-contexts="selectionContexts"
+              :show-history-highlights="showHistoryHighlights"
               @prompt-consumed="pendingPrompt = null"
               @remove-selection="handleRemoveSelection"
               @clear-selections="handleClearSelections"
               @update-selection="handleUpdateSelection"
               @locate-selection="handleLocateSelection"
+              @toggle-history-highlights="handleToggleHistoryHighlights"
+              @add-quote="handleAddQuote"
+            />
+
+            <!-- Analysis Panel (Agent 分析) -->
+            <AnalysisPanel
+              v-else-if="layout.sidePanel === 'analysis'"
+              :session-id="currentSessionId"
             />
 
             <!-- Tools Panel (placeholder) -->

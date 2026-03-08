@@ -146,7 +146,7 @@ function toggleFunctionCall(model: LLMModel) {
 
 <template>
   <Teleport to="body">
-    <div v-if="isOpen" class="modal-overlay" @click.self="emit('close')">
+    <div v-if="isOpen" class="modal-overlay">
       <div class="modal-content">
         <div class="modal-header">
           <h2>{{ isEditing ? '编辑提供商' : '添加提供商' }}</h2>

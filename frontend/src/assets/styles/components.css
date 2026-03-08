@@ -235,3 +235,137 @@
         grid-template-columns: repeat(2, 1fr);
     }
 }
+
+/* ===== Ghost Button (secondary action) ===== */
+.btn-ghost {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 16px;
+    background: transparent;
+    border: 1px solid var(--c-border);
+    border-radius: 6px;
+    color: var(--c-text-muted);
+    font-size: 0.8rem;
+    font-family: var(--font-head);
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+.btn-ghost:hover {
+    background: var(--c-primary-dim);
+    color: var(--c-primary);
+    border-color: var(--c-primary);
+}
+.btn-ghost:disabled { opacity: 0.4; cursor: not-allowed; }
+.btn-ghost .material-symbols-outlined { font-size: 16px; }
+.btn-ghost.btn-sm { padding: 5px 10px; font-size: 0.75rem; }
+.btn-ghost.btn-danger { color: var(--c-alert); border-color: var(--c-alert); }
+.btn-ghost.btn-danger:hover { background: rgba(255, 62, 62, 0.1); }
+
+/* ===== Icon Button (square, icon-only) ===== */
+.btn-icon-sq {
+    width: 36px; height: 36px;
+    display: flex; align-items: center; justify-content: center;
+    background: transparent;
+    border: 1px solid var(--c-border);
+    border-radius: 6px;
+    color: var(--c-text-muted);
+    cursor: pointer;
+    transition: all 0.2s ease;
+    padding: 0;
+}
+.btn-icon-sq:hover {
+    background: var(--c-primary-dim);
+    color: var(--c-primary);
+    border-color: var(--c-primary);
+}
+.btn-icon-sq:disabled { opacity: 0.4; cursor: not-allowed; }
+.btn-icon-sq.btn-sm { width: 28px; height: 28px; }
+.btn-icon-sq.danger:hover {
+    background: rgba(255, 62, 62, 0.1);
+    color: var(--c-alert);
+    border-color: var(--c-alert);
+}
+.btn-icon-sq .material-symbols-outlined { font-size: 18px; }
+
+/* ===== Action Button (text + icon, semantic) ===== */
+.action-btn {
+    display: flex; align-items: center; gap: 6px;
+    padding: 8px 16px;
+    background: transparent;
+    border: 1px solid var(--c-border);
+    border-radius: 6px;
+    color: var(--c-text-muted);
+    font-size: 0.8rem;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+.action-btn:hover {
+    background: var(--c-primary-dim);
+    color: var(--c-primary);
+    border-color: var(--c-primary);
+}
+.action-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.action-btn.start {
+    border-color: var(--c-secondary); color: var(--c-secondary);
+}
+.action-btn.start:hover { background: var(--c-secondary); color: var(--bg-main); }
+.action-btn.stop, .action-btn.danger {
+    border-color: var(--c-alert); color: var(--c-alert);
+}
+.action-btn.stop:hover, .action-btn.danger:hover { background: var(--c-alert); color: #fff; }
+.action-btn .material-symbols-outlined { font-size: 18px; }
+
+/* ===== Form Group (MCP-style) ===== */
+.form-group {
+    display: flex; flex-direction: column; gap: 6px;
+}
+.form-group label {
+    font-size: 0.7rem; color: var(--c-text-muted);
+    letter-spacing: 0.05em; text-transform: uppercase; font-weight: 500;
+}
+.form-group.flex-1 { flex: 1; }
+
+/* ===== Rounded Card ===== */
+.rounded-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--c-border);
+    border-radius: 12px;
+    padding: 20px;
+    transition: all 0.2s ease;
+}
+
+/* ===== Status Card (left-border indicator) ===== */
+.status-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--c-border);
+    border-radius: 12px;
+    padding: 16px 20px;
+    transition: all 0.2s ease;
+}
+.status-card.status-running  { border-left: 3px solid var(--c-secondary); }
+.status-card.status-success  { border-left: 3px solid var(--c-secondary); }
+.status-card.status-failed   { border-left: 3px solid var(--c-alert); }
+.status-card.status-idle     { border-left: 3px solid var(--c-text-muted); }
+.status-card.status-disabled { border-left: 3px solid var(--c-text-muted); opacity: 0.6; }
+
+/* ===== Stats Bar Vertical (MCP-style) ===== */
+.stats-bar-v {
+    display: flex; gap: 32px;
+    padding: 16px 24px;
+    background: var(--bg-panel);
+    border: 1px solid var(--c-border);
+    border-radius: 10px;
+}
+.stats-bar-v .stat { display: flex; flex-direction: column; gap: 2px; }
+.stats-bar-v .stat-value {
+    font-size: 1.4rem; font-weight: 700; font-family: var(--font-head);
+}
+.stats-bar-v .stat-label {
+    font-size: 0.7rem; color: var(--c-text-muted);
+    letter-spacing: 0.05em; text-transform: uppercase;
+}
+
+/* ===== Global Spinning ===== */
+.spinning { animation: spin 1s linear infinite; }
+@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }

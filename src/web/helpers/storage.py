@@ -93,11 +93,18 @@ def _normalize_topic(topic: str) -> str:
 
 
 def get_real_papers(limit: int = 20, offset: int = 0, filter_type: str = "all") -> list:
-    """获取真实论文列表"""
+    """获取真实论文列表，合并用户阅读状态"""
     storage = get_storage()
     if storage:
         papers = storage.get_papers(limit=limit, offset=offset, filter_type=filter_type)
-        return [p.model_dump() for p in papers]
+        result = [p.model_dump() for p in papers]
+        # 批量加载用户状态，避免 N+1
+        paper_ids = [d['id'] for d in result]
+        states = storage.db.get_paper_user_states_batch(paper_ids) if paper_ids else {}
+        for d in result:
+            state = states.get(d['id'])
+            d['reading_status'] = (state or {}).get('reading_status', 'unread')
+        return result
     return []
 
 

@@ -264,8 +264,7 @@ class AnalystAgent(Agent):
                 tags=["technical_analysis", paper_id],
             )
 
-        # 存储到知识库
-        await self._store_analysis_to_knowledge(paper_id, title, response, paper_data)
+        # 知识库写入由 Pipeline._store_insights_to_kb() 统一处理
 
         # 计算分析质量分数
         analysis_quality = self._calculate_analysis_quality(
@@ -432,32 +431,6 @@ class AnalystAgent(Agent):
             "_raw_excerpt": response[:1000] if response else ""
         }
 
-    async def _store_analysis_to_knowledge(
-        self,
-        paper_id: str,
-        title: str,
-        analysis: str,
-        paper_data: dict
-    ) -> None:
-        """将分析结果存入知识库"""
-        try:
-            from src.services.knowledge import get_knowledge_base, PaperKnowledge
-            kb = get_knowledge_base()
-
-            # 提取关键信息（简化版）
-            knowledge = PaperKnowledge(
-                paper_id=paper_id,
-                title=title,
-                authors=paper_data.get("authors", []),
-                key_contributions=[analysis[:500]],  # 截取分析摘要作为贡献
-                methods=[],  # 可以从分析中进一步提取
-                results_summary=analysis[:300],
-                research_area=paper_data.get("categories", [""])[0] if paper_data.get("categories") else "",
-            )
-            kb.add_paper_knowledge(knowledge)
-        except Exception:
-            pass  # 知识库操作失败不影响主流程
-
     async def _compare_sota(self, task: Task) -> dict[str, Any]:
         """Compare with SOTA methods"""
         paper_data = task.input_data.get("paper", {})
@@ -580,28 +553,49 @@ class AnalystAgent(Agent):
 
     # ==================== v2.0 契约化输出方法 ====================
 
-    async def analyze_from_note(self, reading_note: ReadingNote) -> TechnicalAnalysis:
-        """从ReadingNote生成TechnicalAnalysis
+    async def analyze_from_note(
+        self,
+        reading_note: ReadingNote,
+        kb_context: str = "",
+        preference_context: str = "",
+    ) -> TechnicalAnalysis:
+        """从ReadingNote生成TechnicalAnalysis（两步策略）
 
-        这是Analyst的主要输出接口，生成类型安全的技术分析报告。
-        Analyst是系统中唯一产生原始评分的Agent。
+        Phase 1: 上下文收集 — 使用工具主动搜索 SOTA、查询 KB、获取 benchmark
+        Phase 2: 分析评分 — 基于收集到的上下文，纯 LLM 生成，避免工具干扰 JSON 输出
 
         Args:
             reading_note: 来自Reader的阅读笔记
+            kb_context: 知识库中的相关论文上下文（由 Pipeline 注入）
+            preference_context: 用户偏好上下文（由 Pipeline 注入）
 
         Returns:
             TechnicalAnalysis: 包含评分的技术分析报告
         """
         paper_type = reading_note.paper_type
 
-        # 构建分析提示词
-        analysis_prompt = self._build_analysis_prompt(reading_note)
+        # ===== Phase 1: 上下文收集（显式引导工具调用）=====
+        context_prompt = self._build_context_gathering_prompt(reading_note)
+        context_response, tool_calls = await self.call_with_tools(
+            prompt=context_prompt,
+            system_prompt=self._get_context_system_prompt(),
+            max_tool_rounds=3,
+        )
 
-        # 调用LLM进行分析
-        response = await self.llm.generate(
+        # ===== Phase 2: 分析评分（基于收集到的上下文，不用工具）=====
+        analysis_prompt = self._build_analysis_prompt_with_context(
+            reading_note, context_response, kb_context, preference_context,
+        )
+        # Phase 2 用纯 generate，不再调工具 — 避免工具干扰 JSON 输出
+        from src.services.llm import get_llm_service
+        llm = get_llm_service()
+        response = await llm.generate(
             prompt=analysis_prompt,
             system_prompt=self._get_scoring_system_prompt(),
-            tier=ModelTier.SONNET,  # 技术分析需要严谨
+            provider_id=self.config.provider_id if self.config else None,
+            model_id=self.config.model_id if self.config else None,
+            max_tokens=self.config.llm_max_tokens if self.config else None,
+            temperature=self.config.llm_temperature if self.config else None,
         )
 
         # 解析响应
@@ -659,8 +653,16 @@ class AnalystAgent(Agent):
         # 构建评分（Analyst是唯一评分来源）
         scores = self._build_dimension_scores(parsed)
 
-        # 计算置信度
+        # 计算置信度（工具调用可以增强置信度）
         confidence = self._calculate_confidence(reading_note, parsed)
+        if tool_calls:
+            # 工具调用提供了外部证据，提升置信度
+            confidence = min(0.95, confidence + 0.05 * min(len(tool_calls), 3))
+
+        # 将工具搜索到的对比论文合并到 compared_to
+        compared_to = ensure_list(parsed.get("compared_to"))
+        if tool_calls:
+            compared_to = self._merge_tool_comparisons(compared_to, tool_calls)
 
         # 构建TechnicalAnalysis
         analysis = TechnicalAnalysis(
@@ -673,24 +675,29 @@ class AnalystAgent(Agent):
             key_insights=ensure_list(parsed.get("key_insights")),
             potential_issues=ensure_list(parsed.get("potential_issues")),
             scores=scores,
-            compared_to=ensure_list(parsed.get("compared_to")),
+            compared_to=compared_to,
             analysis_confidence=confidence,
             needs_critic_review=confidence < 0.7,
         )
 
         # 记忆分析结果
         if self._memory_system:
-            self._memory_system.remember(
-                type="analysis",
-                content={
-                    "paper_id": reading_note.paper_id,
-                    "title": reading_note.title,
-                    "innovation_type": innovation.innovation_type.value,
-                    "weighted_score": analysis.weighted_score,
-                },
-                importance=0.8,
-                tags=["technical_analysis", innovation.innovation_type.value],
-            )
+            tools_used = [c.get("name", "") for c in tool_calls] if tool_calls else []
+            try:
+                self._memory_system.remember(
+                    type="result",
+                    content={
+                        "paper_id": reading_note.paper_id,
+                        "title": reading_note.title,
+                        "innovation_type": innovation.innovation_type.value,
+                        "weighted_score": analysis.weighted_score,
+                        "tools_used": tools_used,
+                    },
+                    importance=0.8,
+                    tags=["technical_analysis", innovation.innovation_type.value],
+                )
+            except Exception:
+                pass  # 记忆系统错误不影响主流程
 
         return analysis
 
@@ -703,6 +710,23 @@ class AnalystAgent(Agent):
 1. 深入分析技术创新点和方法论
 2. 严格评估实验的科学性和可重复性
 3. 给出有理有据的评分（每个分数必须附带理由）
+
+## 工具使用指南
+你可以在分析过程中主动调用工具来增强分析质量：
+
+- **search_papers_s2**: 搜索相关论文，了解该领域 SOTA 方法和基线对比
+- **search_analyzed_papers**: 查询本系统已分析过的类似论文，进行横向对比
+- **assess_novelty**: 评估论文的创新性，对比相关工作
+- **get_benchmarks**: 获取特定任务/数据集的性能基准
+- **verify_citation**: 验证论文中的引用声称
+- **query_knowledge**: 查询知识库中已有的研究洞察
+- **web_search**: 搜索最新信息、会议收录情况等
+
+**何时使用工具：**
+- 当你对某个创新性声称不确定时 → search_papers_s2 / assess_novelty
+- 当你需要验证实验结果是否合理时 → get_benchmarks
+- 当你想了解该方法与已分析论文的关系时 → search_analyzed_papers
+- 不要为了使用工具而使用工具；如果你有足够信息，直接给出分析即可
 
 ## 评分锚定（必须严格遵守）
 
@@ -729,7 +753,102 @@ class AnalystAgent(Agent):
 ✓ 可重复性（代码/数据开源）
 
 ## 输出要求
-必须输出有效JSON，评分必须包含reasoning字段（至少50字的理由）。"""
+必须输出有效JSON，评分必须包含reasoning字段（至少50字的理由）。
+如果你使用了工具获取信息，请在评分理由中引用工具提供的证据。"""
+
+    def _get_context_system_prompt(self) -> str:
+        """Phase 1 上下文收集的系统提示词"""
+        return """你是一位资深 AI 研究分析师，正在为论文分析准备上下文资料。
+
+你的任务是使用工具收集该论文领域的相关信息，为后续的深度分析做准备。
+
+## 工具使用指南
+请根据论文内容主动调用以下工具：
+
+1. **search_papers_s2**: 搜索该领域的 SOTA 方法和最新进展
+2. **search_analyzed_papers**: 查询系统已分析过的类似论文
+3. **query_knowledge**: 查询知识库中的研究洞察
+4. **get_benchmarks**: 获取论文提到的 benchmark 最新性能数据
+5. **assess_novelty**: 评估论文创新性（可选）
+
+## 输出要求
+将搜索结果整理为结构化的上下文摘要，包括：
+- 该领域当前 SOTA 方法及其性能水平
+- 与本论文最相关的已分析论文（如有）
+- 相关 benchmark 的最新数据
+- 任何有助于后续分析的背景信息
+
+注意：只收集信息，不要进行评分或深度评判。"""
+
+    def _build_context_gathering_prompt(self, reading_note: ReadingNote) -> str:
+        """Phase 1: 构建上下文收集提示词"""
+        methods = reading_note.methodology
+        contributions = "\n".join([
+            f"- {c.claim}" for c in reading_note.main_contributions[:5]
+        ])
+
+        experiments_info = ""
+        if reading_note.experiments:
+            exp = reading_note.experiments
+            if exp.datasets:
+                experiments_info += f"\n- 数据集: {', '.join(exp.datasets[:5])}"
+            if exp.baselines:
+                experiments_info += f"\n- 对比基线: {', '.join(exp.baselines[:5])}"
+            if exp.metrics:
+                experiments_info += f"\n- 评估指标: {', '.join(exp.metrics[:5])}"
+
+        return f"""你正在准备分析论文：
+
+**标题**: {reading_note.title}
+**类型**: {reading_note.paper_type.value}
+**领域/方法**: {methods.name} — {methods.description[:200]}
+**作者声称的贡献**:
+{contributions}
+{experiments_info}
+
+请执行以下步骤获取分析所需的上下文：
+
+1. 搜索该领域的 SOTA 方法和最新进展（search_papers_s2，关键词：{methods.name}）
+2. 查询知识库看是否有类似论文的分析（search_analyzed_papers / query_knowledge）
+3. 如果论文提到了具体的 benchmark 或数据集，获取最新的性能数据（get_benchmarks）
+
+将搜索结果整理为结构化的上下文摘要。"""
+
+    def _build_analysis_prompt_with_context(
+        self,
+        reading_note: ReadingNote,
+        context_response: str,
+        kb_context: str = "",
+        preference_context: str = "",
+    ) -> str:
+        """Phase 2: 基于上下文的分析提示词（在 _build_analysis_prompt 基础上增强）"""
+        # 复用原有分析提示词结构
+        base_prompt = self._build_analysis_prompt(reading_note)
+
+        # 在分析提示词前注入上下文
+        context_sections = []
+        if context_response and context_response.strip():
+            context_sections.append(f"""## 领域上下文（来自工具搜索）
+{context_response[:3000]}""")
+
+        if kb_context and kb_context.strip():
+            context_sections.append(f"""## 知识库中的相关论文
+{kb_context[:2000]}""")
+
+        if preference_context and preference_context.strip():
+            context_sections.append(f"""## 用户关注点
+{preference_context[:1000]}
+注意：评分必须客观，但在 key_insights 中突出用户关注的方面。""")
+
+        if context_sections:
+            context_block = "\n\n".join(context_sections)
+            # 将上下文插入到分析提示词的"分析指导"部分之前
+            return base_prompt.replace(
+                "## 分析指导",
+                f"{context_block}\n\n## 分析指导",
+            )
+
+        return base_prompt
 
     def _build_analysis_prompt(self, reading_note: ReadingNote) -> str:
         """构建分析提示词"""
@@ -775,6 +894,11 @@ class AnalystAgent(Agent):
 - 代码开源: {'是' if reading_note.code_available else '否'}
 - 数据开源: {'是' if reading_note.data_available else '否'}
 
+## 分析指导
+- 你可以调用工具搜索相关论文、验证声称、获取基准数据来增强分析
+- 如果你对某个评分维度不确定，优先使用工具获取证据再评分
+- 如果已有足够信息，无需使用工具，直接给出分析即可
+
 请输出JSON格式的分析结果，严格按照以下结构：
 
 ```json
@@ -794,8 +918,8 @@ class AnalystAgent(Agent):
   "key_insights": ["关键洞察1", "关键洞察2"],
   "potential_issues": ["潜在问题1", "潜在问题2"],
   "scores": {{
-    "innovation": {{"score": 7.5, "reasoning": "评分理由（至少50字）", "evidence": ["证据1"]}},
-    "rigor": {{"score": 7.0, "reasoning": "评分理由", "evidence": []}},
+    "innovation": {{"score": 7.5, "reasoning": "评分理由（至少50字）", "evidence": ["p.3, Section 3: 提出了新的注意力机制"]}},
+    "rigor": {{"score": 7.0, "reasoning": "评分理由", "evidence": ["p.6, Table 2: 多数据集验证"]}},
     "clarity": {{"score": 8.0, "reasoning": "评分理由", "evidence": []}},
     "impact": {{"score": 6.5, "reasoning": "评分理由", "evidence": []}},
     "practicality": {{"score": 7.0, "reasoning": "评分理由", "evidence": []}}
@@ -804,7 +928,8 @@ class AnalystAgent(Agent):
 }}
 ```
 
-注意：所有标记为"字符串"的字段必须是字符串类型，不要返回列表或对象。"""
+注意：所有标记为"字符串"的字段必须是字符串类型，不要返回列表或对象。
+证据引用请使用 `p.N` 格式标注页码（如 `"p.3, Section 3: 提出了新的注意力机制"`），便于前端跳转到原文位置。"""
 
     def _parse_analysis_response(
         self,
@@ -908,6 +1033,59 @@ class AnalystAgent(Agent):
             confidence += 0.05
 
         return min(0.95, confidence)
+
+    def _merge_tool_comparisons(
+        self,
+        existing: list[Any],
+        tool_calls: list[dict],
+    ) -> list[Any]:
+        """将工具调用中发现的相关论文合并到 compared_to 列表
+
+        Args:
+            existing: LLM 响应中已有的对比论文列表
+            tool_calls: 工具调用历史
+
+        Returns:
+            合并后的 compared_to 列表
+        """
+        merged = list(existing)
+        seen_titles = {
+            (item.get("title", "") if isinstance(item, dict) else str(item)).lower()
+            for item in merged
+        }
+
+        for call in tool_calls:
+            name = call.get("name", "")
+            result = call.get("result", "")
+
+            # 从搜索工具结果中提取论文
+            if name in ("search_papers_s2", "search_analyzed_papers", "assess_novelty"):
+                if isinstance(result, str):
+                    try:
+                        data = json.loads(result)
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                else:
+                    data = result
+
+                papers = []
+                if isinstance(data, list):
+                    papers = data
+                elif isinstance(data, dict):
+                    papers = data.get("papers", data.get("results", []))
+
+                for p in papers[:3]:  # 限制每次工具最多3篇
+                    if isinstance(p, dict):
+                        title = p.get("title", "")
+                        if title and title.lower() not in seen_titles:
+                            seen_titles.add(title.lower())
+                            merged.append({
+                                "title": title,
+                                "relation": f"via {name}",
+                                "source": "tool",
+                            })
+
+        return merged
 
     async def analyze_paper_v2(
         self,

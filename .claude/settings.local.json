@@ -154,7 +154,8 @@
       "Bash(D:\\\\Users\\\\ldjdi\\\\miniconda3\\\\envs\\\\paperagent\\\\python.exe:*)",
       "WebFetch(domain:medium.com)",
       "WebFetch(domain:www.breezedeus.com)",
-      "Bash(gh api:*)"
+      "Bash(gh api:*)",
+      "Bash(git -C /d/paperagent log --oneline)"
     ]
   }
 }

@@ -3,6 +3,7 @@
 Phase 2 重构：报告相关的 API 端点。
 """
 from typing import Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Query, HTTPException, BackgroundTasks
 from fastapi.responses import Response
@@ -105,7 +106,7 @@ async def api_download_report(report_id: str, format: str = "markdown"):
     return Response(
         content=content.encode("utf-8"),
         media_type=media_type,
-        headers={"Content-Disposition": f"attachment; filename={filename}"}
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
     )
 
 

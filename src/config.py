@@ -31,8 +31,8 @@ class CrawlerConfig(BaseSettings):
     arxiv_max_results: int = 100
     semantic_scholar_enabled: bool = True
     semantic_scholar_api_key: str = ""  # 可选，用于更高的速率限制
+    semantic_scholar_days_back: int = 7  # 回看天数
     huggingface_enabled: bool = True
-    papers_with_code_enabled: bool = True
     dblp_enabled: bool = True
     openreview_enabled: bool = True
     acl_anthology_enabled: bool = True

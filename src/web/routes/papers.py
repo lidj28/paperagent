@@ -142,7 +142,10 @@ async def api_analyze_paper(paper_id: str):
 async def api_task_status(task_id: str):
     """获取任务状态"""
     from src.web.app import running_tasks
-    
+
     if task_id in running_tasks:
         return running_tasks[task_id]
     return {"status": "not_found", "message": "任务不存在"}
+
+# 注意：论文用户状态 API (user-state, status) 在 subscriptions.py 的 papers_router 上
+# papers.py 的 router 未被 app.py 注册，不要在此添加新端点

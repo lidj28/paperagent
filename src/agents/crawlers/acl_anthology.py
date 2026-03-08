@@ -66,6 +66,10 @@ class ACLAnthologyAdapter(RobustAdapter):
     def display_name(self) -> str:
         return "ACL Anthology"
 
+    @property
+    def is_available(self) -> bool:
+        return False  # Disabled: HTML scraper is fragile, pdf_url construction unreliable
+
     async def fetch_latest(self, max_results: int = 100) -> list[Paper]:
         """
         获取最新 NLP 论文

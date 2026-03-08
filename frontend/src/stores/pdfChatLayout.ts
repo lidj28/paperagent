@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
 
-export type SidePanel = 'documents' | 'chat' | 'tools' | 'knowledge' | 'search' | 'prompts' | null
+export type SidePanel = 'documents' | 'chat' | 'tools' | 'knowledge' | 'search' | 'prompts' | 'analysis' | null
 export type PanelPosition = 'left' | 'right'
 
 export interface LayoutState {

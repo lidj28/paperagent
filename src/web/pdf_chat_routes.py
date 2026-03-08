@@ -65,6 +65,7 @@ class SessionDetail(BaseModel):
     created_at: str
     updated_at: Optional[str] = None
     last_message_at: Optional[str] = None
+    paper_id: Optional[str] = None
 
 
 class Message(BaseModel):
@@ -204,6 +205,11 @@ async def get_session(session_id: str):
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
 
+    # 获取 paper_id（从 DB 读取，PDFChatSession model 可能没有此字段）
+    db = get_database()
+    session_data = db.get_pdf_chat_session(session_id)
+    paper_id = (session_data or {}).get("paper_id")
+
     return {
         "success": True,
         "session": SessionDetail(
@@ -217,6 +223,7 @@ async def get_session(session_id: str):
             created_at=session.created_at.isoformat() if isinstance(session.created_at, datetime) else session.created_at,
             updated_at=session.updated_at.isoformat() if session.updated_at else None,
             last_message_at=session.last_message_at.isoformat() if session.last_message_at else None,
+            paper_id=paper_id,
         ),
     }
 
@@ -552,11 +559,14 @@ async def get_pdf_file(session_id: str):
     if not session.pdf_path or not os.path.exists(session.pdf_path):
         raise HTTPException(status_code=404, detail="PDF文件不存在")
 
+    from urllib.parse import quote
+
+    encoded_filename = quote(session.filename)
     return FileResponse(
         session.pdf_path,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f'inline; filename="{session.filename}"',
+            "Content-Disposition": f"inline; filename*=UTF-8''{encoded_filename}",
             "Cache-Control": "private, max-age=3600",
         }
     )
@@ -617,6 +627,96 @@ async def get_session_markdown(session_id: str):
     session_data = db.get_pdf_chat_session(session_id)
     markdown = (session_data or {}).get("markdown_text", "") or session.full_text or ""
     return {"success": True, "markdown": markdown}
+
+
+@router.get("/sessions/{session_id}/paper-analysis")
+async def get_session_paper_analysis(session_id: str):
+    """获取 PDF session 关联的论文分析数据
+
+    如果该 session 通过 import-to-pdf 导入，则返回关联论文的分析结果。
+    """
+    db = get_database()
+    session_data = db.get_pdf_chat_session(session_id)
+    if not session_data:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    paper_id = session_data.get("paper_id")
+    if not paper_id:
+        return {"has_analysis": False, "paper_id": None}
+
+    # 获取论文数据
+    from src.services.paper_service import get_paper_service
+    service = get_paper_service()
+    paper = service.get_paper(paper_id)
+    if not paper:
+        return {"has_analysis": False, "paper_id": paper_id}
+
+    # 解析 analysis JSON
+    analysis = paper.get("analysis")
+    if isinstance(analysis, str):
+        try:
+            analysis = json.loads(analysis)
+        except Exception:
+            analysis = {}
+
+    # 扁平化 analysis 字段，让前端 AnalysisPanel 直接读取
+    if analysis:
+        flat = dict(analysis)
+        # 评分：从 evaluation 子对象提取到顶层
+        ev = analysis.get("evaluation") or {}
+        for k in ("innovation_score", "rigor_score", "clarity_score",
+                   "impact_score", "practicality_score", "significance_score",
+                   "novelty_score", "methodology_score"):
+            if k not in flat and k in ev:
+                flat[k] = ev[k]
+
+        # summary / executive_summary
+        if "summary" not in flat and "executive_summary" not in flat:
+            flat["summary"] = (
+                analysis.get("one_sentence_summary")
+                or (analysis.get("detailed_analysis") or {}).get("core_contribution")
+                or ""
+            )
+
+        # key_findings
+        if "key_findings" not in flat:
+            da = analysis.get("detailed_analysis") or {}
+            insights = da.get("key_insights") or da.get("core_contribution") or ""
+            if insights:
+                flat["key_findings"] = insights
+
+        # methodology (string)
+        if isinstance(flat.get("methodology"), dict):
+            flat["methodology"] = flat["methodology"].get("summary", "")
+
+        # strengths / weaknesses from critical_analysis
+        ca = analysis.get("critical_analysis") or {}
+        if "strengths" not in flat and ca.get("strengths"):
+            s = ca["strengths"]
+            flat["strengths"] = "\n".join(f"• {x}" for x in s) if isinstance(s, list) else s
+        if "weaknesses" not in flat and ca.get("weaknesses"):
+            w = ca["weaknesses"]
+            flat["weaknesses"] = "\n".join(f"• {x}" for x in w) if isinstance(w, list) else w
+
+        analysis = flat
+
+    return {
+        "has_analysis": bool(analysis),
+        "paper_id": paper_id,
+        "title": paper.get("title", ""),
+        "score": paper.get("score", 0),
+        "recommendation": paper.get("recommendation", ""),
+        "is_analyzed": paper.get("is_analyzed", False),
+        "analysis": analysis or {},
+        "topics": paper.get("topics", ""),
+        "authors": paper.get("authors", ""),
+        "published_date": paper.get("published_date", ""),
+        "source": paper.get("source", ""),
+        "has_code": paper.get("has_code", False),
+        "code_url": paper.get("code_url", ""),
+        "citation_count": paper.get("citation_count", 0),
+        "url": paper.get("url", ""),
+    }
 
 
 # =============================================================================

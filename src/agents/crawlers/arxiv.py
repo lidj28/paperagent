@@ -1,13 +1,10 @@
 """arXiv 数据源适配器"""
 import asyncio
 from datetime import datetime
-from typing import Any
 import xml.etree.ElementTree as ET
 
-import aiohttp
-
+from src.agents.crawlers.base_adapter import RobustAdapter
 from src.models.paper import Paper, PaperSource
-from src.config import get_settings
 
 
 # arXiv API namespaces
@@ -16,17 +13,17 @@ ARXIV_NS = {
     "arxiv": "http://arxiv.org/schemas/atom",
 }
 
-class ArxivAdapter:
+class ArxivAdapter(RobustAdapter):
     """
     arXiv 数据源适配器 (v2.0)
 
-    实现 SourceAdapter 接口，用于统一 Crawler。
+    继承 RobustAdapter，获得重试、速率限制和连接池复用。
     """
 
-    BASE_URL = "http://export.arxiv.org/api/query"
+    BASE_URL = "https://export.arxiv.org/api/query"
 
     def __init__(self):
-        self.settings = get_settings()
+        super().__init__()
 
     @property
     def source_name(self) -> str:
@@ -36,14 +33,15 @@ class ArxivAdapter:
     def display_name(self) -> str:
         return "arXiv"
 
-    @property
-    def is_available(self) -> bool:
-        return True
+    async def fetch_latest(self, max_results: int = 100, categories: list[str] = None) -> list[Paper]:
+        """Fetch latest papers from arXiv
 
-    async def fetch_latest(self, max_results: int = 100) -> list[Paper]:
-        """Fetch latest papers from arXiv"""
-        categories = self.settings.crawler.arxiv_categories
-        cat_query = " OR ".join(f"cat:{cat}" for cat in categories)
+        Args:
+            max_results: 最大返回数
+            categories: arXiv 分类列表（如 ['cs.AI', 'cs.CL']），不传则使用全局配置
+        """
+        cats = categories or self.settings.crawler.arxiv_categories
+        cat_query = " OR ".join(f"cat:{cat}" for cat in cats)
 
         params = {
             "search_query": cat_query,
@@ -69,29 +67,12 @@ class ArxivAdapter:
 
         return await self._fetch(params)
 
-    async def _fetch(self, params: dict[str, Any]) -> list[Paper]:
-        """Fetch papers from arXiv API"""
-        papers = []
-
-        async with aiohttp.ClientSession() as session:
-            try:
-                async with session.get(
-                    self.BASE_URL,
-                    params=params,
-                    timeout=aiohttp.ClientTimeout(total=self.settings.crawler.request_timeout)
-                ) as response:
-                    if response.status != 200:
-                        return papers
-
-                    xml_content = await response.text()
-                    papers = self._parse_response(xml_content)
-
-            except asyncio.TimeoutError:
-                pass
-            except aiohttp.ClientError:
-                pass
-
-        return papers
+    async def _fetch(self, params: dict) -> list[Paper]:
+        """Fetch papers from arXiv API using RobustAdapter"""
+        xml_content = await self._request_text(self.BASE_URL, params)
+        if not xml_content:
+            return []
+        return self._parse_response(xml_content)
 
     def _parse_response(self, xml_content: str) -> list[Paper]:
         """Parse arXiv API XML response"""

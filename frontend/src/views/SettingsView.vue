@@ -5,17 +5,25 @@ import ProviderList from '@/components/settings/ProviderList.vue'
 import SearchSettings from '@/components/settings/SearchSettings.vue'
 import { useTheme } from '@/composables/useTheme'
 import { getSettings, saveSettings, type Settings } from '@/api/settings'
+import { getPipelineConfig, type PipelineStageConfig } from '@/api/paperFeed'
+import { getProviders } from '@/api/llmProviders'
+import type { Provider } from '@/types/provider'
 import api from '@/api/client'
 
 const { isDark, toggleTheme } = useTheme()
 
 // Active tab for settings sections
-const activeTab = ref<'providers' | 'search' | 'general'>('providers')
+const activeTab = ref<'providers' | 'pipeline' | 'search' | 'general'>('providers')
 
 const loading = ref(true)
 const error = ref<string | null>(null)
 const saving = ref(false)
 const saveMessage = ref<string | null>(null)
+
+// Pipeline config state (moved to /pipeline, kept for backward compat)
+const pipelineStages = ref<PipelineStageConfig[]>([])
+const pipelineLoading = ref(false)
+const providers = ref<Provider[]>([])
 
 // Health check state
 const healthStatus = ref<'unknown' | 'checking' | 'healthy' | 'error'>('unknown')
@@ -26,11 +34,7 @@ const DATA_SOURCES = [
   { key: 'arxiv', name: 'arXiv', icon: 'school', description: 'Open-access academic papers' },
   { key: 'semantic_scholar', name: 'Semantic Scholar', icon: 'hub', description: 'AI-powered research tool' },
   { key: 'huggingface', name: 'Hugging Face', icon: 'smart_toy', description: 'ML models & datasets' },
-  { key: 'papers_with_code', name: 'Papers With Code', icon: 'code', description: 'ML papers with code' },
-  { key: 'pubmed', name: 'PubMed', icon: 'medical_services', description: 'Biomedical literature' },
   { key: 'openreview', name: 'OpenReview', icon: 'rate_review', description: 'Open peer review' },
-  { key: 'dblp', name: 'DBLP', icon: 'computer', description: 'CS bibliography' },
-  { key: 'crossref', name: 'CrossRef', icon: 'link', description: 'DOI metadata' },
 ]
 
 const settings = ref<Settings>({
@@ -43,7 +47,7 @@ const settings = ref<Settings>({
 })
 
 // Backend URL (local storage)
-const backendUrl = ref(localStorage.getItem('backend_url') || 'http://localhost:8100')
+const backendUrl = ref(localStorage.getItem('backend_url') || 'http://localhost:8200')
 
 onMounted(async () => {
   try {
@@ -55,7 +59,27 @@ onMounted(async () => {
   } finally {
     loading.value = false
   }
+  // Load pipeline config and providers in parallel
+  loadPipelineConfig()
 })
+
+async function loadPipelineConfig() {
+  pipelineLoading.value = true
+  try {
+    const [pipelineData, providerData] = await Promise.all([
+      getPipelineConfig(),
+      getProviders(),
+    ])
+    pipelineStages.value = pipelineData.stages
+    providers.value = providerData.providers || []
+  } catch (err) {
+    console.error('Failed to load pipeline config:', err)
+  } finally {
+    pipelineLoading.value = false
+  }
+}
+
+// Pipeline functions removed — config moved to /pipeline page
 
 async function handleSave() {
   try {
@@ -147,6 +171,13 @@ async function exportData() {
         <span class="material-symbols-outlined">smart_toy</span>
         模型提供商
       </button>
+      <router-link
+        class="tab-btn"
+        to="/pipeline"
+      >
+        <span class="material-symbols-outlined">account_tree</span>
+        分析管线 →
+      </router-link>
       <button
         class="tab-btn"
         :class="{ active: activeTab === 'search' }"
@@ -174,6 +205,18 @@ async function exportData() {
         </h3>
         <p class="section-desc">配置 AI 模型提供商，支持 OpenAI、Anthropic、Gemini 等多种服务</p>
         <ProviderList />
+      </HudCard>
+    </div>
+
+    <!-- Tab Content: Analysis Pipeline (moved to /pipeline) -->
+    <div v-else-if="activeTab === 'pipeline'" class="tab-content">
+      <HudCard class="full-width" style="text-align: center; padding: 40px;">
+        <span class="material-symbols-outlined text-cyan" style="font-size: 48px;">account_tree</span>
+        <p>Pipeline configuration has moved to a dedicated page.</p>
+        <router-link to="/pipeline" class="btn-cyber" style="display: inline-flex; margin-top: 12px;">
+          <span class="material-symbols-outlined">open_in_new</span>
+          GO TO PIPELINE CONFIG
+        </router-link>
       </HudCard>
     </div>
 
@@ -387,7 +430,7 @@ async function exportData() {
             v-model="backendUrl"
             type="url"
             class="form-input"
-            placeholder="http://localhost:8100"
+            placeholder="http://localhost:8200"
           />
         </div>
 
@@ -800,5 +843,139 @@ async function exportData() {
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+/* Pipeline Stages */
+.pipeline-stages {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pipeline-stage-card {
+  padding: 16px 20px;
+  background: var(--bg-main);
+  border: var(--border-base);
+  border-left: 3px solid var(--c-primary);
+  transition: all 0.2s ease;
+}
+
+.pipeline-stage-card:hover {
+  border-color: var(--c-primary);
+}
+
+.pipeline-stage-card.disabled {
+  opacity: 0.5;
+  border-left-color: var(--c-text-muted);
+}
+
+.stage-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 12px;
+}
+
+.stage-info {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.stage-order {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--c-primary);
+  background: var(--c-primary-dim);
+  padding: 2px 8px;
+  border-radius: 2px;
+  min-width: 28px;
+  text-align: center;
+}
+
+.stage-name {
+  font-weight: 600;
+  font-size: 0.95rem;
+  margin-bottom: 2px;
+}
+
+.stage-desc {
+  font-size: 0.8rem;
+  color: var(--c-text-muted);
+}
+
+.stage-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.toggle-btn-sm {
+  padding: 4px 12px;
+  font-size: 0.7rem;
+  background: transparent;
+  border: 1px solid var(--c-text-muted);
+  color: var(--c-text-muted);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.toggle-btn-sm.active {
+  border-color: var(--c-primary);
+  color: var(--c-primary);
+  background: var(--c-primary-dim);
+}
+
+.stage-model-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.stage-label {
+  font-size: 0.75rem;
+  color: var(--c-text-muted);
+  white-space: nowrap;
+  min-width: 60px;
+}
+
+.stage-select {
+  flex: 1;
+  padding: 6px 10px;
+  font-size: 0.85rem;
+}
+
+.stage-meta {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.meta-tag {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.7rem;
+  color: var(--c-text-muted);
+  background: rgba(255, 255, 255, 0.03);
+  padding: 3px 8px;
+  border-radius: 2px;
+}
+
+.meta-tag.current-model {
+  color: var(--c-primary);
+}
+
+.empty-hint {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 30px;
+  gap: 8px;
+}
+
+.empty-hint .material-symbols-outlined {
+  font-size: 40px;
 }
 </style>

@@ -1,4 +1,5 @@
 """Database Service - SQLite数据库服务"""
+import re
 import sqlite3
 import logging
 from datetime import datetime
@@ -9,6 +10,16 @@ import json
 from src.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_title(title: str) -> str:
+    """标题归一化：小写 + 去标点 + 合并空格"""
+    if not title:
+        return ''
+    t = title.lower()
+    t = re.sub(r'[^\w\s]', '', t)  # 去标点
+    t = re.sub(r'\s+', ' ', t).strip()  # 合并空格
+    return t
 
 
 class DatabaseService:
@@ -409,6 +420,10 @@ class DatabaseService:
             if 'selections_json' not in columns:
                 cursor.execute("ALTER TABLE pdf_chat_messages ADD COLUMN selections_json TEXT")
 
+            # ==================== 迁移：PDF Chat Messages attachment_context ====================
+            if 'attachment_context' not in columns:
+                cursor.execute("ALTER TABLE pdf_chat_messages ADD COLUMN attachment_context TEXT")
+
             # ==================== 迁移：PDF Structure 列 + 表 ====================
             cursor.execute("PRAGMA table_info(pdf_chat_sessions)")
             session_cols = [col[1] for col in cursor.fetchall()]
@@ -418,6 +433,14 @@ class DatabaseService:
                 cursor.execute("ALTER TABLE pdf_chat_sessions ADD COLUMN structure_status TEXT DEFAULT 'pending'")
             if 'current_parse_method' not in session_cols:
                 cursor.execute("ALTER TABLE pdf_chat_sessions ADD COLUMN current_parse_method TEXT")
+            if 'paper_id' not in session_cols:
+                cursor.execute("ALTER TABLE pdf_chat_sessions ADD COLUMN paper_id TEXT")
+
+            # ── 迁移：paper_user_state 增加 reading_status 列 ──
+            cursor.execute("PRAGMA table_info(paper_user_state)")
+            pus_cols = [col[1] for col in cursor.fetchall()]
+            if 'reading_status' not in pus_cols:
+                cursor.execute("ALTER TABLE paper_user_state ADD COLUMN reading_status TEXT DEFAULT 'unread'")
 
             # ── 迁移：pdf_structure_elements 主键修复（v2） ──
             # 旧表主键是 id，不同 parse_method 解析同一区域会产生相同 id 导致主键冲突
@@ -847,7 +870,317 @@ class DatabaseService:
             if 'skill_id' not in asst_columns:
                 cursor.execute("ALTER TABLE assistants ADD COLUMN skill_id TEXT")
 
+            # ==================== 订阅管理表 ====================
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS subscriptions (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    keywords TEXT NOT NULL DEFAULT '[]',
+                    sources TEXT NOT NULL DEFAULT '[]',
+                    arxiv_categories TEXT DEFAULT '[]',
+                    crawl_frequency TEXT DEFAULT 'daily',
+                    max_results_per_source INTEGER DEFAULT 20,
+                    enabled INTEGER DEFAULT 1,
+                    last_crawl_at TEXT,
+                    total_papers_found INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_subscriptions_enabled ON subscriptions(enabled)")
+
+            # ==================== 调度器持久化表 ====================
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS scheduler_tasks (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    task_type TEXT NOT NULL,
+                    enabled INTEGER DEFAULT 1,
+                    cron TEXT,
+                    interval_hours INTEGER,
+                    params_json TEXT DEFAULT '{}',
+                    subscription_id TEXT,
+                    last_run_at TEXT,
+                    next_run_at TEXT,
+                    last_status TEXT,
+                    last_error TEXT,
+                    last_duration_ms INTEGER,
+                    run_count INTEGER DEFAULT 0,
+                    error_count INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_scheduler_tasks_enabled ON scheduler_tasks(enabled)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_scheduler_tasks_type ON scheduler_tasks(task_type)")
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS scheduler_logs (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    task_name TEXT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    status TEXT NOT NULL,
+                    duration_ms INTEGER,
+                    result_json TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_scheduler_logs_task ON scheduler_logs(task_id, created_at DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_scheduler_logs_status ON scheduler_logs(status)")
+
+            # ==================== 分析管线配置表 ====================
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS analysis_pipeline_config (
+                    stage_key TEXT PRIMARY KEY,
+                    stage_name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    stage_order INTEGER NOT NULL DEFAULT 0,
+                    provider_id TEXT,
+                    model_id TEXT,
+                    enabled INTEGER DEFAULT 1,
+                    max_tokens INTEGER DEFAULT 2000,
+                    temperature REAL DEFAULT 0.3,
+                    system_prompt TEXT,
+                    user_prompt_template TEXT,
+                    updated_at TEXT
+                )
+            """)
+
+            # 迁移: analysis_pipeline_config 增加 assistant_id 列
+            cursor.execute("PRAGMA table_info(analysis_pipeline_config)")
+            apc_cols = [col[1] for col in cursor.fetchall()]
+            if 'assistant_id' not in apc_cols:
+                cursor.execute("ALTER TABLE analysis_pipeline_config ADD COLUMN assistant_id TEXT")
+
+            # Seed: 如果 analysis_pipeline_config 为空，插入默认阶段
+            row_count = cursor.execute("SELECT COUNT(*) FROM analysis_pipeline_config").fetchone()[0]
+            if row_count == 0:
+                default_stages = [
+                    ("read", "阅读理解", "提取论文核心内容", 1, 3000,
+                     "You are a paper reading specialist. Extract key information accurately and provide a structured summary.",
+                     "Read and extract key information from this paper:\n\nTitle: {title}\nSource: {source}\nAbstract: {abstract}\n\nProvide:\n1. Research question and motivation\n2. Core methodology\n3. Key findings\n4. Main contributions\n\nRespond with JSON: {{\"summary\": \"...\", \"methodology\": \"...\", \"findings\": \"...\", \"contributions\": \"...\"}}"),
+                    ("analyze", "技术分析", "评估技术创新性和方法论", 2, 4000,
+                     "You are a senior research analyst. Provide thorough, evidence-based technical analysis with numerical scores.",
+                     "Analyze this paper in depth:\n\nTitle: {title}\nSource: {source}\nAbstract: {abstract}\n\nProvide:\n1. Technical innovation assessment\n2. Methodology strengths/weaknesses\n3. Rigor evaluation\n\nRespond with JSON: {{\"innovation\": \"...\", \"methodology_assessment\": \"...\", \"strengths\": [...], \"weaknesses\": [...], \"scores\": {{\"innovation\": <1-10>, \"rigor\": <1-10>, \"clarity\": <1-10>, \"impact\": <1-10>}}}}"),
+                    ("evaluate", "综合评分", "生成最终评分和推荐", 3, 1000,
+                     "You are an evaluation aggregator. Produce fair, calibrated scores. Respond ONLY with valid JSON.",
+                     "Generate final evaluation for this paper:\n\nTitle: {title}\nAbstract: {abstract}\n\nRespond with JSON:\n{{\"scores\": {{\"innovation\": <1-10>, \"rigor\": <1-10>, \"clarity\": <1-10>, \"impact\": <1-10>}}, \"final_score\": <1-10 weighted average>, \"summary\": \"<one sentence>\", \"recommendation\": \"must_read|recommended|optional|skip\"}}"),
+                ]
+                now = datetime.now().isoformat()
+                for stage_key, name, desc, order, max_tok, sys_prompt, user_prompt in default_stages:
+                    cursor.execute(
+                        """INSERT INTO analysis_pipeline_config
+                           (stage_key, stage_name, description, stage_order, enabled,
+                            max_tokens, temperature, system_prompt, user_prompt_template, updated_at)
+                           VALUES (?, ?, ?, ?, 1, ?, 0.3, ?, ?, ?)""",
+                        (stage_key, name, desc, order, max_tok, sys_prompt, user_prompt, now),
+                    )
+                logger.info("Seeded analysis_pipeline_config with 3 default stages")
+
+            # 分析执行日志表（透明性）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS analysis_stage_logs (
+                    id TEXT PRIMARY KEY,
+                    paper_id TEXT NOT NULL,
+                    stage_key TEXT NOT NULL,
+                    stage_name TEXT NOT NULL,
+                    provider_id TEXT,
+                    model_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    prompt_preview TEXT,
+                    response_preview TEXT,
+                    tokens_used INTEGER DEFAULT 0,
+                    duration_ms INTEGER DEFAULT 0,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (paper_id) REFERENCES papers(id)
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_analysis_stage_logs_paper ON analysis_stage_logs(paper_id, created_at DESC)")
+
+            # ==================== 论文交互与偏好学习表 ====================
+            # 用户交互记录（偏好学习数据源，事件溯源模式）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS paper_interactions (
+                    id TEXT PRIMARY KEY,
+                    paper_id TEXT NOT NULL,
+                    interaction_type TEXT NOT NULL,
+                    value TEXT,
+                    duration_seconds REAL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (paper_id) REFERENCES papers(id)
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_interactions_paper ON paper_interactions(paper_id, created_at DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_paper_interactions_type ON paper_interactions(interaction_type, created_at DESC)")
+
+            # 用户偏好画像（聚合计算结果）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS user_preference_profile (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL DEFAULT '{}',
+                    version INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+
+            # ==================== 管道运行追踪表 ====================
+            # 迁移: 如果旧表缺少 paper_id 列，删除重建
+            try:
+                cursor.execute("SELECT paper_id FROM pipeline_runs LIMIT 1")
+            except sqlite3.OperationalError:
+                cursor.execute("DROP TABLE IF EXISTS pipeline_stage_traces")
+                cursor.execute("DROP TABLE IF EXISTS pipeline_runs")
+
+            # 管道运行记录（一次完整分析）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS pipeline_runs (
+                    id TEXT PRIMARY KEY,
+                    paper_id TEXT NOT NULL,
+                    complexity TEXT NOT NULL DEFAULT 'standard',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    stages_completed INTEGER DEFAULT 0,
+                    stages_total INTEGER DEFAULT 0,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    total_tokens INTEGER DEFAULT 0,
+                    total_duration_ms INTEGER DEFAULT 0,
+                    error TEXT,
+                    result_json TEXT,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (paper_id) REFERENCES papers(id)
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pipeline_runs_paper ON pipeline_runs(paper_id, created_at DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pipeline_runs_status ON pipeline_runs(status)")
+
+            # 阶段执行追踪（每阶段详情，含工具调用）
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS pipeline_stage_traces (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    paper_id TEXT NOT NULL,
+                    stage_key TEXT NOT NULL,
+                    stage_name TEXT NOT NULL,
+                    agent_role TEXT,
+                    provider_id TEXT,
+                    model_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    input_summary TEXT,
+                    output_summary TEXT,
+                    tool_calls_json TEXT,
+                    tokens_used INTEGER DEFAULT 0,
+                    duration_ms INTEGER DEFAULT 0,
+                    confidence REAL,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (run_id) REFERENCES pipeline_runs(id),
+                    FOREIGN KEY (paper_id) REFERENCES papers(id)
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pipeline_stage_traces_run ON pipeline_stage_traces(run_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pipeline_stage_traces_paper ON pipeline_stage_traces(paper_id, created_at DESC)")
+
+            # ==================== SPECTER2 Embedding 缓存表 ====================
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS paper_embeddings (
+                    paper_id TEXT PRIMARY KEY,
+                    embedding BLOB NOT NULL,
+                    model_version TEXT DEFAULT 'specter2',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (paper_id) REFERENCES papers(id)
+                )
+            """)
+
+            # ==================== Agent Profiles 表 ====================
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS agent_profiles (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    icon TEXT DEFAULT 'science',
+                    complexity_level TEXT NOT NULL DEFAULT 'standard',
+                    is_default INTEGER DEFAULT 0,
+                    is_system INTEGER DEFAULT 0,
+                    model_config_json TEXT NOT NULL DEFAULT '{}',
+                    skill_ids_json TEXT NOT NULL DEFAULT '[]',
+                    mcp_server_ids_json TEXT NOT NULL DEFAULT '[]',
+                    knowledge_base_ids_json TEXT NOT NULL DEFAULT '[]',
+                    pipeline_params_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_agent_profiles_default ON agent_profiles(is_default)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_agent_profiles_complexity ON agent_profiles(complexity_level)")
+
+            # 迁移: scheduler_tasks 增加 profile_id 列
+            try:
+                cursor.execute("SELECT profile_id FROM scheduler_tasks LIMIT 1")
+            except sqlite3.OperationalError:
+                cursor.execute("ALTER TABLE scheduler_tasks ADD COLUMN profile_id TEXT")
+
+            # 迁移: pipeline_runs 增加 profile_id 列
+            try:
+                cursor.execute("SELECT profile_id FROM pipeline_runs LIMIT 1")
+            except sqlite3.OperationalError:
+                cursor.execute("ALTER TABLE pipeline_runs ADD COLUMN profile_id TEXT")
+
+            # ==================== 爬虫基础设施 Schema 迁移 ====================
+
+            # papers 表: 增加 venue, source_id, status, title_normalized
+            cursor.execute("PRAGMA table_info(papers)")
+            papers_cols = [col[1] for col in cursor.fetchall()]
+
+            if 'venue' not in papers_cols:
+                cursor.execute("ALTER TABLE papers ADD COLUMN venue TEXT DEFAULT ''")
+            if 'source_id' not in papers_cols:
+                cursor.execute("ALTER TABLE papers ADD COLUMN source_id TEXT DEFAULT ''")
+            if 'status' not in papers_cols:
+                cursor.execute("ALTER TABLE papers ADD COLUMN status TEXT DEFAULT 'discovered'")
+            if 'title_normalized' not in papers_cols:
+                cursor.execute("ALTER TABLE papers ADD COLUMN title_normalized TEXT DEFAULT ''")
+                # 回填已有记录
+                cursor.execute("SELECT id, title FROM papers")
+                for row in cursor.fetchall():
+                    norm = _normalize_title(row[1]) if row[1] else ''
+                    cursor.execute("UPDATE papers SET title_normalized = ? WHERE id = ?", (norm, row[0]))
+
+            # title_normalized 索引
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_papers_title_normalized
+                ON papers(title_normalized)
+            """)
+
+            # subscription_papers 关联表
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS subscription_papers (
+                    subscription_id TEXT NOT NULL,
+                    paper_id TEXT NOT NULL,
+                    crawled_at TEXT NOT NULL,
+                    PRIMARY KEY (subscription_id, paper_id),
+                    FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE CASCADE,
+                    FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
+                )
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_subscription_papers_sub
+                ON subscription_papers(subscription_id)
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_subscription_papers_paper
+                ON subscription_papers(paper_id)
+            """)
+
             conn.commit()
+
+            # 种子数据
+            self._seed_default_agent_profiles()
 
     def add_paper(self, paper_data: dict) -> bool:
         """添加论文"""
@@ -862,8 +1195,9 @@ class DatabaseService:
                         has_code, code_url, citation_count,
                         is_analyzed, analysis, analyzed_at,
                         full_text, pdf_local_path, pdf_downloaded,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        created_at, updated_at,
+                        venue, source_id, status, title_normalized
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     paper_data.get('id'),
                     paper_data.get('title'),
@@ -886,7 +1220,11 @@ class DatabaseService:
                     paper_data.get('pdf_local_path', ''),
                     1 if paper_data.get('pdf_downloaded', False) else 0,
                     paper_data.get('created_at', datetime.now().isoformat()),
-                    datetime.now().isoformat()
+                    datetime.now().isoformat(),
+                    paper_data.get('venue', ''),
+                    paper_data.get('source_id', ''),
+                    paper_data.get('status', 'discovered'),
+                    _normalize_title(paper_data.get('title', '')),
                 ))
 
                 conn.commit()
@@ -1004,7 +1342,9 @@ class DatabaseService:
 
     def get_papers(self, limit: int = 50, offset: int = 0,
                    filter_type: str = "all",
-                   only_unanalyzed: bool = False) -> list[dict]:
+                   only_unanalyzed: bool = False,
+                   search: str = "",
+                   sort: str = "date") -> list[dict]:
         """获取论文列表"""
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
@@ -1025,13 +1365,30 @@ class DatabaseService:
                 where_clauses.append("has_code = 1")
             elif filter_type == "analyzed":
                 where_clauses.append("is_analyzed = 1")
+            elif filter_type == "unanalyzed":
+                where_clauses.append("is_analyzed = 0")
+
+            # Text search across title and authors
+            if search and search.strip():
+                where_clauses.append("(title LIKE ? OR authors LIKE ?)")
+                term = f"%{search.strip()}%"
+                params.extend([term, term])
 
             where_sql = "WHERE " + " AND ".join(where_clauses) if where_clauses else ""
+
+            # Sort clause
+            order_sql = "ORDER BY created_at DESC"
+            if sort == "score_desc":
+                order_sql = "ORDER BY COALESCE(score, 0) DESC, created_at DESC"
+            elif sort == "score_asc":
+                order_sql = "ORDER BY COALESCE(score, 0) ASC, created_at DESC"
+            elif sort == "citations":
+                order_sql = "ORDER BY COALESCE(citation_count, 0) DESC, created_at DESC"
 
             query = f"""
                 SELECT * FROM papers
                 {where_sql}
-                ORDER BY created_at DESC
+                {order_sql}
                 LIMIT ? OFFSET ?
             """
 
@@ -1109,24 +1466,32 @@ class DatabaseService:
         """获取未分析的论文"""
         return self.get_papers(limit=limit, only_unanalyzed=True)
 
-    def get_paper_count(self, filter_type: str = "all") -> int:
+    def get_paper_count(self, filter_type: str = "all", search: str = "") -> int:
         """获取论文数量"""
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
 
-            if filter_type == "analyzed":
-                cursor.execute("SELECT COUNT(*) FROM papers WHERE is_analyzed = 1")
-            elif filter_type == "unanalyzed":
-                cursor.execute("SELECT COUNT(*) FROM papers WHERE is_analyzed = 0")
-            elif filter_type == "must_read":
-                cursor.execute("SELECT COUNT(*) FROM papers WHERE recommendation = 'must_read'")
-            elif filter_type == "recommended":
-                cursor.execute("SELECT COUNT(*) FROM papers WHERE recommendation IN ('must_read', 'recommended')")
-            elif filter_type == "has_code":
-                cursor.execute("SELECT COUNT(*) FROM papers WHERE has_code = 1")
-            else:
-                cursor.execute("SELECT COUNT(*) FROM papers")
+            where_clauses = []
+            params = []
 
+            if filter_type == "analyzed":
+                where_clauses.append("is_analyzed = 1")
+            elif filter_type == "unanalyzed":
+                where_clauses.append("is_analyzed = 0")
+            elif filter_type == "must_read":
+                where_clauses.append("recommendation = 'must_read'")
+            elif filter_type == "recommended":
+                where_clauses.append("recommendation IN ('must_read', 'recommended')")
+            elif filter_type == "has_code":
+                where_clauses.append("has_code = 1")
+
+            if search and search.strip():
+                where_clauses.append("(title LIKE ? OR authors LIKE ?)")
+                term = f"%{search.strip()}%"
+                params.extend([term, term])
+
+            where_sql = "WHERE " + " AND ".join(where_clauses) if where_clauses else ""
+            cursor.execute(f"SELECT COUNT(*) FROM papers {where_sql}", params)
             return cursor.fetchone()[0]
 
     def get_stats(self) -> dict:
@@ -1147,6 +1512,10 @@ class DatabaseService:
             cursor.execute("SELECT COUNT(*) FROM papers WHERE is_analyzed = 1")
             analyzed = cursor.fetchone()[0]
 
+            # 平均评分
+            cursor.execute("SELECT AVG(score) FROM papers WHERE score > 0")
+            avg_score = cursor.fetchone()[0] or 0.0
+
             # 热门主题
             cursor.execute("""
                 SELECT topics FROM papers WHERE topics IS NOT NULL AND topics != '[]'
@@ -1164,6 +1533,7 @@ class DatabaseService:
                 "today_papers": today_count,
                 "analyzed_papers": analyzed,
                 "unanalyzed_papers": total - analyzed,
+                "avg_score": round(avg_score, 2),
                 "trending_topics": [
                     {"name": name, "count": count}
                     for name, count in trending_topics
@@ -1459,8 +1829,8 @@ class DatabaseService:
                         id, title, filename, pdf_path, full_text,
                         page_count, text_length, indexed_chunks, index_path,
                         created_at, updated_at, last_message_at,
-                        markdown_text, structure_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        markdown_text, structure_status, paper_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     session_data['id'],
                     session_data['title'],
@@ -1476,6 +1846,7 @@ class DatabaseService:
                     None,
                     session_data.get('markdown_text', ''),
                     session_data.get('structure_status', 'pending'),
+                    session_data.get('paper_id'),
                 ))
                 conn.commit()
                 return True
@@ -1738,10 +2109,11 @@ class DatabaseService:
                 blocks = message_data.get('blocks', [])
                 selections = message_data.get('selections')
                 selections_json = json.dumps(selections, ensure_ascii=False) if selections else None
+                attachment_context = message_data.get('attachment_context')
                 cursor.execute("""
                     INSERT INTO pdf_chat_messages (
-                        id, session_id, thread_id, role, content, ref_chunks, blocks_json, selections_json, timestamp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        id, session_id, thread_id, role, content, ref_chunks, blocks_json, selections_json, attachment_context, timestamp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     message_data['id'],
                     message_data['session_id'],
@@ -1751,6 +2123,7 @@ class DatabaseService:
                     json.dumps(message_data.get('references', []), ensure_ascii=False),
                     json.dumps(blocks, ensure_ascii=False),
                     selections_json,
+                    attachment_context,
                     message_data.get('timestamp', datetime.now().isoformat())
                 ))
                 # 更新会话的 last_message_at
@@ -2397,8 +2770,8 @@ class DatabaseService:
                     cursor.execute(f"UPDATE paper_user_state SET {', '.join(sets)} WHERE paper_id = ?", params)
                 else:
                     cursor.execute("""
-                        INSERT INTO paper_user_state (paper_id, is_read, user_rating, is_favorited, tags_json, notes, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO paper_user_state (paper_id, is_read, user_rating, is_favorited, tags_json, notes, reading_status, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """, (
                         paper_id,
                         update_data.get('is_read', 0),
@@ -2406,6 +2779,7 @@ class DatabaseService:
                         update_data.get('is_favorited', 0),
                         json.dumps(update_data.get('tags', []), ensure_ascii=False),
                         update_data.get('notes'),
+                        update_data.get('reading_status', 'unread'),
                         datetime.now().isoformat()
                     ))
                 conn.commit()
@@ -2429,6 +2803,28 @@ class DatabaseService:
                 d['is_favorited'] = bool(d.get('is_favorited'))
                 return d
             return None
+
+    def get_paper_user_states_batch(self, paper_ids: list[str]) -> dict[str, dict]:
+        """批量获取多篇论文的用户状态，避免 N+1 查询"""
+        if not paper_ids:
+            return {}
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            placeholders = ','.join('?' for _ in paper_ids)
+            cursor.execute(
+                f"SELECT * FROM paper_user_state WHERE paper_id IN ({placeholders})",
+                paper_ids,
+            )
+            result = {}
+            for row in cursor.fetchall():
+                d = dict(row)
+                if d.get('tags_json'):
+                    d['tags'] = json.loads(d['tags_json'])
+                d['is_read'] = bool(d.get('is_read'))
+                d['is_favorited'] = bool(d.get('is_favorited'))
+                result[d['paper_id']] = d
+            return result
 
     # ==================== LLM Provider 相关方法 ====================
 
@@ -4076,6 +4472,866 @@ class DatabaseService:
                     pass
 
         return skill
+
+    # ==================== Subscription CRUD ====================
+
+    def add_subscription(self, data: dict) -> bool:
+        """添加订阅"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO subscriptions (
+                        id, name, description, keywords, sources,
+                        arxiv_categories, crawl_frequency, max_results_per_source,
+                        enabled, total_papers_found, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """, (
+                    data['id'],
+                    data['name'],
+                    data.get('description', ''),
+                    json.dumps(data.get('keywords', []), ensure_ascii=False),
+                    json.dumps(data.get('sources', []), ensure_ascii=False),
+                    json.dumps(data.get('arxiv_categories', []), ensure_ascii=False),
+                    data.get('crawl_frequency', 'daily'),
+                    data.get('max_results_per_source', 20),
+                    1 if data.get('enabled', True) else 0,
+                    data.get('created_at', datetime.now().isoformat()),
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"Error adding subscription: {e}")
+            return False
+
+    def get_subscription(self, sub_id: str) -> Optional[dict]:
+        """获取单个订阅"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM subscriptions WHERE id = ?", (sub_id,))
+            row = cursor.fetchone()
+            return self._row_to_subscription(dict(row)) if row else None
+
+    def get_subscriptions(self, enabled_only: bool = False) -> list[dict]:
+        """获取订阅列表"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            if enabled_only:
+                cursor.execute("SELECT * FROM subscriptions WHERE enabled = 1 ORDER BY created_at DESC")
+            else:
+                cursor.execute("SELECT * FROM subscriptions ORDER BY created_at DESC")
+            return [self._row_to_subscription(dict(row)) for row in cursor.fetchall()]
+
+    def update_subscription(self, sub_id: str, updates: dict) -> bool:
+        """更新订阅"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                set_clauses = []
+                params = []
+
+                field_map = {
+                    'name': 'name',
+                    'description': 'description',
+                    'crawl_frequency': 'crawl_frequency',
+                    'max_results_per_source': 'max_results_per_source',
+                    'last_crawl_at': 'last_crawl_at',
+                    'total_papers_found': 'total_papers_found',
+                }
+
+                for key, col in field_map.items():
+                    if key in updates:
+                        set_clauses.append(f"{col} = ?")
+                        params.append(updates[key])
+
+                # JSON fields
+                for key, col in [('keywords', 'keywords'), ('sources', 'sources'), ('arxiv_categories', 'arxiv_categories')]:
+                    if key in updates:
+                        set_clauses.append(f"{col} = ?")
+                        params.append(json.dumps(updates[key], ensure_ascii=False))
+
+                if 'enabled' in updates:
+                    set_clauses.append("enabled = ?")
+                    params.append(1 if updates['enabled'] else 0)
+
+                if not set_clauses:
+                    return False
+
+                set_clauses.append("updated_at = ?")
+                params.append(datetime.now().isoformat())
+                params.append(sub_id)
+
+                cursor.execute(
+                    f"UPDATE subscriptions SET {', '.join(set_clauses)} WHERE id = ?",
+                    params,
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error updating subscription: {e}")
+            return False
+
+    def delete_subscription(self, sub_id: str) -> bool:
+        """删除订阅"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM subscriptions WHERE id = ?", (sub_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error deleting subscription: {e}")
+            return False
+
+    def add_subscription_paper(self, sub_id: str, paper_id: str) -> bool:
+        """关联论文到订阅"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO subscription_papers (subscription_id, paper_id, crawled_at) VALUES (?, ?, ?)",
+                    (sub_id, paper_id, datetime.now().isoformat()),
+                )
+                conn.commit()
+                return True
+        except Exception:
+            return False
+
+    def get_subscription_paper_count(self, sub_id: str) -> int:
+        """获取订阅关联的论文数量"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM subscription_papers WHERE subscription_id = ?",
+                    (sub_id,),
+                ).fetchone()
+                return row[0] if row else 0
+        except Exception:
+            return 0
+
+    def find_paper_by_normalized_title(self, title: str, threshold: float = 0.85) -> Optional[dict]:
+        """通过归一化标题查找论文（快速精确匹配 + Jaccard 模糊匹配）"""
+        normalized = _normalize_title(title)
+        if not normalized or len(normalized) < 10:
+            return None
+
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+
+                # 精确匹配（使用索引，极快）
+                row = conn.execute(
+                    "SELECT * FROM papers WHERE title_normalized = ? LIMIT 1",
+                    (normalized,),
+                ).fetchone()
+                if row:
+                    return self._row_to_dict(row)
+
+                # 前缀 + Jaccard 模糊匹配（仅匹配前30字符，限50候选）
+                prefix = normalized[:30]
+                candidates = conn.execute(
+                    "SELECT * FROM papers WHERE title_normalized LIKE ? LIMIT 50",
+                    (f"{prefix}%",),
+                ).fetchall()
+
+                norm_words = set(normalized.split())
+                for cand in candidates:
+                    cand_norm = cand['title_normalized'] or ''
+                    cand_words = set(cand_norm.split())
+                    if not cand_words:
+                        continue
+                    intersection = norm_words & cand_words
+                    union = norm_words | cand_words
+                    jaccard = len(intersection) / len(union)
+                    if jaccard >= threshold:
+                        return self._row_to_dict(cand)
+
+        except Exception:
+            pass
+        return None
+
+    def _row_to_subscription(self, row: dict) -> dict:
+        """将数据库行转换为订阅字典（snake_case，与前端接口一致）"""
+        sub = {
+            'id': row['id'],
+            'name': row['name'],
+            'description': row.get('description', ''),
+            'crawl_frequency': row.get('crawl_frequency', 'daily'),
+            'max_results_per_source': row.get('max_results_per_source', 20),
+            'enabled': bool(row.get('enabled', 1)),
+            'last_crawl_at': row.get('last_crawl_at'),
+            'total_papers_found': row.get('total_papers_found', 0),
+            'created_at': row.get('created_at', ''),
+            'updated_at': row.get('updated_at'),
+        }
+        # Parse JSON fields
+        for json_col in [
+            'keywords',
+            'sources',
+            'arxiv_categories',
+        ]:
+            val = row.get(json_col, '[]')
+            try:
+                sub[json_col] = json.loads(val) if isinstance(val, str) else (val or [])
+            except (json.JSONDecodeError, TypeError):
+                sub[json_col] = []
+        return sub
+
+    # ==================== Scheduler Tasks CRUD ====================
+
+    def add_scheduler_task(self, data: dict) -> bool:
+        """添加调度器任务"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT OR IGNORE INTO scheduler_tasks (
+                        id, name, description, task_type, enabled,
+                        cron, interval_hours, params_json, subscription_id,
+                        run_count, error_count, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                """, (
+                    data['id'],
+                    data['name'],
+                    data.get('description', ''),
+                    data['task_type'],
+                    1 if data.get('enabled', True) else 0,
+                    data.get('cron'),
+                    data.get('interval_hours'),
+                    json.dumps(data.get('params', {}), ensure_ascii=False),
+                    data.get('subscription_id'),
+                    data.get('created_at', datetime.now().isoformat()),
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"Error adding scheduler task: {e}")
+            return False
+
+    def get_scheduler_task(self, task_id: str) -> Optional[dict]:
+        """获取单个调度器任务"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM scheduler_tasks WHERE id = ?", (task_id,))
+            row = cursor.fetchone()
+            return self._row_to_scheduler_task(dict(row)) if row else None
+
+    def get_scheduler_tasks(self) -> list[dict]:
+        """获取所有调度器任务"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM scheduler_tasks ORDER BY created_at")
+            return [self._row_to_scheduler_task(dict(row)) for row in cursor.fetchall()]
+
+    def update_scheduler_task(self, task_id: str, updates: dict) -> bool:
+        """更新调度器任务"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                set_clauses = []
+                params = []
+
+                simple_fields = [
+                    'name', 'description', 'task_type', 'cron', 'interval_hours',
+                    'subscription_id', 'last_run_at', 'next_run_at',
+                    'last_status', 'last_error', 'last_duration_ms',
+                    'run_count', 'error_count',
+                ]
+                for field in simple_fields:
+                    if field in updates:
+                        set_clauses.append(f"{field} = ?")
+                        params.append(updates[field])
+
+                if 'enabled' in updates:
+                    set_clauses.append("enabled = ?")
+                    params.append(1 if updates['enabled'] else 0)
+
+                if 'params' in updates:
+                    set_clauses.append("params_json = ?")
+                    params.append(json.dumps(updates['params'], ensure_ascii=False))
+
+                if not set_clauses:
+                    return False
+
+                set_clauses.append("updated_at = ?")
+                params.append(datetime.now().isoformat())
+                params.append(task_id)
+
+                cursor.execute(
+                    f"UPDATE scheduler_tasks SET {', '.join(set_clauses)} WHERE id = ?",
+                    params,
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error updating scheduler task: {e}")
+            return False
+
+    def delete_scheduler_task(self, task_id: str) -> bool:
+        """删除调度器任务"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM scheduler_tasks WHERE id = ?", (task_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error deleting scheduler task: {e}")
+            return False
+
+    def _row_to_scheduler_task(self, row: dict) -> dict:
+        """将数据库行转换为调度器任务字典"""
+        task = {
+            'id': row['id'],
+            'name': row['name'],
+            'description': row.get('description', ''),
+            'taskType': row.get('task_type', ''),
+            'enabled': bool(row.get('enabled', 1)),
+            'cron': row.get('cron'),
+            'intervalHours': row.get('interval_hours'),
+            'subscriptionId': row.get('subscription_id'),
+            'lastRunAt': row.get('last_run_at'),
+            'nextRunAt': row.get('next_run_at'),
+            'lastStatus': row.get('last_status'),
+            'lastError': row.get('last_error'),
+            'lastDurationMs': row.get('last_duration_ms'),
+            'runCount': row.get('run_count', 0),
+            'errorCount': row.get('error_count', 0),
+            'createdAt': row.get('created_at', ''),
+            'updatedAt': row.get('updated_at'),
+        }
+        # Parse params JSON
+        params_raw = row.get('params_json', '{}')
+        try:
+            task['params'] = json.loads(params_raw) if isinstance(params_raw, str) else (params_raw or {})
+        except (json.JSONDecodeError, TypeError):
+            task['params'] = {}
+        return task
+
+    # ==================== Scheduler Logs CRUD ====================
+
+    def add_scheduler_log(self, data: dict) -> bool:
+        """添加调度器执行日志"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO scheduler_logs (
+                        id, task_id, task_name, started_at, finished_at,
+                        status, duration_ms, result_json, error, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    data['id'],
+                    data['task_id'],
+                    data.get('task_name', ''),
+                    data['started_at'],
+                    data.get('finished_at'),
+                    data['status'],
+                    data.get('duration_ms'),
+                    json.dumps(data.get('result'), ensure_ascii=False) if data.get('result') else None,
+                    data.get('error'),
+                    data.get('created_at', datetime.now().isoformat()),
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"Error adding scheduler log: {e}")
+            return False
+
+    def update_scheduler_log(self, log_id: str, updates: dict) -> bool:
+        """更新调度器日志"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                set_clauses = []
+                params = []
+
+                for field in ['finished_at', 'status', 'duration_ms', 'error']:
+                    if field in updates:
+                        set_clauses.append(f"{field} = ?")
+                        params.append(updates[field])
+
+                if 'result' in updates:
+                    set_clauses.append("result_json = ?")
+                    params.append(json.dumps(updates['result'], ensure_ascii=False) if updates['result'] else None)
+
+                if not set_clauses:
+                    return False
+
+                params.append(log_id)
+                cursor.execute(
+                    f"UPDATE scheduler_logs SET {', '.join(set_clauses)} WHERE id = ?",
+                    params,
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error updating scheduler log: {e}")
+            return False
+
+    def get_scheduler_logs(self, task_id: str = None, status: str = None,
+                           limit: int = 50, offset: int = 0) -> list[dict]:
+        """获取调度器日志"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+
+            where_clauses = []
+            params = []
+            if task_id:
+                where_clauses.append("task_id = ?")
+                params.append(task_id)
+            if status:
+                where_clauses.append("status = ?")
+                params.append(status)
+
+            where_sql = "WHERE " + " AND ".join(where_clauses) if where_clauses else ""
+            params.extend([limit, offset])
+
+            cursor.execute(
+                f"SELECT * FROM scheduler_logs {where_sql} ORDER BY started_at DESC LIMIT ? OFFSET ?",
+                params,
+            )
+            rows = cursor.fetchall()
+            result = []
+            for row in rows:
+                d = dict(row)
+                log = {
+                    'id': d['id'],
+                    'taskId': d['task_id'],
+                    'taskName': d.get('task_name', ''),
+                    'startedAt': d['started_at'],
+                    'finishedAt': d.get('finished_at'),
+                    'status': d['status'],
+                    'durationMs': d.get('duration_ms'),
+                    'error': d.get('error'),
+                }
+                result_raw = d.get('result_json')
+                if result_raw:
+                    try:
+                        log['result'] = json.loads(result_raw)
+                    except (json.JSONDecodeError, TypeError):
+                        log['result'] = None
+                return_val = log
+                result.append(return_val)
+            return result
+
+    def get_scheduler_log_count(self, task_id: str = None) -> int:
+        """获取调度器日志总数"""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            if task_id:
+                cursor.execute("SELECT COUNT(*) FROM scheduler_logs WHERE task_id = ?", (task_id,))
+            else:
+                cursor.execute("SELECT COUNT(*) FROM scheduler_logs")
+            return cursor.fetchone()[0]
+
+    def cleanup_old_scheduler_logs(self, days: int = 30) -> int:
+        """清理旧的调度器日志"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "DELETE FROM scheduler_logs WHERE created_at < datetime('now', ?)",
+                    (f'-{days} days',),
+                )
+                conn.commit()
+                return cursor.rowcount
+        except Exception as e:
+            logger.error(f"Error cleaning scheduler logs: {e}")
+            return 0
+
+    # ==================== 分析管线配置 ====================
+
+    def get_analysis_pipeline_config(self) -> list[dict]:
+        """获取所有分析管线阶段配置"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM analysis_pipeline_config ORDER BY stage_order")
+            return [dict(row) for row in cursor.fetchall()]
+
+    def get_analysis_stage_config(self, stage_key: str) -> Optional[dict]:
+        """获取单个阶段配置"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM analysis_pipeline_config WHERE stage_key = ?", (stage_key,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def upsert_analysis_stage_config(self, stage_key: str, data: dict) -> bool:
+        """创建或更新阶段配置"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO analysis_pipeline_config
+                        (stage_key, stage_name, description, stage_order, provider_id, model_id,
+                         enabled, max_tokens, temperature, system_prompt, user_prompt_template, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(stage_key) DO UPDATE SET
+                        stage_name = COALESCE(excluded.stage_name, stage_name),
+                        description = COALESCE(excluded.description, description),
+                        stage_order = COALESCE(excluded.stage_order, stage_order),
+                        provider_id = excluded.provider_id,
+                        model_id = excluded.model_id,
+                        enabled = COALESCE(excluded.enabled, enabled),
+                        max_tokens = COALESCE(excluded.max_tokens, max_tokens),
+                        temperature = COALESCE(excluded.temperature, temperature),
+                        system_prompt = COALESCE(excluded.system_prompt, system_prompt),
+                        user_prompt_template = COALESCE(excluded.user_prompt_template, user_prompt_template),
+                        updated_at = excluded.updated_at
+                """, (
+                    stage_key,
+                    data.get('stage_name', stage_key),
+                    data.get('description', ''),
+                    data.get('stage_order', 0),
+                    data.get('provider_id'),
+                    data.get('model_id'),
+                    1 if data.get('enabled', True) else 0,
+                    data.get('max_tokens', 2000),
+                    data.get('temperature', 0.3),
+                    data.get('system_prompt'),
+                    data.get('user_prompt_template'),
+                    datetime.now().isoformat(),
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"Error upserting analysis stage config {stage_key}: {e}")
+            return False
+
+    def update_analysis_stage_model(self, stage_key: str, provider_id: Optional[str], model_id: Optional[str]) -> bool:
+        """仅更新阶段的 provider/model 配置"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    UPDATE analysis_pipeline_config
+                    SET provider_id = ?, model_id = ?, updated_at = ?
+                    WHERE stage_key = ?
+                """, (provider_id, model_id, datetime.now().isoformat(), stage_key))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error updating analysis stage model: {e}")
+            return False
+
+    # ==================== 分析阶段日志 ====================
+
+    def add_analysis_stage_log(self, log_data: dict) -> bool:
+        """添加分析阶段执行日志"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO analysis_stage_logs
+                        (id, paper_id, stage_key, stage_name, provider_id, model_id,
+                         status, prompt_preview, response_preview, tokens_used,
+                         duration_ms, error, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    log_data['id'],
+                    log_data['paper_id'],
+                    log_data['stage_key'],
+                    log_data['stage_name'],
+                    log_data.get('provider_id'),
+                    log_data.get('model_id'),
+                    log_data.get('status', 'pending'),
+                    log_data.get('prompt_preview'),
+                    log_data.get('response_preview'),
+                    log_data.get('tokens_used', 0),
+                    log_data.get('duration_ms', 0),
+                    log_data.get('error'),
+                    log_data.get('created_at', datetime.now().isoformat()),
+                ))
+                conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"Error adding analysis stage log: {e}")
+            return False
+
+    def get_analysis_stage_logs(self, paper_id: str) -> list[dict]:
+        """获取论文的分析阶段日志"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM analysis_stage_logs WHERE paper_id = ? ORDER BY created_at",
+                (paper_id,),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    # ==================== Agent Profiles ====================
+
+    def _seed_default_agent_profiles(self):
+        """种子默认 Agent Profile 数据"""
+        import uuid
+        defaults = [
+            {
+                "id": "profile_quick",
+                "name": "快速扫描",
+                "description": "快速分类 + 基础阅读，不启用 Critic / Reflexion，适合大批量初筛",
+                "icon": "bolt",
+                "complexity_level": "quick",
+                "is_default": 1,
+                "is_system": 1,
+                "model_config_json": "{}",
+                "skill_ids_json": "[]",
+                "mcp_server_ids_json": "[]",
+                "knowledge_base_ids_json": "[]",
+                "pipeline_params_json": json.dumps({
+                    "enable_triage": True,
+                    "enable_critic": False,
+                    "enable_reflexion": False,
+                    "enable_recommendation": False,
+                    "enable_quality_gates": False,
+                }),
+            },
+            {
+                "id": "profile_standard",
+                "name": "标准分析",
+                "description": "完整分析流程，平衡速度与深度，适合日常论文评估",
+                "icon": "science",
+                "complexity_level": "standard",
+                "is_default": 1,
+                "is_system": 1,
+                "model_config_json": "{}",
+                "skill_ids_json": "[]",
+                "mcp_server_ids_json": "[]",
+                "knowledge_base_ids_json": "[]",
+                "pipeline_params_json": json.dumps({
+                    "enable_triage": True,
+                    "enable_critic": True,
+                    "enable_reflexion": False,
+                    "enable_recommendation": True,
+                    "enable_quality_gates": True,
+                }),
+            },
+            {
+                "id": "profile_deep",
+                "name": "深度研究",
+                "description": "启用 Reflexion + Critic，深度分析方法论与实验设计",
+                "icon": "psychology",
+                "complexity_level": "deep",
+                "is_default": 1,
+                "is_system": 1,
+                "model_config_json": "{}",
+                "skill_ids_json": "[]",
+                "mcp_server_ids_json": "[]",
+                "knowledge_base_ids_json": "[]",
+                "pipeline_params_json": json.dumps({
+                    "enable_triage": True,
+                    "enable_critic": True,
+                    "enable_reflexion": True,
+                    "reflexion_max_rounds": 2,
+                    "enable_recommendation": True,
+                    "enable_quality_gates": True,
+                }),
+            },
+            {
+                "id": "profile_research",
+                "name": "科研级别",
+                "description": "全流程 + 所有工具 + 多轮 Reflexion，适合重要论文深度审阅",
+                "icon": "school",
+                "complexity_level": "research",
+                "is_default": 1,
+                "is_system": 1,
+                "model_config_json": "{}",
+                "skill_ids_json": "[]",
+                "mcp_server_ids_json": "[]",
+                "knowledge_base_ids_json": "[]",
+                "pipeline_params_json": json.dumps({
+                    "enable_triage": True,
+                    "enable_critic": True,
+                    "enable_reflexion": True,
+                    "reflexion_max_rounds": 3,
+                    "enable_recommendation": True,
+                    "enable_quality_gates": True,
+                }),
+            },
+        ]
+
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                now = datetime.now().isoformat()
+                for p in defaults:
+                    cursor.execute("SELECT id FROM agent_profiles WHERE id = ?", (p["id"],))
+                    if cursor.fetchone() is None:
+                        cursor.execute("""
+                            INSERT INTO agent_profiles
+                            (id, name, description, icon, complexity_level, is_default, is_system,
+                             model_config_json, skill_ids_json, mcp_server_ids_json,
+                             knowledge_base_ids_json, pipeline_params_json, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            p["id"], p["name"], p["description"], p["icon"],
+                            p["complexity_level"], p["is_default"], p["is_system"],
+                            p["model_config_json"], p["skill_ids_json"],
+                            p["mcp_server_ids_json"], p["knowledge_base_ids_json"],
+                            p["pipeline_params_json"], now,
+                        ))
+                conn.commit()
+        except Exception as e:
+            logger.error(f"Error seeding agent profiles: {e}")
+
+    def _profile_row_to_dict(self, row: sqlite3.Row) -> dict:
+        """将 agent_profiles 行转换为字典，解析 JSON 字段"""
+        d = dict(row)
+        d["model_config"] = json.loads(d.pop("model_config_json", "{}"))
+        d["skill_ids"] = json.loads(d.pop("skill_ids_json", "[]"))
+        d["mcp_server_ids"] = json.loads(d.pop("mcp_server_ids_json", "[]"))
+        d["knowledge_base_ids"] = json.loads(d.pop("knowledge_base_ids_json", "[]"))
+        d["pipeline_params"] = json.loads(d.pop("pipeline_params_json", "{}"))
+        d["is_default"] = bool(d.get("is_default"))
+        d["is_system"] = bool(d.get("is_system"))
+        return d
+
+    def get_agent_profiles(self) -> list[dict]:
+        """获取所有 Agent Profile"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM agent_profiles ORDER BY is_system DESC, created_at ASC")
+            return [self._profile_row_to_dict(row) for row in cursor.fetchall()]
+
+    def get_agent_profile(self, profile_id: str) -> Optional[dict]:
+        """获取单个 Agent Profile"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM agent_profiles WHERE id = ?", (profile_id,))
+            row = cursor.fetchone()
+            if row:
+                return self._profile_row_to_dict(row)
+            return None
+
+    def add_agent_profile(self, data: dict) -> Optional[dict]:
+        """创建新 Agent Profile"""
+        import uuid
+        try:
+            profile_id = data.get("id") or f"profile_{uuid.uuid4().hex[:12]}"
+            now = datetime.now().isoformat()
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO agent_profiles
+                    (id, name, description, icon, complexity_level, is_default, is_system,
+                     model_config_json, skill_ids_json, mcp_server_ids_json,
+                     knowledge_base_ids_json, pipeline_params_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    profile_id,
+                    data.get("name", "New Profile"),
+                    data.get("description", ""),
+                    data.get("icon", "science"),
+                    data.get("complexity_level", "standard"),
+                    0,  # is_default
+                    0,  # is_system
+                    json.dumps(data.get("model_config", {}), ensure_ascii=False),
+                    json.dumps(data.get("skill_ids", []), ensure_ascii=False),
+                    json.dumps(data.get("mcp_server_ids", []), ensure_ascii=False),
+                    json.dumps(data.get("knowledge_base_ids", []), ensure_ascii=False),
+                    json.dumps(data.get("pipeline_params", {}), ensure_ascii=False),
+                    now, now,
+                ))
+                conn.commit()
+            return self.get_agent_profile(profile_id)
+        except Exception as e:
+            logger.error(f"Error adding agent profile: {e}")
+            return None
+
+    def update_agent_profile(self, profile_id: str, updates: dict) -> Optional[dict]:
+        """更新 Agent Profile（系统 Profile 也允许更新配置，但不允许删除）"""
+        try:
+            existing = self.get_agent_profile(profile_id)
+            if not existing:
+                return None
+
+            now = datetime.now().isoformat()
+            set_clauses = ["updated_at = ?"]
+            params = [now]
+
+            field_map = {
+                "name": "name",
+                "description": "description",
+                "icon": "icon",
+                "complexity_level": "complexity_level",
+            }
+            json_field_map = {
+                "model_config": "model_config_json",
+                "skill_ids": "skill_ids_json",
+                "mcp_server_ids": "mcp_server_ids_json",
+                "knowledge_base_ids": "knowledge_base_ids_json",
+                "pipeline_params": "pipeline_params_json",
+            }
+
+            for key, col in field_map.items():
+                if key in updates:
+                    set_clauses.append(f"{col} = ?")
+                    params.append(updates[key])
+
+            for key, col in json_field_map.items():
+                if key in updates:
+                    set_clauses.append(f"{col} = ?")
+                    params.append(json.dumps(updates[key], ensure_ascii=False))
+
+            params.append(profile_id)
+
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"UPDATE agent_profiles SET {', '.join(set_clauses)} WHERE id = ?",
+                    params,
+                )
+                conn.commit()
+
+            return self.get_agent_profile(profile_id)
+        except Exception as e:
+            logger.error(f"Error updating agent profile: {e}")
+            return None
+
+    def delete_agent_profile(self, profile_id: str) -> bool:
+        """删除 Agent Profile（系统 Profile 不可删除）"""
+        try:
+            existing = self.get_agent_profile(profile_id)
+            if not existing:
+                return False
+            if existing.get("is_system"):
+                return False
+
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM agent_profiles WHERE id = ? AND is_system = 0", (profile_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error deleting agent profile: {e}")
+            return False
+
+    def duplicate_agent_profile(self, profile_id: str, new_name: str) -> Optional[dict]:
+        """复制 Agent Profile"""
+        existing = self.get_agent_profile(profile_id)
+        if not existing:
+            return None
+
+        new_data = {
+            "name": new_name,
+            "description": existing.get("description", ""),
+            "icon": existing.get("icon", "science"),
+            "complexity_level": existing.get("complexity_level", "standard"),
+            "model_config": existing.get("model_config", {}),
+            "skill_ids": existing.get("skill_ids", []),
+            "mcp_server_ids": existing.get("mcp_server_ids", []),
+            "knowledge_base_ids": existing.get("knowledge_base_ids", []),
+            "pipeline_params": existing.get("pipeline_params", {}),
+        }
+        return self.add_agent_profile(new_data)
 
 
 # 全局数据库实例

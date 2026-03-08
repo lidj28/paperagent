@@ -114,11 +114,25 @@ class OpenAIChatAdapter(LLMAdapter):
             )
         return self._http_client
 
+    def _needs_developer_role(self, model: str) -> bool:
+        """检查模型是否需要 developer 角色替代 system（OpenAI 新模型要求）"""
+        m = (model or "").lower()
+        # GPT-5.x, o1, o3, o4 系列以及其他新模型使用 developer 角色
+        if any(m.startswith(p) for p in ("gpt-5", "o1", "o3", "o4", "chatgpt-4o")):
+            return True
+        return False
+
     def _convert_messages(self, messages: list[Message]) -> list[dict]:
         """转换消息格式为 OpenAI API 格式"""
+        model = self.default_model or ""
+        use_developer = self._needs_developer_role(model)
+
         result = []
         for msg in messages:
             role = msg.role.value
+            # GPT-5.x / o-series 等新模型要求 developer 角色替代 system
+            if role == "system" and use_developer:
+                role = "developer"
 
             # 简单文本消息
             if isinstance(msg.content, str):
@@ -135,6 +149,13 @@ class OpenAIChatAdapter(LLMAdapter):
                     content_parts.append({
                         "type": "image_url",
                         "image_url": {"url": c.image_url}
+                    })
+                elif c.type == "file" and c.file_data:
+                    # PDF / 文件 → Chat Completions 用 image_url + data URI
+                    data_uri = f"data:{c.mime_type or 'application/pdf'};base64,{c.file_data}"
+                    content_parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": data_uri},
                     })
                 elif c.type == "tool_use":
                     try:
@@ -237,6 +258,71 @@ class OpenAIChatAdapter(LLMAdapter):
                     text_parts.append(part.get("text", "") or "")
 
         return "".join(text_parts), "".join(reasoning_parts)
+
+    async def _process_stream_response(self, response: httpx.Response) -> AsyncIterator[StreamChunk]:
+        """处理流式响应的通用逻辑"""
+        collected_tool_calls: dict[int, dict] = {}
+
+        async for line in response.aiter_lines():
+            if not line or not line.startswith("data: "):
+                continue
+
+            data_str = line[6:]
+            if data_str == "[DONE]":
+                break
+
+            try:
+                data = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+
+            choice = data.get("choices", [{}])[0] if data.get("choices") else {}
+            delta = choice.get("delta", {})
+            finish_reason = choice.get("finish_reason")
+
+            if delta.get("tool_calls"):
+                for tc in delta["tool_calls"]:
+                    idx = tc.get("index", 0)
+                    if idx not in collected_tool_calls:
+                        collected_tool_calls[idx] = {
+                            "id": tc.get("id", ""),
+                            "function": {
+                                "name": tc.get("function", {}).get("name", ""),
+                                "arguments": ""
+                            }
+                        }
+                    if tc.get("function", {}).get("arguments"):
+                        collected_tool_calls[idx]["function"]["arguments"] += tc["function"]["arguments"]
+
+            text, reasoning_from_parts = self._extract_text_and_reasoning(delta.get("content", ""))
+            thinking = (
+                delta.get("reasoning_content", "")
+                or delta.get("reasoning", "")
+                or reasoning_from_parts
+                or ""
+            )
+
+            usage = None
+            if data.get("usage"):
+                usage_data = data["usage"]
+                usage = UsageInfo(
+                    input_tokens=usage_data.get("prompt_tokens", 0),
+                    output_tokens=usage_data.get("completion_tokens", 0),
+                    total_tokens=usage_data.get("total_tokens", 0),
+                )
+
+            tool_calls = None
+            if finish_reason and collected_tool_calls:
+                tool_calls = self._parse_tool_calls(list(collected_tool_calls.values()))
+
+            yield StreamChunk(
+                text=text,
+                thinking=thinking,
+                is_final=finish_reason is not None,
+                usage=usage,
+                tool_calls=tool_calls,
+                finish_reason=finish_reason,
+            )
 
     def _handle_error_response(self, response: httpx.Response) -> None:
         """处理错误响应"""
@@ -372,6 +458,61 @@ class OpenAIChatAdapter(LLMAdapter):
 
         try:
             response = await client.post("/chat/completions", json=payload)
+
+            # 处理 301/302/307/308 重定向 — 保留 POST 方法并更新 base_url
+            if response.status_code in (301, 302, 307, 308):
+                redirect_url = response.headers.get("location")
+                if redirect_url:
+                    logger.info(f"[OpenAI Chat] Redirect ({response.status_code}) -> {redirect_url}")
+                    # 从完整 redirect URL 提取新的 base_url
+                    # e.g. https://new-host.com/v1/chat/completions -> https://new-host.com/v1
+                    new_base = redirect_url.rsplit("/chat/completions", 1)[0]
+                    if new_base and new_base != self.base_url:
+                        logger.info(f"[OpenAI Chat] Updating base_url: {self.base_url} -> {new_base}")
+                        self.base_url = new_base
+                        # 重建 client
+                        if self._http_client:
+                            await self._http_client.aclose()
+                            self._http_client = None
+                        client = self._get_http_client()
+                    else:
+                        # 无法提取 base，直接用完整 URL 重试
+                        redirect_client = httpx.AsyncClient(
+                            headers=dict(client.headers), timeout=self._timeout)
+                        try:
+                            response = await redirect_client.post(redirect_url, json=payload)
+                        finally:
+                            await redirect_client.aclose()
+                        # 跳过下面的 re-POST
+                        if response.status_code != 200:
+                            self._handle_error_response(response)
+                        data = response.json()
+                        choice = data.get("choices", [{}])[0]
+                        message = choice.get("message", {})
+                        usage_data = data.get("usage", {})
+                        tool_calls = []
+                        if message.get("tool_calls"):
+                            tool_calls = self._parse_tool_calls(message["tool_calls"])
+                        text, reasoning_from_parts = self._extract_text_and_reasoning(message.get("content", ""))
+                        reasoning = (
+                            message.get("reasoning_content", "")
+                            or message.get("reasoning", "")
+                            or reasoning_from_parts or ""
+                        )
+                        return CompletionResponse(
+                            text=text,
+                            usage=UsageInfo(
+                                input_tokens=usage_data.get("prompt_tokens", 0),
+                                output_tokens=usage_data.get("completion_tokens", 0),
+                                total_tokens=usage_data.get("total_tokens", 0)),
+                            tool_calls=tool_calls,
+                            finish_reason=choice.get("finish_reason", "stop"),
+                            model=data.get("model", model),
+                            thinking_content=reasoning,
+                            raw_response=data)
+                    # 用新 client 重发请求
+                    response = await client.post("/chat/completions", json=payload)
+
             if response.status_code != 200:
                 self._handle_error_response(response)
 
@@ -469,78 +610,42 @@ class OpenAIChatAdapter(LLMAdapter):
                     pool=5.0
                 )
             ) as response:
-                if response.status_code != 200:
-                    await response.aread()
-                    self._handle_error_response(response)
+                # 如果遇到重定向，更新 base_url 并重试
+                if response.status_code in (301, 302, 307, 308):
+                    redirect_url = response.headers.get("location", "")
+                    new_base = redirect_url.rsplit("/chat/completions", 1)[0]
+                    if new_base and new_base != self.base_url:
+                        logger.info(f"[OpenAI Chat Stream] Redirect -> updating base_url to {new_base}")
+                        self.base_url = new_base
+                        if self._http_client:
+                            await self._http_client.aclose()
+                            self._http_client = None
 
-                collected_tool_calls: dict[int, dict] = {}
-
-                async for line in response.aiter_lines():
-                    if not line or not line.startswith("data: "):
-                        continue
-
-                    data_str = line[6:]  # 移除 "data: " 前缀
-                    if data_str == "[DONE]":
-                        break
-
-                    try:
-                        data = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-
-                    choice = data.get("choices", [{}])[0] if data.get("choices") else {}
-                    delta = choice.get("delta", {})
-                    finish_reason = choice.get("finish_reason")
-
-                    # 处理工具调用增量
-                    if delta.get("tool_calls"):
-                        for tc in delta["tool_calls"]:
-                            idx = tc.get("index", 0)
-                            if idx not in collected_tool_calls:
-                                collected_tool_calls[idx] = {
-                                    "id": tc.get("id", ""),
-                                    "function": {
-                                        "name": tc.get("function", {}).get("name", ""),
-                                        "arguments": ""
-                                    }
-                                }
-                            if tc.get("function", {}).get("arguments"):
-                                collected_tool_calls[idx]["function"]["arguments"] += tc["function"]["arguments"]
-
-                    # Extract text + reasoning from OpenAI-compatible deltas
-                    text, reasoning_from_parts = self._extract_text_and_reasoning(delta.get("content", ""))
-
-                    # Reasoning/thinking content (o1/o3/DeepSeek-R1 etc.)
-                    thinking = (
-                        delta.get("reasoning_content", "")
-                        or delta.get("reasoning", "")
-                        or reasoning_from_parts
-                        or ""
-                    )
-
-                    # 使用信息（最后一个块）
-                    usage = None
-                    if data.get("usage"):
-                        usage_data = data["usage"]
-                        usage = UsageInfo(
-                            input_tokens=usage_data.get("prompt_tokens", 0),
-                            output_tokens=usage_data.get("completion_tokens", 0),
-                            total_tokens=usage_data.get("total_tokens", 0),
+                if response.status_code in (301, 302, 307, 308):
+                    # 用更新后的 client 重试 stream
+                    client = self._get_http_client()
+                    async with client.stream(
+                        "POST",
+                        "/chat/completions",
+                        json=payload,
+                        timeout=httpx.Timeout(
+                            connect=CONNECT_TIMEOUT,
+                            read=STREAM_TIMEOUT,
+                            write=30.0,
+                            pool=5.0
                         )
-
-                    # 解析完成的工具调用
-                    tool_calls = None
-                    if finish_reason and collected_tool_calls:
-                        tool_calls = self._parse_tool_calls(list(collected_tool_calls.values()))
-
-                    yield StreamChunk(
-                        text=text,
-                        thinking=thinking,
-                        is_final=finish_reason is not None,
-                        usage=usage,
-                        tool_calls=tool_calls,
-                        finish_reason=finish_reason,
-                    )
+                    ) as response:
+                        if response.status_code != 200:
+                            await response.aread()
+                            self._handle_error_response(response)
+                        async for chunk in self._process_stream_response(response):
+                            yield chunk
+                else:
+                    if response.status_code != 200:
+                        await response.aread()
+                        self._handle_error_response(response)
+                    async for chunk in self._process_stream_response(response):
+                        yield chunk
 
         except httpx.ConnectError as e:
             raise ConnectionError(

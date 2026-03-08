@@ -4,23 +4,17 @@ import type { RouteRecordRaw } from 'vue-router'
 const routes: RouteRecordRaw[] = [
   {
     path: '/',
-    name: 'dashboard',
-    component: () => import('@/views/DashboardView.vue'),
+    redirect: '/papers',
   },
   {
-    path: '/library',
-    name: 'library',
-    component: () => import('@/views/LibraryView.vue'),
+    path: '/papers',
+    name: 'papers',
+    component: () => import('@/views/PaperWorkspaceView.vue'),
   },
   {
-    path: '/reader/:paperId',
-    name: 'reader',
-    component: () => import('@/views/ReaderView.vue'),
-  },
-  {
-    path: '/analysis/:paperId',
-    name: 'analysis',
-    component: () => import('@/views/AnalysisView.vue'),
+    path: '/papers/:paperId',
+    name: 'paperAnalysis',
+    component: () => import('@/views/PaperAnalysisView.vue'),
   },
   {
     path: '/pdf-reader',
@@ -58,11 +52,6 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/KnowledgeView.vue'),
   },
   {
-    path: '/scheduler',
-    name: 'scheduler',
-    component: () => import('@/views/SchedulerView.vue'),
-  },
-  {
     path: '/settings',
     name: 'settings',
     component: () => import('@/views/SettingsView.vue'),
@@ -72,6 +61,13 @@ const routes: RouteRecordRaw[] = [
     name: 'testRendering',
     component: () => import('@/views/TestRendering.vue'),
   },
+  // Legacy redirects
+  { path: '/library', redirect: '/papers' },
+  { path: '/pipeline', redirect: '/papers?tab=profiles' },
+  { path: '/scheduler', redirect: '/papers?tab=scheduler' },
+  { path: '/analysis/:paperId', redirect: to => ({ name: 'paperAnalysis', params: { paperId: to.params.paperId } }) },
+  // 404 catch-all
+  { path: '/:pathMatch(.*)*', redirect: '/papers' },
 ]
 
 const router = createRouter({

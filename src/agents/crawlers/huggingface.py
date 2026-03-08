@@ -1,24 +1,21 @@
 """HuggingFace Daily Papers 数据源适配器"""
-import asyncio
 import re
 from datetime import datetime
 from typing import Any
 
-import aiohttp
-
+from src.agents.crawlers.base_adapter import RobustAdapter
 from src.models.paper import Paper, PaperSource
-from src.config import get_settings
 
 
 # arXiv ID 格式正则表达式 (新格式: 2401.12345, 旧格式: cs/0501001)
 ARXIV_ID_PATTERN = re.compile(r'^(\d{4}\.\d{4,5}(v\d+)?|[a-z-]+/\d{7})$', re.IGNORECASE)
 
 
-class HuggingFaceAdapter:
+class HuggingFaceAdapter(RobustAdapter):
     """
     HuggingFace Daily Papers 数据源适配器 (v2.0)
 
-    实现 SourceAdapter 接口，用于统一 Crawler。
+    继承 RobustAdapter，获得重试、速率限制和连接池复用。
 
     注意: HuggingFace API 在部分网络环境下可能无法访问。
     如遇连接问题，可通过 enable 参数禁用。
@@ -27,7 +24,7 @@ class HuggingFaceAdapter:
     BASE_URL = "https://huggingface.co/api"
 
     def __init__(self, enable: bool = True):
-        self.settings = get_settings()
+        super().__init__()
         self._enabled = enable
 
     @property
@@ -44,24 +41,15 @@ class HuggingFaceAdapter:
 
     async def fetch_latest(self, max_results: int = 100) -> list[Paper]:
         """Fetch latest papers from HuggingFace Daily Papers"""
+        data = await self._request_json(f"{self.BASE_URL}/daily_papers")
+        if not data:
+            return []
+
         papers = []
-
-        async with aiohttp.ClientSession() as session:
-            try:
-                async with session.get(
-                    f"{self.BASE_URL}/daily_papers",
-                    timeout=aiohttp.ClientTimeout(total=self.settings.crawler.request_timeout)
-                ) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        for item in data[:max_results]:
-                            paper = self._parse_paper(item)
-                            if paper:
-                                papers.append(paper)
-
-            except Exception:
-                pass
-
+        for item in data[:max_results]:
+            paper = self._parse_paper(item)
+            if paper:
+                papers.append(paper)
         return papers
 
     async def search(self, query: str, max_results: int = 50) -> list[Paper]:

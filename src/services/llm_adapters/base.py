@@ -42,9 +42,14 @@ class MessageRole(str, Enum):
 @dataclass
 class MessageContent:
     """消息内容块"""
-    type: str = "text"  # text, image_url, tool_use, tool_result
+    type: str = "text"  # text, image_url, file, tool_use, tool_result
     text: Optional[str] = None
     image_url: Optional[str] = None  # data:image/png;base64,... 或 URL
+    # file 类型（PDF 等文件附件）
+    file_data: Optional[str] = None   # base64 编码数据
+    file_name: Optional[str] = None   # 文件名
+    mime_type: Optional[str] = None   # MIME 类型 (application/pdf 等)
+    # tool 相关
     tool_call_id: Optional[str] = None
     tool_name: Optional[str] = None
     tool_input: Optional[dict] = None

@@ -120,49 +120,57 @@ class PDFSpecialist(Agent):
 
     def extract_text_from_pdf(self, pdf_path: Path) -> dict[str, Any]:
         """
-        使用PyMuPDF本地提取PDF文本（无需LLM调用）
+        本地提取PDF文本（无需LLM调用）
+
+        优先使用 PyMuPDF，不可用时回退到 pdfplumber。
 
         Returns:
             dict with keys: text, page_count, success, error
         """
+        # 尝试 PyMuPDF
         try:
-            import fitz  # PyMuPDF
-        except ImportError:
-            return {
-                "success": False,
-                "error": "PyMuPDF not installed. Run: pip install pymupdf",
-                "text": "",
-                "page_count": 0
-            }
-
-        try:
+            import fitz
             doc = fitz.open(pdf_path)
             page_count = len(doc)
-
-            # 提取所有页面的文本
             full_text = []
             for page_num, page in enumerate(doc):
                 text = page.get_text()
                 if text.strip():
                     full_text.append(f"--- Page {page_num + 1} ---\n{text}")
-
             doc.close()
-
             extracted_text = "\n\n".join(full_text)
-
             return {
                 "success": True,
                 "text": extracted_text,
                 "page_count": page_count,
                 "char_count": len(extracted_text),
             }
+        except Exception:
+            pass
 
+        # 回退到 pdfplumber
+        try:
+            import pdfplumber
+            with pdfplumber.open(pdf_path) as pdf:
+                page_count = len(pdf.pages)
+                full_text = []
+                for page_num, page in enumerate(pdf.pages):
+                    text = page.extract_text() or ""
+                    if text.strip():
+                        full_text.append(f"--- Page {page_num + 1} ---\n{text}")
+                extracted_text = "\n\n".join(full_text)
+                return {
+                    "success": True,
+                    "text": extracted_text,
+                    "page_count": page_count,
+                    "char_count": len(extracted_text),
+                }
         except Exception as e:
             return {
                 "success": False,
-                "error": f"Text extraction failed: {str(e)}",
+                "error": f"PDF text extraction failed: {e}",
                 "text": "",
-                "page_count": 0
+                "page_count": 0,
             }
 
     async def _extract_text_task(self, task: Task) -> dict[str, Any]:

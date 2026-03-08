@@ -189,11 +189,20 @@ class PaperAgentSystem:
             pdf_content_param = full_text
             pdf_path_param = None
         else:
-            console.print("  [yellow]No content available, using abstract only[/yellow]")
-            console.print("  [dim]Tip: Run 'download-pdfs' to get full content[/dim]")
-            analysis_mode = "abstract"
-            pdf_content_param = None
-            pdf_path_param = None
+            msg = "Full text required. Download the PDF before analysis."
+            console.print(f"  [red]{msg}[/red]")
+            return {
+                "paper": paper.model_dump(),
+                "error": msg,
+                "analysis_mode": "missing_full_text",
+                "has_full_text": False,
+                "has_pdf": False,
+                "score": 0.0,
+                "recommendation": "skip",
+                "approved": False,
+                "pipeline_version": "v2.0",
+                "execution_stats": {},
+            }
 
         # 映射depth到TaskComplexity
         complexity_map = {
@@ -293,6 +302,11 @@ class PaperAgentSystem:
 
         # Run analysis
         analysis_result = await self.analyze_paper(paper, depth=depth, use_pdf=use_pdf)
+        if analysis_result.get("error"):
+            return {
+                "analysis": analysis_result,
+                "report": {"error": analysis_result.get("error")},
+            }
 
         # Generate report using structured data
         report_result = await self.reporter.generate_paper_report(
@@ -470,6 +484,9 @@ def analyze(
     # Analyze using cached content only (never downloads)
     console.print(f"\n[cyan]Starting analysis...[/cyan]")
     result = asyncio.run(system.analyze_paper(paper, depth=depth, use_pdf=use_pdf))
+    if result.get("error"):
+        console.print(f"[red]Error: {result['error']}[/red]")
+        return
 
     # Display results
     console.print("\n[bold green]Analysis Complete![/bold green]")
@@ -610,6 +627,9 @@ def analyze_report(
 
     analysis = result.get("analysis", {})
     report = result.get("report", {})
+    if analysis.get("error"):
+        console.print(f"[red]Error: {analysis['error']}[/red]")
+        return
 
     # Show summary
     console.print("\n[bold green]✅ Analysis Complete![/bold green]")
@@ -694,8 +714,13 @@ def batch_analyze(
 
     for i, paper_data in enumerate(unanalyzed, 1):
         has_fulltext = bool(paper_data.full_text or paper_data.pdf_downloaded)
-        mode = "[green]full[/green]" if has_fulltext else "[yellow]abstract[/yellow]"
+        mode = "[green]full[/green]" if has_fulltext else "[yellow]missing[/yellow]"
         console.print(f"\n[bold]({i}/{len(unanalyzed)})[/bold] {paper_data.title[:50]}... ({mode})")
+
+        if not has_fulltext:
+            console.print("  [yellow]Skipped (missing full text)[/yellow]")
+            failed_count += 1
+            continue
 
         try:
             # Convert to Paper model
@@ -756,6 +781,9 @@ def demo():
         top_paper = papers[0]
 
         result = asyncio.run(system.analyze_paper(top_paper))
+        if result.get("error"):
+            console.print(f"[red]Error: {result['error']}[/red]")
+            return
 
         console.print("\n[bold]Analysis Result:[/bold]")
         console.print(f"Title: {top_paper.title[:60]}...")

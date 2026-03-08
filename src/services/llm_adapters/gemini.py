@@ -159,6 +159,14 @@ class GeminiAdapter(LLMAdapter):
                                 "file_uri": c.image_url
                             }
                         })
+                elif c.type == "file" and c.file_data:
+                    # PDF / 文件 → Gemini inline_data
+                    parts.append({
+                        "inline_data": {
+                            "mime_type": c.mime_type or "application/pdf",
+                            "data": c.file_data,
+                        }
+                    })
                 elif c.type == "tool_result":
                     parts.append({
                         "functionResponse": {

@@ -233,17 +233,20 @@ class HealthChecker:
     async def _check_crawler(self) -> ComponentHealth:
         """检查爬虫服务"""
         try:
-            from src.agents.crawler import Crawler
+            from src.services.paper_service import get_paper_service
 
-            crawler = Crawler()
-            adapters = crawler.list_sources()
+            service = get_paper_service()
+            available = [
+                name for name, adapter in service._adapters.items()
+                if getattr(adapter, 'is_available', True)
+            ]
 
-            if len(adapters) > 0:
+            if available:
                 return ComponentHealth(
                     name="crawler",
                     status=HealthStatus.HEALTHY,
-                    message=f"{len(adapters)} sources available",
-                    details={"sources": adapters},
+                    message=f"{len(available)} sources available",
+                    details={"sources": available},
                 )
 
             return ComponentHealth(

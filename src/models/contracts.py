@@ -388,10 +388,25 @@ class ReadingNote(BaseModel):
     )
     compared_methods: list[str] = Field(default_factory=list)
 
+    # 图表引用（LLM 提取的图表位置信息）
+    figure_references: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="图表引用：[{figure_id, page, description}]"
+    )
+
     # 补充信息
     code_available: bool = Field(default=False)
     code_url: Optional[str] = None
     data_available: bool = Field(default=False)
+
+    @field_validator("code_available", "data_available", mode="before")
+    @classmethod
+    def _coerce_bool(cls, v):
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            return v.lower() in ("true", "yes", "1")
+        return bool(v) if v is not None else False
 
     # 提取元信息
     extraction_confidence: float = Field(
@@ -826,11 +841,13 @@ class FinalEvaluation(BaseModel):
 
 class PipelineStage(str, Enum):
     """管道阶段"""
+    TRIAGE = "triage"
     CRAWL = "crawl"
     READ = "read"
     ANALYZE = "analyze"
     CRITIQUE = "critique"
     EVALUATE = "evaluate"
+    RECOMMEND = "recommend"
     REPORT = "report"
     PUBLISH = "publish"
 
@@ -842,10 +859,12 @@ class PipelineContext(BaseModel):
     started_at: datetime = Field(default_factory=datetime.now)
 
     # 各阶段输出（类型安全）
+    triage_result: Optional["TriageResult"] = None
     reading_note: Optional[ReadingNote] = None
     technical_analysis: Optional[TechnicalAnalysis] = None
     critic_report: Optional[CriticReport] = None
     final_evaluation: Optional[FinalEvaluation] = None
+    recommendation: Optional["Recommendation"] = None
 
     # 错误追踪
     errors: list[dict[str, Any]] = Field(default_factory=list)
@@ -869,6 +888,80 @@ class PipelineContext(BaseModel):
     def has_fatal_error(self) -> bool:
         """是否有不可恢复的错误"""
         return any(not e.get("recoverable", True) for e in self.errors)
+
+
+# =============================================================================
+# Triage 输出契约 - 快速筛选
+# =============================================================================
+
+class TriageResult(BaseModel):
+    """Triage Agent 输出契约 - 快速筛选结果
+
+    职责：判断论文是否值得深入分析
+    模型：HAIKU（快速、低成本）
+    """
+    paper_id: str
+    passed: bool = Field(description="是否通过筛选")
+    confidence: float = Field(ge=0.0, le=1.0, description="筛选置信度")
+    relevance_score: float = Field(ge=0.0, le=1.0, description="与用户兴趣的相关性")
+    reason: str = Field(min_length=10, description="筛选理由")
+    preference_match: dict[str, float] = Field(
+        default_factory=dict,
+        description="各偏好维度匹配度（topic/venue/method等）"
+    )
+    specter_similarity: Optional[float] = Field(
+        default=None,
+        description="与用户兴趣论文的 SPECTER2 余弦相似度"
+    )
+    triaged_at: datetime = Field(default_factory=datetime.now)
+
+
+# =============================================================================
+# Recommender 输出契约 - 推荐生成
+# =============================================================================
+
+class Recommendation(BaseModel):
+    """Recommender Agent 输出契约 - 推荐结果
+
+    职责：基于完整分析生成个性化推荐
+    """
+    paper_id: str
+    level: RecommendationLevel
+    reasoning: str = Field(min_length=20, description="推荐理由")
+    related_paper_ids: list[str] = Field(
+        default_factory=list,
+        description="相关论文 ID 列表"
+    )
+    research_directions: list[str] = Field(
+        default_factory=list,
+        description="建议的研究方向"
+    )
+    personalization_factors: dict[str, str] = Field(
+        default_factory=dict,
+        description="个性化因素说明（如 topic_match, novelty 等）"
+    )
+    citation_context: Optional[dict] = Field(
+        default=None,
+        description="引用图谱上下文"
+    )
+    novelty_assessment: Optional[str] = Field(
+        default=None,
+        description="基于学术数据库验证的新颖性评估"
+    )
+    recommended_at: datetime = Field(default_factory=datetime.now)
+
+
+# =============================================================================
+# 学术数据库查询结果
+# =============================================================================
+
+class AcademicDBResult(BaseModel):
+    """学术数据库查询结果"""
+    source: str = Field(description="数据源: semantic_scholar | openalex | papers_with_code | crossref")
+    query: str = Field(description="查询内容")
+    results: list[dict] = Field(default_factory=list)
+    total_count: int = Field(default=0)
+    cached: bool = Field(default=False, description="是否来自缓存")
 
 
 # =============================================================================

@@ -90,15 +90,15 @@ class ToolSecurityLevel(str, Enum):
 ROLE_TOOL_PERMISSIONS: dict[str, dict] = {
     "reader": {
         "categories": ["search", "knowledge"],
-        "security_levels": [ToolSecurityLevel.SAFE],
+        "security_levels": [ToolSecurityLevel.SAFE, ToolSecurityLevel.NETWORK],
     },
     "analyst": {
-        "categories": ["search", "knowledge", "data", "code"],
-        "security_levels": [ToolSecurityLevel.SAFE, ToolSecurityLevel.CODE_EXEC],
+        "categories": ["search", "knowledge", "data", "code", "web"],
+        "security_levels": [ToolSecurityLevel.SAFE, ToolSecurityLevel.CODE_EXEC, ToolSecurityLevel.NETWORK],
     },
     "critic": {
         "categories": ["knowledge", "search"],
-        "security_levels": [ToolSecurityLevel.SAFE],
+        "security_levels": [ToolSecurityLevel.SAFE, ToolSecurityLevel.NETWORK],
     },
     "evaluator": {
         "categories": ["knowledge", "data"],
@@ -106,12 +106,41 @@ ROLE_TOOL_PERMISSIONS: dict[str, dict] = {
     },
     "synthesizer": {
         "categories": ["knowledge", "search", "data"],
-        "security_levels": [ToolSecurityLevel.SAFE],
+        "security_levels": [ToolSecurityLevel.SAFE, ToolSecurityLevel.NETWORK],
     },
     "coordinator": {
         "categories": ["search", "knowledge", "code", "web", "data"],
         "security_levels": list(ToolSecurityLevel),
     },
+    # 管道阶段角色
+    "triage": {
+        "categories": [],
+        "security_levels": [ToolSecurityLevel.SAFE],
+    },
+    "recommend": {
+        "categories": ["knowledge", "search"],
+        "security_levels": [ToolSecurityLevel.SAFE, ToolSecurityLevel.NETWORK],
+    },
+}
+
+
+# 管道阶段工具白名单
+STAGE_TOOL_ALLOWLIST: dict[str, list[str]] = {
+    "triage":    [],  # 无工具，必须快
+    "read":      ["search_papers_s2", "search_analyzed_papers"],
+    "analyze":   [
+        "search_papers_s2", "verify_citation", "assess_novelty",
+        "get_benchmarks", "query_knowledge", "web_search", "execute_code",
+        "search_analyzed_papers",
+    ],
+    "critique":  [
+        "get_citations_s2", "get_impact_metrics", "get_fwci_score",
+        "verify_citation", "query_knowledge", "search_analyzed_papers",
+    ],
+    "evaluate":  [],  # 纯聚合
+    "recommend": [
+        "query_knowledge", "get_recommendations_s2", "get_citations_s2",
+    ],
 }
 
 
@@ -334,6 +363,9 @@ class Tool(ABC):
             }
             if param.enum:
                 prop["enum"] = param.enum
+            # OpenAI API 要求 array 类型必须有 items 定义
+            if param.type == "array" and "items" not in prop:
+                prop["items"] = {"type": "string"}
             properties[param.name] = prop
 
             if param.required:
@@ -360,6 +392,37 @@ class Tool(ABC):
 
 
 # ============ 具体工具实现 ============
+
+class FunctionTool(Tool):
+    """将 async 函数包装为 Tool 实例"""
+
+    def __init__(
+        self,
+        name: str,
+        description: str,
+        handler: Callable,
+        parameters: list[ToolParameter],
+        category: ToolCategory = ToolCategory.SEARCH,
+        security_level: ToolSecurityLevel = ToolSecurityLevel.NETWORK,
+    ):
+        super().__init__(name, description, category, parameters, security_level)
+        self._handler = handler
+
+    async def execute(self, **kwargs) -> ToolResult:
+        import time as _time
+        start = _time.time()
+        self._call_count += 1
+        try:
+            data = await self._handler(**kwargs)
+            elapsed = _time.time() - start
+            self._total_time += elapsed
+            return ToolResult(success=True, data=data, execution_time=elapsed)
+        except Exception as e:
+            elapsed = _time.time() - start
+            self._total_time += elapsed
+            logger.error(f"FunctionTool[{self.name}] error: {e}")
+            return ToolResult(success=False, data=None, error=str(e), execution_time=elapsed)
+
 
 class SearchPapersTool(Tool):
     """论文搜索工具"""
@@ -409,11 +472,11 @@ class SearchPapersTool(Tool):
         max_results = kwargs.get("max_results", 5)
 
         try:
-            # 调用Crawler进行搜索
-            from src.agents.crawler import Crawler
+            # 使用 SemanticScholarAdapter 搜索论文
+            from src.agents.crawlers.semantic_scholar import SemanticScholarAdapter
 
-            crawler = Crawler()
-            papers = await crawler.search(
+            adapter = SemanticScholarAdapter()
+            papers = await adapter.search(
                 query=query,
                 max_results=max_results,
             )
@@ -425,7 +488,7 @@ class SearchPapersTool(Tool):
                     "title": paper.title,
                     "authors": paper.authors[:3] if paper.authors else [],
                     "abstract": paper.abstract[:500] if paper.abstract else "",
-                    "year": paper.published_date[:4] if paper.published_date else None,
+                    "year": str(paper.published_date.year) if paper.published_date else None,
                     "url": paper.url,
                 })
 
@@ -492,38 +555,41 @@ class QueryKnowledgeTool(Tool):
         limit = kwargs.get("limit", 5)
 
         try:
-            from src.services.knowledge import get_knowledge_base
+            from src.services.knowledge_base import get_knowledge_base_service
 
-            kb = get_knowledge_base()
-            results = []
+            kb_service = get_knowledge_base_service()
 
-            if query_type == "paper_id":
-                paper = kb.get_paper(query)
-                if paper:
-                    results.append({
-                        "paper_id": paper.paper_id,
-                        "title": paper.title,
-                        "methods": paper.methods,
-                        "key_findings": paper.key_findings,
-                        "confidence": paper.confidence,
-                    })
-            else:
-                # 语义或关键词搜索
-                similar = kb.search_similar_papers(query, limit=limit)
-                for paper, score in similar:
-                    results.append({
-                        "paper_id": paper.paper_id,
-                        "title": paper.title,
-                        "methods": paper.methods[:3] if paper.methods else [],
-                        "relevance_score": score,
-                    })
+            # 查找 "Paper Insights" 知识库
+            all_kbs = kb_service.list_knowledge_bases()
+            insights_kb = None
+            for kb in all_kbs:
+                if kb.get("name") == "Paper Insights":
+                    insights_kb = kb
+                    break
+
+            if not insights_kb:
+                elapsed = time.time() - start
+                self._total_time += elapsed
+                return ToolResult(
+                    success=True,
+                    data={"results": [], "query": query, "note": "No Paper Insights knowledge base found yet. No papers have been analyzed."},
+                    execution_time=elapsed,
+                )
+
+            # 使用 KnowledgeBaseService 的混合搜索
+            results = await kb_service.search(
+                base_id=insights_kb["id"],
+                query=query,
+                top_k=limit,
+                threshold=0.4,
+            )
 
             elapsed = time.time() - start
             self._total_time += elapsed
 
             return ToolResult(
                 success=True,
-                data={"results": results, "query": query},
+                data={"results": results[:limit], "query": query, "total": len(results)},
                 execution_time=elapsed,
             )
 
@@ -531,6 +597,132 @@ class QueryKnowledgeTool(Tool):
             elapsed = time.time() - start
             self._total_time += elapsed
             logger.error(f"QueryKnowledgeTool error: {e}")
+            return ToolResult(
+                success=False,
+                data=None,
+                error=str(e),
+                execution_time=elapsed,
+            )
+
+
+class SearchAnalyzedPapersTool(Tool):
+    """搜索已分析论文工具 — Agent 自提升的核心
+
+    根据当前论文的 title/abstract 语义检索已分析论文库，
+    返回相关论文的标题、评分、核心结论和方法对比要点。
+    """
+
+    def __init__(self):
+        super().__init__(
+            name="search_analyzed_papers",
+            description=(
+                "Search previously analyzed papers by semantic similarity. "
+                "Returns titles, scores, key findings, and methodology summaries "
+                "of related papers from the analysis history. Use this to find "
+                "related work, compare methodologies, and provide cross-references."
+            ),
+            category=ToolCategory.KNOWLEDGE,
+            parameters=[
+                ToolParameter(
+                    name="query",
+                    type="string",
+                    description="Search query — paper title, topic, or methodology description",
+                ),
+                ToolParameter(
+                    name="top_k",
+                    type="number",
+                    description="Maximum number of results to return",
+                    required=False,
+                    default=5,
+                ),
+                ToolParameter(
+                    name="threshold",
+                    type="number",
+                    description="Minimum similarity threshold (0.0-1.0)",
+                    required=False,
+                    default=0.6,
+                ),
+            ],
+        )
+
+    async def execute(self, **kwargs) -> ToolResult:
+        import time
+        start = time.time()
+        self._call_count += 1
+
+        query = kwargs.get("query", "")
+        top_k = min(int(kwargs.get("top_k", 5)), 10)  # 硬上限 10
+        threshold = float(kwargs.get("threshold", 0.6))
+
+        try:
+            from src.services.knowledge_base import get_knowledge_base_service
+
+            kb_service = get_knowledge_base_service()
+
+            # 查找 Paper Insights 知识库
+            all_kbs = kb_service.list_knowledge_bases()
+            insights_kb = None
+            for kb in all_kbs:
+                if kb.get("name") == "Paper Insights":
+                    insights_kb = kb
+                    break
+
+            if not insights_kb:
+                elapsed = time.time() - start
+                self._total_time += elapsed
+                return ToolResult(
+                    success=True,
+                    data={
+                        "results": [],
+                        "query": query,
+                        "note": "No analyzed papers yet. The Paper Insights knowledge base will be populated as papers are analyzed.",
+                    },
+                    execution_time=elapsed,
+                )
+
+            # 语义检索
+            raw_results = await kb_service.search(
+                base_id=insights_kb["id"],
+                query=query,
+                top_k=top_k,
+                threshold=threshold,
+            )
+
+            # 格式化结果，截断内容控制 token 预算
+            MAX_CONTENT_PER_RESULT = 400  # 每篇最多 400 字符
+            formatted = []
+            total_chars = 0
+            MAX_TOTAL_CHARS = 2000  # 总 token 预算约 2000 字符
+
+            for r in raw_results[:top_k]:
+                if total_chars >= MAX_TOTAL_CHARS:
+                    break
+                content = r.get("content", "")[:MAX_CONTENT_PER_RESULT]
+                total_chars += len(content)
+                formatted.append({
+                    "title": r.get("metadata", {}).get("title", r.get("title", "")),
+                    "similarity": round(r.get("score", 0.0), 3),
+                    "content_preview": content,
+                })
+
+            elapsed = time.time() - start
+            self._total_time += elapsed
+
+            return ToolResult(
+                success=True,
+                data={
+                    "results": formatted,
+                    "query": query,
+                    "total_found": len(raw_results),
+                    "returned": len(formatted),
+                },
+                execution_time=elapsed,
+            )
+
+        except Exception as e:
+            elapsed = time.time() - start
+            self._total_time += elapsed
+            logger.error(f"SearchAnalyzedPapersTool error: {e}")
             return ToolResult(
                 success=False,
                 data=None,
@@ -578,7 +770,9 @@ class GetCitationsTool(Tool):
 
             # 解析paper_id
             if paper_id.startswith("arxiv:"):
+                import re
                 arxiv_id = paper_id.replace("arxiv:", "")
+                arxiv_id = re.sub(r'v\d+$', '', arxiv_id)
                 search_id = f"ARXIV:{arxiv_id}"
             else:
                 search_id = paper_id
@@ -903,22 +1097,33 @@ class ComparePapersTool(Tool):
         aspects = kwargs.get("aspects", ["methods", "results", "limitations"])
 
         try:
-            from src.services.knowledge import get_knowledge_base
+            from src.services.knowledge_base import get_knowledge_base_service
 
-            kb = get_knowledge_base()
+            kb_service = get_knowledge_base_service()
+
+            # 查找 Paper Insights 知识库
+            all_kbs = kb_service.list_knowledge_bases()
+            insights_kb = None
+            for kb in all_kbs:
+                if kb.get("name") == "Paper Insights":
+                    insights_kb = kb
+                    break
+
             papers_data = []
-
-            for pid in paper_ids:
-                paper = kb.get_paper(pid)
-                if paper:
-                    data = {"paper_id": pid, "title": paper.title}
-                    if "methods" in aspects:
-                        data["methods"] = paper.methods
-                    if "results" in aspects:
-                        data["key_findings"] = paper.key_findings
-                    if "limitations" in aspects:
-                        data["limitations"] = paper.limitations
-                    papers_data.append(data)
+            if insights_kb:
+                for pid in paper_ids:
+                    results = await kb_service.search(
+                        base_id=insights_kb["id"],
+                        query=pid,
+                        top_k=1,
+                        threshold=0.3,
+                    )
+                    if results:
+                        papers_data.append({
+                            "paper_id": pid,
+                            "content": results[0].get("content", "")[:2000],
+                            "aspects": aspects,
+                        })
 
             elapsed = time.time() - start
             self._total_time += elapsed
@@ -979,6 +1184,7 @@ class GovernedToolExecutor:
         default_tools = [
             SearchPapersTool(),
             QueryKnowledgeTool(),
+            SearchAnalyzedPapersTool(),
             GetCitationsTool(),
             ExecuteCodeTool(),
             WebSearchTool(),
@@ -986,6 +1192,45 @@ class GovernedToolExecutor:
         ]
         for tool in default_tools:
             self.register(tool)
+
+        # 注册学术 DB 工具
+        self._register_academic_db_tools()
+
+    def _register_academic_db_tools(self) -> None:
+        """注册 academic_db.py 中定义的学术工具"""
+        try:
+            from src.tools.academic_db import ACADEMIC_DB_TOOL_DEFINITIONS
+
+            for name, defn in ACADEMIC_DB_TOOL_DEFINITIONS.items():
+                # 跳过已注册的同名工具
+                if name in self._tools:
+                    continue
+
+                params = []
+                for pname, pdef in defn.get("parameters", {}).items():
+                    params.append(ToolParameter(
+                        name=pname,
+                        type=pdef.get("type", "string"),
+                        description=pdef.get("description", ""),
+                        required=pdef.get("required", False),
+                    ))
+
+                security = ToolSecurityLevel.NETWORK if defn.get("security_level") == "network" else ToolSecurityLevel.SAFE
+                category = ToolCategory.SEARCH if defn.get("category") == "search" else ToolCategory.KNOWLEDGE
+
+                tool = FunctionTool(
+                    name=name,
+                    description=defn.get("description", ""),
+                    handler=defn["handler"],
+                    parameters=params,
+                    category=category,
+                    security_level=security,
+                )
+                self.register(tool)
+
+            logger.info(f"Registered {len(ACADEMIC_DB_TOOL_DEFINITIONS)} academic DB tools")
+        except ImportError as e:
+            logger.warning(f"Could not import academic_db tools: {e}")
 
     def register(self, tool: Tool) -> None:
         """注册工具"""
@@ -1251,6 +1496,102 @@ class GovernedToolExecutor:
     def get_all_stats(self) -> dict[str, dict]:
         """获取所有工具统计"""
         return {name: tool.get_stats() for name, tool in self._tools.items()}
+
+    def get_tools_for_stage(self, stage_key: str) -> list[Tool]:
+        """获取特定管道阶段可用的工具（基于 STAGE_TOOL_ALLOWLIST）"""
+        allowed_names = STAGE_TOOL_ALLOWLIST.get(stage_key, [])
+        return [self._tools[name] for name in allowed_names if name in self._tools]
+
+    def get_claude_tools_for_stage(self, stage_key: str) -> list[dict]:
+        """获取特定管道阶段的 Claude API 工具定义"""
+        return [tool.to_claude_tool_schema() for tool in self.get_tools_for_stage(stage_key)]
+
+    def get_claude_tools_for_stage_with_profile(
+        self, stage_key: str, profile_id: str | None = None
+    ) -> list[dict]:
+        """获取管道阶段的 Claude API 工具定义 — 融合 Profile 的 Skill/MCP 绑定
+
+        优先级：
+        1. STAGE_TOOL_ALLOWLIST 中的静态工具
+        2. Profile 关联的 Skill 所绑定的 tool_ids
+        3. Profile 关联的 MCP 服务器已注册的工具
+        4. Skill 的 web_search_enabled → 注入 web_search
+
+        Args:
+            stage_key: 管道阶段名
+            profile_id: Agent Profile ID（可选）
+
+        Returns:
+            Claude API 格式的工具定义列表
+        """
+        # 1. 基础工具（来自 STAGE_TOOL_ALLOWLIST）
+        base_tools = self.get_tools_for_stage(stage_key)
+        seen_names = {t.name for t in base_tools}
+
+        # 如果没有 profile_id，直接返回基础工具
+        if not profile_id:
+            return [t.to_claude_tool_schema() for t in base_tools]
+
+        extra_tools: list[Tool] = []
+
+        try:
+            from src.services.database import get_database
+            db = get_database()
+
+            profile = db.get_agent_profile(profile_id)
+            if not profile:
+                return [t.to_claude_tool_schema() for t in base_tools]
+
+            # 2. 收集 Profile 直接关联的 Skill 绑定
+            skill_ids = profile.get("skill_ids", [])
+            mcp_server_ids = set(profile.get("mcp_server_ids", []))
+            inject_web_search = False
+
+            for skill_id in skill_ids:
+                skill = db.get_skill(skill_id)
+                if not skill or not skill.get("enabled", True):
+                    continue
+
+                # Skill 关联的 tool_ids → 加入可用工具
+                for tool_id in skill.get("toolIds", []):
+                    if tool_id not in seen_names and tool_id in self._tools:
+                        extra_tools.append(self._tools[tool_id])
+                        seen_names.add(tool_id)
+
+                # Skill 关联的 MCP 服务器
+                for server_id in skill.get("mcpServerIds", []):
+                    mcp_server_ids.add(server_id)
+
+                # Skill 启用了 web_search
+                if skill.get("webSearchEnabled"):
+                    inject_web_search = True
+
+            # 3. MCP 服务器已注册的工具
+            for tool_name, tool in self._tools.items():
+                if tool_name.startswith("mcp__") and tool_name not in seen_names:
+                    # 检查这个 MCP 工具是否属于 profile 关联的服务器
+                    if hasattr(tool, 'server_name'):
+                        # MCPToolAdapter 有 server_name 属性
+                        # mcp_server_ids 中存储的可能是 server name 或 server id
+                        if tool.server_name in mcp_server_ids:
+                            extra_tools.append(tool)
+                            seen_names.add(tool_name)
+                    elif mcp_server_ids:
+                        # 无法精确匹配，但 profile 有 MCP 绑定，放行
+                        extra_tools.append(tool)
+                        seen_names.add(tool_name)
+
+            # 4. 注入 web_search
+            if inject_web_search and "web_search" not in seen_names:
+                if "web_search" in self._tools:
+                    extra_tools.append(self._tools["web_search"])
+                    seen_names.add("web_search")
+
+        except Exception as e:
+            logger.warning(f"Failed to resolve profile tools for '{profile_id}': {e}")
+
+        all_tools = base_tools + extra_tools
+        return [t.to_claude_tool_schema() for t in all_tools]
 
     def get_audit_stats(self) -> dict:
         """获取审计统计"""

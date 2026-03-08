@@ -27,17 +27,16 @@ class OpenReviewAdapter(RobustAdapter):
 
     BASE_URL = "https://api2.openreview.net"
 
-    # 支持的会议 venue ID
-    VENUES = {
-        # 2025
-        "iclr2025": "ICLR.cc/2025/Conference",
-        # 2024
-        "neurips2024": "NeurIPS.cc/2024/Conference",
-        "icml2024": "ICML.cc/2024/Conference",
-        "iclr2024": "ICLR.cc/2024/Conference",
-        # 2023
-        "neurips2023": "NeurIPS.cc/2023/Conference",
-    }
+    @staticmethod
+    def _compute_default_venues() -> dict[str, str]:
+        """根据当前年份动态生成 venue 列表"""
+        current_year = datetime.now().year
+        venues = {}
+        for year in [current_year, current_year - 1]:
+            venues[f"iclr{year}"] = f"ICLR.cc/{year}/Conference"
+            venues[f"neurips{year}"] = f"NeurIPS.cc/{year}/Conference"
+            venues[f"icml{year}"] = f"ICML.cc/{year}/Conference"
+        return venues
 
     def __init__(self, venues: list[str] | None = None):
         """
@@ -45,7 +44,9 @@ class OpenReviewAdapter(RobustAdapter):
             venues: 要获取的会议列表，默认获取最近的会议
         """
         super().__init__()
-        self.venues = venues or ["iclr2025", "neurips2024"]
+        self._all_venues = self._compute_default_venues()
+        # 默认取最近 2 个会议
+        self.venues = venues or list(self._all_venues.keys())[:2]
 
     @property
     def source_name(self) -> str:
@@ -65,7 +66,7 @@ class OpenReviewAdapter(RobustAdapter):
         per_venue = max(max_results // len(self.venues), 20)
 
         for venue_key in self.venues:
-            venue_id = self.VENUES.get(venue_key)
+            venue_id = self._all_venues.get(venue_key)
             if not venue_id:
                 continue
 

@@ -115,6 +115,9 @@ class OpenAIResponsesAdapter(LLMAdapter):
         result = []
         for msg in messages:
             role = msg.role.value
+            # Responses API 用 "developer" 替代 "system"
+            if role == "system":
+                role = "developer"
 
             # 简单文本消息
             if isinstance(msg.content, str):
@@ -456,13 +459,29 @@ class OpenAIResponsesAdapter(LLMAdapter):
                     ) or (event_type.startswith("response.reasoning") and event_type.endswith(".delta")):
                         # o1/o3 reasoning/thinking content (summary or delta)
                         thinking = data.get("delta", "")
-                    elif event_type == "response.function_call_arguments.delta":
-                        # 收集工具调用参数
-                        pass
+                    elif event_type == "response.output_item.added":
+                        item = data.get("item", {})
+                        if item.get("type") == "reasoning":
+                            # 代理返回 reasoning 输出项（即使无 summary 文本也表示正在推理）
+                            thinking = "__reasoning_start__"
                     elif event_type == "response.output_item.done":
                         item = data.get("item", {})
                         if item.get("type") == "function_call":
                             collected_tool_calls.append(item)
+                        elif item.get("type") == "reasoning":
+                            # Cherry Studio 模式: 不在 output_item.done 关闭思考
+                            # 而是提取 item.summary 中的批量文本作为回退
+                            summary_list = item.get("summary", [])
+                            if summary_list:
+                                parts = []
+                                for s in summary_list:
+                                    if s.get("type") == "summary_text" and s.get("text"):
+                                        parts.append(s["text"])
+                                if parts:
+                                    thinking = "\n".join(parts)
+                    elif event_type == "response.function_call_arguments.delta":
+                        # 收集工具调用参数
+                        pass
                     elif event_type == "response.completed":
                         # 最终响应
                         usage_data = data.get("response", {}).get("usage", {})

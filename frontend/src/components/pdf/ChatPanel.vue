@@ -38,11 +38,37 @@ import InputbarTools from '@/components/chat/InputbarTools.vue'
 import ExportDialog from '@/components/chat/ExportDialog.vue'
 import ThreadList from '@/components/pdf-chat/chat/ThreadList.vue'
 import ToolApprovalDialog from '@/components/mcp/ToolApprovalDialog.vue'
-import type { Message, ToolCallBlock } from '@/types/message'
+import type { Message, ToolCallBlock, MessageBlock, ThinkingBlock } from '@/types/message'
 import { MessageBlockType } from '@/types/message'
 
 import type { SelectionContext } from '@/api/pdfChat'
 import { fetchRegionImageBase64 } from '@/api/pdfChat'
+
+/**
+ * Reconstruct proper MessageBlock objects from raw JSON loaded from DB.
+ * Ensures thinking blocks have correct structure for ThinkingBlock.vue rendering.
+ */
+function reconstructBlocks(rawBlocks: any[]): MessageBlock[] {
+  if (!rawBlocks?.length) return []
+  return rawBlocks.map(b => {
+    if (b.type === MessageBlockType.THINKING || b.type === 'thinking') {
+      return {
+        id: b.id || crypto.randomUUID(),
+        type: MessageBlockType.THINKING,
+        content: b.content || '',
+        duration: b.duration,
+        collapsed: b.collapsed ?? true,
+        status: 'complete',
+        createdAt: b.createdAt || Date.now(),
+      } as ThinkingBlock
+    }
+    // Tool call and other blocks — pass through as-is
+    return {
+      ...b,
+      status: b.status || 'complete',
+    } as MessageBlock
+  })
+}
 
 const props = defineProps<{
   sessionId: string
@@ -50,6 +76,8 @@ const props = defineProps<{
   pendingPrompt?: string | null
   /** Selection contexts from PDF viewer (quoted texts, supports multiple) */
   selectionContexts?: SelectionContext[]
+  /** Whether history highlights are currently shown */
+  showHistoryHighlights?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -57,7 +85,9 @@ const emit = defineEmits<{
   removeSelection: [index: number]
   clearSelections: []
   updateSelection: [index: number, text: string]
-  locateSelection: [index: number]
+  locateSelection: [context: SelectionContext]
+  toggleHistoryHighlights: []
+  addQuote: [context: SelectionContext]
 }>()
 
 // Thread management state
@@ -360,7 +390,7 @@ async function selectThread(thread: ThreadInfo) {
           sessionId: props.sessionId,
           role: msg.role as 'user' | 'assistant',
           content: msg.content,
-          blocks: (msg as any).blocks || [],
+          blocks: reconstructBlocks((msg as any).blocks),
           status: 'complete',
           createdAt: msg.timestamp,
           selections: (msg as any).selections || undefined,
@@ -533,6 +563,52 @@ function onContextRangeInput() {
 const expandedQuoteIdx = ref<number | null>(null)
 const editingQuoteIdx = ref<number | null>(null)
 const editingQuoteText = ref('')
+
+// ── Message text selection → Quote popup ─────────────────────────────────────
+const quotePopup = ref<{ visible: boolean; x: number; y: number; text: string; role: string }>({
+  visible: false, x: 0, y: 0, text: '', role: '',
+})
+
+function handleMessagesMouseUp(e: MouseEvent) {
+  const sel = window.getSelection()
+  if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+    // Delay hide to allow click on popup button
+    setTimeout(() => { quotePopup.value.visible = false }, 150)
+    return
+  }
+  // Check that selection is inside a message body
+  const msgBody = (e.target as HTMLElement)?.closest?.('.message-body')
+  if (!msgBody) {
+    quotePopup.value.visible = false
+    return
+  }
+  // Determine role from parent .message element
+  const msgEl = msgBody.closest('.message')
+  const role = msgEl?.classList.contains('user') ? 'user' : 'assistant'
+  const text = sel.toString().trim()
+  // Position popup near the end of selection
+  const range = sel.getRangeAt(0)
+  const rect = range.getBoundingClientRect()
+  quotePopup.value = {
+    visible: true,
+    x: rect.left + rect.width / 2,
+    y: rect.top - 6,
+    text,
+    role,
+  }
+}
+
+function handleQuotePopupClick() {
+  if (!quotePopup.value.text) return
+  const ctx: SelectionContext = {
+    text: quotePopup.value.text,
+    type: 'text',
+    elementType: 'message_quote',
+  }
+  emit('addQuote', ctx)
+  quotePopup.value.visible = false
+  window.getSelection()?.removeAllRanges()
+}
 
 // Crop table as image fallback
 async function cropTableAsImage(idx: number) {
@@ -781,6 +857,8 @@ async function handleSend() {
         type: s.type,
         page: s.page,
         bbox: s.bbox,
+        highlightRects: s.highlightRects,
+        captureScale: s.captureScale,
         regionImageBase64: s.regionImageBase64,
         elementType: s.elementType,
       }))
@@ -1018,6 +1096,17 @@ async function handleSend() {
         const finalMsg = messagesStore.getMessage(assistantMsgId)
         if (finalMsg && finalMsg.blocks.length > 0) {
           const blocksToSave = finalMsg.blocks.map(b => {
+            if (b.type === MessageBlockType.THINKING) {
+              const tb = b as import('@/types/message').ThinkingBlock
+              return {
+                id: b.id,
+                type: b.type,
+                content: tb.content,
+                duration: tb.duration,
+                collapsed: tb.collapsed,
+                status: b.status,
+              }
+            }
             const block = b as ToolCallBlock
             return {
               id: b.id,
@@ -1455,6 +1544,17 @@ async function handleRegenerate(originalAssistantMsgId: string) {
         const finalMsg = messagesStore.getMessage(assistantMsgId)
         if (finalMsg && finalMsg.blocks.length > 0) {
           const blocksToSave = finalMsg.blocks.map(b => {
+            if (b.type === MessageBlockType.THINKING) {
+              const tb = b as import('@/types/message').ThinkingBlock
+              return {
+                id: b.id,
+                type: b.type,
+                content: tb.content,
+                duration: tb.duration,
+                collapsed: tb.collapsed,
+                status: b.status,
+              }
+            }
             const block = b as ToolCallBlock
             return {
               id: b.id,
@@ -1608,6 +1708,14 @@ async function handleDeleteMessage(messageId: string) {
           </div>
         </div>
         <div class="header-right">
+          <button
+            class="header-btn"
+            :class="{ active: props.showHistoryHighlights }"
+            title="高亮所有引用"
+            @click="emit('toggleHistoryHighlights')"
+          >
+            <span class="material-symbols-outlined">highlight</span>
+          </button>
           <button class="header-btn" title="导出对话" @click="showExportDialog = true">
             <span class="material-symbols-outlined">download</span>
           </button>
@@ -1651,7 +1759,7 @@ async function handleDeleteMessage(messageId: string) {
       </Teleport>
 
     <!-- Messages -->
-    <div ref="messagesContainer" class="messages-container">
+    <div ref="messagesContainer" class="messages-container" @mouseup="handleMessagesMouseUp">
       <!-- Welcome message if no history -->
       <div v-if="messages.length === 0 && !state.isStreaming" class="welcome-section">
         <div class="welcome-icon">
@@ -1714,7 +1822,7 @@ async function handleDeleteMessage(messageId: string) {
 
           <!-- Quoted selections from PDF -->
           <div v-if="msg.selections && msg.selections.length > 0 && msg.role === 'user'" class="message-selections">
-            <div v-for="(sel, sIdx) in msg.selections" :key="sIdx" class="message-selection-item" @click="emit('locateSelection', sIdx)">
+            <div v-for="(sel, sIdx) in msg.selections" :key="sIdx" class="message-selection-item" @click="emit('locateSelection', sel)">
               <span class="selection-page-badge">p.{{ (sel.page ?? 0) + 1 }}</span>
               <img v-if="sel.regionImageBase64" :src="sel.regionImageBase64" class="selection-thumbnail" />
               <MarkdownRenderer v-else-if="isMarkdownTable(sel.text)" :content="sel.text || ''" class="selection-markdown-preview" />
@@ -1821,6 +1929,23 @@ async function handleDeleteMessage(messageId: string) {
       </div>
       </template>
     </div>
+
+    <!-- Quote selection popup (Teleport to body for proper z-index) -->
+    <Teleport to="body">
+      <Transition name="quote-popup">
+        <div
+          v-if="quotePopup.visible"
+          class="quote-selection-popup"
+          :style="{ left: `${quotePopup.x}px`, top: `${quotePopup.y}px` }"
+          @mousedown.prevent
+        >
+          <button class="quote-popup-btn" @click="handleQuotePopupClick">
+            <span class="material-symbols-outlined">format_quote</span>
+            引用
+          </button>
+        </div>
+      </Transition>
+    </Teleport>
 
     <!-- Error display -->
     <div v-if="state.error" class="error-bar">
@@ -1930,13 +2055,16 @@ async function handleDeleteMessage(messageId: string) {
           </button>
         </div>
         <div class="selection-items">
-          <div v-for="(ctx, idx) in selectionContexts" :key="idx" class="selection-item" :class="{ expanded: expandedQuoteIdx === idx }">
+          <div v-for="(ctx, idx) in selectionContexts" :key="idx" class="selection-item" :class="{ expanded: expandedQuoteIdx === idx, 'is-message-quote': ctx.elementType === 'message_quote' }">
             <!-- Collapsed view -->
             <div class="selection-item-header" @click="expandedQuoteIdx = expandedQuoteIdx === idx ? null : idx; editingQuoteIdx = null">
-              <span v-if="ctx.regionImageBase64" class="material-symbols-outlined selection-img-icon" title="已附带图片">image</span>
+              <span v-if="ctx.elementType === 'message_quote'" class="selection-page msg-quote-badge" title="消息引用">
+                <span class="material-symbols-outlined">chat</span>
+              </span>
+              <span v-else-if="ctx.regionImageBase64" class="material-symbols-outlined selection-img-icon" title="已附带图片">image</span>
               <span class="selection-text">{{ ctx.text.slice(0, 60) }}{{ ctx.text.length > 60 ? '...' : '' }}</span>
-              <span class="selection-page" v-if="ctx.page != null">p.{{ ctx.page + 1 }}</span>
-              <button class="selection-locate" title="定位到原文" @click.stop="emit('locateSelection', idx)">
+              <span class="selection-page" v-if="ctx.elementType !== 'message_quote' && ctx.page != null">p.{{ ctx.page + 1 }}</span>
+              <button v-if="ctx.elementType !== 'message_quote'" class="selection-locate" title="定位到原文" @click.stop="emit('locateSelection', ctx)">
                 <span class="material-symbols-outlined">my_location</span>
               </button>
               <span class="material-symbols-outlined expand-icon">{{ expandedQuoteIdx === idx ? 'expand_less' : 'expand_more' }}</span>
@@ -3513,6 +3641,32 @@ async function handleDeleteMessage(messageId: string) {
   max-height: 300px;
   opacity: 1;
 }
+
+/* ── Message Quote Popup ─────────────────────────────────────────── */
+.msg-quote-badge {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 0;
+}
+.msg-quote-badge .material-symbols-outlined {
+  font-size: 12px;
+}
+.selection-item.is-message-quote .selection-item-header {
+  border-left: 2px solid rgba(168, 130, 255, 0.5);
+}
+
+/* Quote popup transitions */
+.quote-popup-enter-active {
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.quote-popup-leave-active {
+  transition: opacity 0.08s ease, transform 0.08s ease;
+}
+.quote-popup-enter-from,
+.quote-popup-leave-to {
+  opacity: 0;
+  transform: translate(-50%, 0) scale(0.9);
+}
 </style>
 
 <!-- Global styles for theme handling -->
@@ -3760,5 +3914,67 @@ async function handleDeleteMessage(messageId: string) {
   font-size: 12px;
   color: var(--c-text);
   margin-left: 4px;
+}
+
+/* ── Quote Selection Popup (teleported to body) ─────────────────── */
+.quote-selection-popup {
+  position: fixed;
+  z-index: 10003;
+  transform: translate(-50%, -100%);
+  pointer-events: auto;
+}
+
+.quote-popup-btn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 12px;
+  border: 1px solid var(--c-border, rgba(255,255,255,0.15));
+  border-radius: 6px;
+  background: var(--bg-card, #1a1e26);
+  color: var(--c-text-main, #e6e6e6);
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.35);
+  transition: background 0.12s ease, border-color 0.12s ease;
+  white-space: nowrap;
+}
+
+.quote-popup-btn:hover {
+  background: var(--c-primary-dim, rgba(168,130,255,0.12));
+  border-color: rgba(168,130,255,0.4);
+  color: #a882ff;
+}
+
+.quote-popup-btn .material-symbols-outlined {
+  font-size: 15px;
+}
+
+[data-theme="light"] .quote-popup-btn {
+  background: #ffffff;
+  border-color: #d1d5db;
+  color: #374151;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+}
+
+[data-theme="light"] .quote-popup-btn:hover {
+  background: #f3f0ff;
+  border-color: #a882ff;
+  color: #7c3aed;
+}
+
+/* Quote popup transitions */
+.quote-popup-enter-active {
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.quote-popup-leave-active {
+  transition: opacity 0.08s ease;
+}
+.quote-popup-enter-from {
+  opacity: 0;
+  transform: translate(-50%, -100%) scale(0.9);
+}
+.quote-popup-leave-to {
+  opacity: 0;
 }
 </style>

@@ -220,6 +220,16 @@ class AnthropicAdapter(LLMAdapter):
                                 "url": c.image_url
                             }
                         })
+                elif c.type == "file" and c.file_data:
+                    # PDF / 文件 → Anthropic document 内容块
+                    content_parts.append({
+                        "type": "document",
+                        "source": {
+                            "type": "base64",
+                            "media_type": c.mime_type or "application/pdf",
+                            "data": c.file_data,
+                        },
+                    })
                 elif c.type == "tool_use":
                     content_parts.append({
                         "type": "tool_use",

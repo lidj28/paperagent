@@ -4,21 +4,19 @@ import re
 from datetime import datetime
 from typing import Any
 
-import aiohttp
-
+from src.agents.crawlers.base_adapter import RobustAdapter
 from src.models.paper import Paper, PaperSource
-from src.config import get_settings
 
 
 # 检测 arXiv 链接的正则
 ARXIV_URL_PATTERN = re.compile(r'arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5}(?:v\d+)?)', re.IGNORECASE)
 
 
-class DBLPAdapter:
+class DBLPAdapter(RobustAdapter):
     """
     DBLP 数据源适配器 (v2.0)
 
-    实现 SourceAdapter 接口，用于统一 Crawler。
+    继承 RobustAdapter，获得重试、速率限制和连接池复用。
     支持从 Semantic Scholar 补充摘要。
     """
 
@@ -30,7 +28,7 @@ class DBLPAdapter:
         Args:
             enrich_abstracts: 是否从 Semantic Scholar 补充摘要
         """
-        self.settings = get_settings()
+        super().__init__()
         self.enrich_abstracts = enrich_abstracts
 
     @property
@@ -52,41 +50,32 @@ class DBLPAdapter:
 
     async def search(self, query: str, max_results: int = 50) -> list[Paper]:
         """Search papers on DBLP"""
-        papers = []
-
         params = {
             "q": query,
             "format": "json",
             "h": min(max_results, 100),
         }
 
-        async with aiohttp.ClientSession() as session:
-            try:
-                async with session.get(
-                    self.BASE_URL,
-                    params=params,
-                    timeout=aiohttp.ClientTimeout(total=self.settings.crawler.request_timeout)
-                ) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        hits = data.get("result", {}).get("hits", {}).get("hit", [])
-                        for item in hits:
-                            paper = self._parse_paper(item.get("info", {}))
-                            if paper:
-                                papers.append(paper)
+        data = await self._request_json(self.BASE_URL, params)
+        if not data:
+            return []
 
-            except Exception:
-                pass
+        papers = []
+        hits = data.get("result", {}).get("hits", {}).get("hit", [])
+        for item in hits:
+            paper = self._parse_paper(item.get("info", {}))
+            if paper:
+                papers.append(paper)
 
-        # 批量补充摘要（限制数量以避免速率限制）
+        # 批量补充摘要（限制前10篇以避免速率限制）
         if self.enrich_abstracts and papers:
-            papers = await self._enrich_abstracts_batch(papers[:20])
+            papers = await self._enrich_abstracts_batch(papers[:10])
 
         return papers
 
     async def _enrich_abstracts_batch(self, papers: list[Paper]) -> list[Paper]:
         """
-        批量从 Semantic Scholar 获取摘要
+        批量从 Semantic Scholar 获取摘要（并发限流）
 
         Args:
             papers: 需要补充摘要的论文列表
@@ -94,24 +83,27 @@ class DBLPAdapter:
         Returns:
             补充摘要后的论文列表
         """
-        async with aiohttp.ClientSession() as session:
-            tasks = [self._enrich_single_abstract(session, paper) for paper in papers]
-            enriched = await asyncio.gather(*tasks, return_exceptions=True)
+        semaphore = asyncio.Semaphore(5)
 
-            result = []
-            for paper, enriched_paper in zip(papers, enriched):
-                if isinstance(enriched_paper, Paper):
-                    result.append(enriched_paper)
-                else:
-                    result.append(paper)
+        async def enrich_with_limit(paper: Paper) -> Paper:
+            async with semaphore:
+                return await self._enrich_single_abstract(paper)
 
-            return result
+        enriched = await asyncio.gather(
+            *[enrich_with_limit(p) for p in papers],
+            return_exceptions=True,
+        )
 
-    async def _enrich_single_abstract(
-        self,
-        session: aiohttp.ClientSession,
-        paper: Paper
-    ) -> Paper:
+        result = []
+        for paper, enriched_paper in zip(papers, enriched):
+            if isinstance(enriched_paper, Paper):
+                result.append(enriched_paper)
+            else:
+                result.append(paper)
+
+        return result
+
+    async def _enrich_single_abstract(self, paper: Paper) -> Paper:
         """从 Semantic Scholar 获取单篇论文的摘要和 PDF URL"""
         # 如果已有摘要和 PDF，跳过
         if paper.abstract and paper.pdf_url and paper.pdf_url.endswith('.pdf'):
@@ -124,40 +116,37 @@ class DBLPAdapter:
                 "fields": "abstract,openAccessPdf,externalIds",
             }
 
-            async with session.get(
-                self.S2_URL,
-                params=params,
-                timeout=aiohttp.ClientTimeout(total=10)
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    results = data.get("data", [])
-                    if results:
-                        result = results[0]
-                        paper_dict = paper.model_dump()
-                        updated = False
+            data = await self._request_json(self.S2_URL, params)
+            if not data:
+                return paper
 
-                        # 补充摘要
-                        if not paper.abstract and result.get("abstract"):
-                            paper_dict["abstract"] = result["abstract"]
+            results = data.get("data", [])
+            if results:
+                result = results[0]
+                paper_dict = paper.model_dump()
+                updated = False
+
+                # 补充摘要
+                if not paper.abstract and result.get("abstract"):
+                    paper_dict["abstract"] = result["abstract"]
+                    updated = True
+
+                # 补充 PDF URL
+                if not paper.pdf_url or not paper.pdf_url.endswith('.pdf'):
+                    open_access = result.get("openAccessPdf")
+                    if open_access and open_access.get("url"):
+                        paper_dict["pdf_url"] = open_access["url"]
+                        updated = True
+                    else:
+                        # 尝试从 arXiv ID 构建
+                        external_ids = result.get("externalIds", {})
+                        arxiv_id = external_ids.get("ArXiv")
+                        if arxiv_id:
+                            paper_dict["pdf_url"] = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
                             updated = True
 
-                        # 补充 PDF URL
-                        if not paper.pdf_url or not paper.pdf_url.endswith('.pdf'):
-                            open_access = result.get("openAccessPdf")
-                            if open_access and open_access.get("url"):
-                                paper_dict["pdf_url"] = open_access["url"]
-                                updated = True
-                            else:
-                                # 尝试从 arXiv ID 构建
-                                external_ids = result.get("externalIds", {})
-                                arxiv_id = external_ids.get("ArXiv")
-                                if arxiv_id:
-                                    paper_dict["pdf_url"] = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
-                                    updated = True
-
-                        if updated:
-                            return Paper(**paper_dict)
+                if updated:
+                    return Paper(**paper_dict)
 
         except Exception:
             pass

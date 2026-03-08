@@ -4,6 +4,7 @@
 """
 import json
 import logging
+from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Query, UploadFile, File
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -169,7 +170,7 @@ async def download_file(file_id: str):
         content=content,
         media_type=file_info["mime_type"],
         headers={
-            "Content-Disposition": f'attachment; filename="{file_info["filename"]}"',
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(file_info['filename'])}",
             "Content-Length": str(len(content)),
         },
     )
@@ -417,7 +418,7 @@ async def export_and_download(req: ExportRequest):
         content=result["content"],
         media_type=result["mime_type"],
         headers={
-            "Content-Disposition": f'attachment; filename="{result["filename"]}"',
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(result['filename'])}",
         },
     )
 

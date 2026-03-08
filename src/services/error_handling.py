@@ -94,6 +94,9 @@ class AgentError:
     propagate: bool = True  # 是否向上传播
     handled: bool = False   # 是否已处理
 
+    def __str__(self) -> str:
+        return self.message
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "error_id": self.error_id,

@@ -1803,6 +1803,178 @@ class KnowledgeBaseService:
         logger.info(f"[KB] 手动重试: item={item_id}, base={base_id}")
         return True
 
+    # ================================================================
+    # 论文分析集成
+    # ================================================================
+
+    async def store_paper_insights(
+        self,
+        paper_id: str,
+        title: str,
+        evaluation: dict,
+        reading_note: str = "",
+        analysis: str = "",
+        critic_report: str = "",
+    ) -> Optional[str]:
+        """将论文分析结果存入知识库，作为可检索的知识条目
+
+        自动创建 "Paper Insights" 知识库（如不存在），
+        将论文分析的核心发现以结构化文本形式存储。
+
+        Args:
+            paper_id: 论文 ID
+            title: 论文标题
+            evaluation: 评估数据 {scores, final_score, summary, recommendation}
+            reading_note: 阅读笔记
+            analysis: 分析报告
+            critic_report: 批评报告
+
+        Returns:
+            item_id 或 None
+        """
+        # 确保 "Paper Insights" KB 存在
+        INSIGHTS_KB_NAME = "Paper Insights"
+        kb = self.db.get_knowledge_base_by_name(INSIGHTS_KB_NAME)
+        if not kb:
+            kb = self.create_knowledge_base({
+                'name': INSIGHTS_KB_NAME,
+                'description': '论文分析管道自动生成的知识积累',
+            })
+        base_id = kb['id']
+
+        # 构建结构化文本
+        scores = evaluation.get("scores", {})
+        sections = [
+            f"# {title}",
+            f"Paper ID: {paper_id}",
+            f"Overall Score: {evaluation.get('final_score', 0)}/10",
+            f"Recommendation: {evaluation.get('recommendation', 'N/A')}",
+            f"Summary: {evaluation.get('summary', '')}",
+            "",
+            f"## Scores",
+            f"- Innovation: {scores.get('innovation', 'N/A')}/10",
+            f"- Rigor: {scores.get('rigor', 'N/A')}/10",
+            f"- Clarity: {scores.get('clarity', 'N/A')}/10",
+            f"- Impact: {scores.get('impact', 'N/A')}/10",
+        ]
+        if reading_note:
+            sections.extend(["", "## Key Findings", reading_note[:2000]])
+        if analysis:
+            sections.extend(["", "## Technical Analysis", analysis[:3000]])
+        if critic_report:
+            sections.extend(["", "## Critical Review", critic_report[:2000]])
+
+        content = "\n".join(sections)
+
+        try:
+            item = await self.add_note(
+                base_id=base_id,
+                title=f"[Paper] {title[:100]}",
+                content=content,
+            )
+            logger.info(f"[KB] 论文 insights 已存储: paper={paper_id}, item={item['id']}")
+            return item['id']
+        except Exception as e:
+            logger.error(f"[KB] 存储论文 insights 失败: {e}")
+            return None
+
+    async def hyde_search(
+        self,
+        base_id: str,
+        query: str,
+        top_k: int = 5,
+        threshold: float = 0.4,
+    ) -> list[dict]:
+        """HyDE (Hypothetical Document Embeddings) 搜索
+
+        1. 用 LLM 生成一段假设性文档（如果查询描述的答案存在，它会是什么样的）
+        2. 用该假设文档的 embedding 进行向量搜索
+        3. 返回最相似的真实 chunks
+
+        适合概念性查询（如 "什么方法能解决长序列建模问题？"），
+        比直接搜索查询文本效果更好。
+
+        Args:
+            base_id: 知识库 ID
+            query: 概念性查询
+            top_k: 返回数量
+            threshold: 相似度阈值
+
+        Returns:
+            搜索结果列表
+        """
+        from src.services.llm import get_llm_service, ModelTier
+
+        llm = get_llm_service()
+
+        # Step 1: 生成假设性文档
+        hyde_prompt = f"""Given the following question, write a short paragraph (150-200 words) that would be a good answer.
+Write it as if it were an excerpt from an academic paper or technical document.
+Do not add any preamble or explanation — just write the hypothetical passage.
+
+Question: {query}"""
+
+        hypothetical_doc = await llm.generate(
+            prompt=hyde_prompt,
+            system_prompt="You are a technical writer. Generate realistic document passages.",
+            tier=ModelTier.HAIKU,
+            max_tokens=300,
+        )
+
+        if not hypothetical_doc or len(hypothetical_doc.strip()) < 20:
+            # Fallback to direct search
+            return await self.search(base_id, query, top_k, threshold)
+
+        # Step 2: 用假设文档做向量搜索
+        index = self._get_or_build_index(base_id)
+        if len(index) == 0:
+            return []
+
+        embedding_svc = self._get_embedding_for_kb(base_id)
+        hyde_embedding = embedding_svc.embed_text(hypothetical_doc)
+        raw_results = index.search(hyde_embedding, top_k * 2)
+
+        if not raw_results:
+            return []
+
+        # Step 3: 归一化分数并过滤
+        max_score = max(s for _, s in raw_results) or 1.0
+        min_score = min(s for _, s in raw_results)
+        denom = max_score - min_score
+
+        # Build item name map
+        item_ids = set()
+        for chunk_id, _ in raw_results:
+            chunk_data = index.get_item(chunk_id)
+            if chunk_data:
+                item_ids.add(chunk_data.get('item_id', ''))
+        item_name_map = self._get_item_names(item_ids)
+
+        results = []
+        for chunk_id, score in raw_results:
+            norm_score = (score - min_score) / denom if denom > 0 else 1.0
+            if norm_score < threshold:
+                continue
+            chunk_data = index.get_item(chunk_id)
+            if not chunk_data:
+                continue
+            item_id = chunk_data.get('item_id', '')
+            results.append({
+                'chunk_id': chunk_id,
+                'item_id': item_id,
+                'source_name': item_name_map.get(item_id, ''),
+                'content': chunk_data.get('content', ''),
+                'score': round(float(norm_score), 4),
+                'page': chunk_data.get('page'),
+                'metadata': json.loads(chunk_data.get('metadata_json', '{}')),
+                'hyde': True,
+            })
+            if len(results) >= top_k:
+                break
+
+        logger.info(f"[KB] HyDE 搜索: base={base_id}, query={query[:40]}..., results={len(results)}")
+        return results
+
 
 # ============================================================================
 # 全局单例

@@ -1,25 +1,30 @@
 """Semantic Scholar 数据源适配器"""
-import asyncio
-from datetime import datetime
+import logging
+from datetime import datetime, timedelta
 from typing import Any
 
-import aiohttp
-
+from src.agents.crawlers.base_adapter import RobustAdapter
 from src.models.paper import Paper, PaperSource
-from src.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
-class SemanticScholarAdapter:
+class SemanticScholarAdapter(RobustAdapter):
     """
     Semantic Scholar 数据源适配器 (v2.0)
 
-    实现 SourceAdapter 接口，用于统一 Crawler。
+    继承 RobustAdapter，获得重试、速率限制和连接池复用。
     """
 
     BASE_URL = "https://api.semanticscholar.org/graph/v1"
 
     def __init__(self):
-        self.settings = get_settings()
+        super().__init__()
+        if not self.settings.crawler.semantic_scholar_api_key:
+            logger.warning(
+                "SemanticScholar API key not set — rate limited to ~100 req/5min. "
+                "Set CRAWLER__SEMANTIC_SCHOLAR_API_KEY for higher limits."
+            )
 
     @property
     def source_name(self) -> str:
@@ -30,17 +35,55 @@ class SemanticScholarAdapter:
         return "Semantic Scholar"
 
     @property
-    def is_available(self) -> bool:
-        return True
+    def rate_limit_delay(self) -> float:
+        """无 API key 时降低请求频率"""
+        if self.settings.crawler.semantic_scholar_api_key:
+            return 0.5
+        return 3.0
 
-    async def fetch_latest(self, max_results: int = 100) -> list[Paper]:
-        """Fetch latest AI papers from Semantic Scholar"""
-        query = "artificial intelligence machine learning"
-        return await self.search(query, max_results)
+    @property
+    def default_headers(self) -> dict[str, str]:
+        headers = super().default_headers
+        api_key = self.settings.crawler.semantic_scholar_api_key
+        if api_key:
+            headers["x-api-key"] = api_key
+        return headers
+
+    async def fetch_latest(self, max_results: int = 100, days_back: int = None) -> list[Paper]:
+        """Fetch latest CS papers from Semantic Scholar
+
+        Args:
+            max_results: 最大返回数
+            days_back: 回看天数（默认从配置读取）
+        """
+        fields = "paperId,title,abstract,authors,year,publicationDate,citationCount,url,openAccessPdf,fieldsOfStudy,externalIds"
+
+        days = days_back or self.settings.crawler.semantic_scholar_days_back
+        date_from = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        date_to = datetime.now().strftime("%Y-%m-%d")
+
+        params = {
+            "query": "artificial intelligence OR machine learning OR deep learning",
+            "limit": min(max_results, 100),
+            "fields": fields,
+            "fieldsOfStudy": "Computer Science",
+            "publicationDateOrYear": f"{date_from}:{date_to}",
+            "sort": "publicationDate:desc",
+        }
+
+        data = await self._request_json(f"{self.BASE_URL}/paper/search", params)
+        if not data:
+            return []
+
+        papers = []
+        for item in data.get("data", []):
+            paper = self._parse_paper(item)
+            if paper:
+                papers.append(paper)
+        return papers
 
     async def search(self, query: str, max_results: int = 50) -> list[Paper]:
         """Search papers on Semantic Scholar"""
-        papers = []
         fields = "paperId,title,abstract,authors,year,publicationDate,citationCount,url,openAccessPdf,fieldsOfStudy,externalIds"
 
         params = {
@@ -50,29 +93,15 @@ class SemanticScholarAdapter:
             "fieldsOfStudy": "Computer Science",
         }
 
-        headers = {}
-        api_key = getattr(self.settings.crawler, 'semantic_scholar_api_key', None)
-        if api_key:
-            headers["x-api-key"] = api_key
+        data = await self._request_json(f"{self.BASE_URL}/paper/search", params)
+        if not data:
+            return []
 
-        async with aiohttp.ClientSession() as session:
-            try:
-                async with session.get(
-                    f"{self.BASE_URL}/paper/search",
-                    params=params,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=self.settings.crawler.request_timeout)
-                ) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        for item in data.get("data", []):
-                            paper = self._parse_paper(item)
-                            if paper:
-                                papers.append(paper)
-
-            except Exception:
-                pass
-
+        papers = []
+        for item in data.get("data", []):
+            paper = self._parse_paper(item)
+            if paper:
+                papers.append(paper)
         return papers
 
     def _parse_paper(self, data: dict[str, Any]) -> Paper | None:

@@ -10,6 +10,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import AsyncGenerator, Optional
+from urllib.parse import urlparse
 import uuid
 import numpy as np
 
@@ -34,6 +35,111 @@ from src.services.rag import (
     get_embedding_service,
 )
 from src.services.llm import get_llm_service, ModelTier
+from src.services.llm_adapters.url_utils import is_openai_compatible
+
+
+# =============================================================================
+# Thinking / Reasoning helpers (align with Cherry Studio)
+# =============================================================================
+
+_REASONING_MODEL_PATTERNS = [
+    # OpenAI
+    r"^o1", r"^o3", r"^gpt-5",
+    # Claude
+    r"claude-3[.-]7-sonnet", r"claude-sonnet-4", r"claude-opus-4", r"claude-haiku-4",
+    # Gemini
+    r"gemini.*thinking", r"gemini-2\.5", r"gemini-3",
+    # Qwen
+    r"qwen.*thinking", r"qwq", r"qvq", r"qwen3", r"qwen-plus", r"qwen-turbo",
+    # DeepSeek
+    r"deepseek-v3", r"deepseek-chat", r"deepseek.*reasoner",
+    # Doubao
+    r"doubao.*thinking", r"doubao-seed",
+    # Others
+    r"hunyuan.*t1", r"hunyuan-a13b",
+    r"glm-z1", r"glm-4\.[567]",
+    r"grok-[34]", r"mimo-v2", r"kimi-k2",
+    r"reasoning", r"reasoner", r"think",
+]
+
+
+def _is_reasoning_model(model_id: Optional[str]) -> bool:
+    if not model_id:
+        # Unknown model: allow reasoning params rather than silently dropping
+        return True
+    model_lower = model_id.lower()
+    return any(re.search(pattern, model_lower) for pattern in _REASONING_MODEL_PATTERNS)
+
+
+def _normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
+    if not effort:
+        return None
+    effort_raw = effort.lower()
+    if effort_raw in {"off", "none"}:
+        return None
+    if effort_raw in {"low", "medium", "high"}:
+        return effort_raw
+    if effort_raw in {"very_high", "xhigh"}:
+        return "high"
+    if effort_raw in {"auto", "default"}:
+        return "medium"
+    return "medium"
+
+
+def _build_chat_completions_reasoning_params(
+    provider_type: Optional[str],
+    model_id: Optional[str],
+    reasoning_effort: Optional[str],
+) -> dict:
+    """Build reasoning params for OpenAI-compatible Chat Completions (Cherry Studio alignment)."""
+    effort = _normalize_reasoning_effort(reasoning_effort)
+    if not effort:
+        return {}
+    if not _is_reasoning_model(model_id):
+        return {}
+
+    pt = (provider_type or "").lower()
+
+    # OpenRouter uses reasoning: { effort }
+    if pt == "openrouter":
+        return {"reasoning": {"effort": effort}}
+
+    # OpenAI-compatible providers use camelCase reasoningEffort (Cherry Studio)
+    if pt and is_openai_compatible(pt):
+        return {"reasoningEffort": effort}
+
+    return {}
+
+
+def _should_use_responses_api(provider_type: Optional[str], api_host: Optional[str]) -> bool:
+    """Prefer Responses API only for official OpenAI hosts."""
+    pt = (provider_type or "").lower()
+    if pt not in {"openai-response", "openai-responses"}:
+        return False
+    if not api_host:
+        return True
+    host = api_host.strip()
+    if not host.startswith(("http://", "https://")):
+        host = f"https://{host}"
+    parsed = urlparse(host)
+    hostname = parsed.hostname or ""
+    return hostname.endswith("openai.com")
+
+
+def _resolve_regenerate_reasoning_effort(
+    requested_effort: Optional[str],
+    regenerate: bool,
+    cache_key: str,
+    last_efforts: dict[str, str],
+) -> Optional[str]:
+    """Resolve reasoning effort for regenerate requests using a per-thread/session cache."""
+    effort = _normalize_reasoning_effort(requested_effort)
+    if effort:
+        last_efforts[cache_key] = effort
+        return effort
+    if regenerate and cache_key in last_efforts:
+        return last_efforts[cache_key]
+    return None
 
 
 # =============================================================================
@@ -346,6 +452,8 @@ class PDFChatService:
         # 内存中的索引缓存
         self._session_indexes: dict[str, VectorIndex] = {}
         self._session_chunks: dict[str, list[dict]] = {}
+        # Remember last reasoning effort per thread/session for regenerate retries
+        self._last_reasoning_effort: dict[str, str] = {}
 
     def _strip_tool_result_leaks(
         self,
@@ -393,9 +501,9 @@ class PDFChatService:
     ) -> str:
         """Resolve provider type for adapters (handles OpenAI o-series routing).
 
-        When user explicitly configured the model as openai-response (endpointType),
-        we preserve that choice. Only auto-detected o-series upgrades get downgraded
-        for proxy hosts.
+        对齐 LLMService._effective_provider_type() 逻辑:
+        - openai-response 只在直连 openai.com 时使用
+        - 第三方代理统一用 Chat Completions（代理内部自动转换）
         """
         if not provider_type:
             return ""
@@ -405,25 +513,18 @@ class PDFChatService:
         is_direct_openai = not api_host or "api.openai.com" in (api_host or "")
 
         effective = pt
-        auto_upgraded = False  # Track if we auto-upgraded from openai to openai-response
-        if pt == "openai":
-            if re.match(r"^o\d", model_lower) and is_direct_openai:
-                effective = "openai-response"
-                auto_upgraded = True
-                logger.info(
-                    f"[PDF Chat] Detected OpenAI reasoning model {model_id} (direct), "
-                    "switching to openai-response adapter"
-                )
-            elif re.match(r"^o\d", model_lower):
-                logger.info(
-                    f"[PDF Chat] Detected reasoning model {model_id} via proxy {api_host}, "
-                    "keeping openai-chat adapter"
-                )
 
-        # Only downgrade auto-detected openai-response for proxies.
-        # If user explicitly set endpointType=openai-response, respect their choice.
-        if auto_upgraded and effective == "openai-response" and not is_direct_openai:
-            logger.warning(
+        # 自动检测 o-series 模型 → 直连 OpenAI 时升级为 openai-response
+        if pt == "openai" and re.match(r"^o\d", model_lower) and is_direct_openai:
+            effective = "openai-response"
+            logger.info(
+                f"[PDF Chat] Detected OpenAI reasoning model {model_id} (direct), "
+                "switching to openai-response adapter"
+            )
+
+        # 所有 openai-response（无论显式还是自动检测）在代理场景下一律降级
+        if effective in ("openai-response", "openai-responses") and not is_direct_openai:
+            logger.info(
                 f"[PDF Chat] openai-response adapter not compatible with proxy {api_host}, "
                 "downgrading to openai-chat"
             )
@@ -558,6 +659,12 @@ class PDFChatService:
             return
 
         # 识别查询意图
+        # Resolve reasoning effort for retries (align with Cherry Studio behavior)
+        effort_key = thread_id or session_id
+        effective_reasoning_effort = _resolve_regenerate_reasoning_effort(
+            reasoning_effort, regenerate, effort_key, self._last_reasoning_effort
+        )
+
         intent = await self._classify_intent(message, selection)
         yield {"type": "intent", "intent": intent.value}
 
@@ -824,7 +931,7 @@ class PDFChatService:
                 mcp_mode,
                 system_prompt=system_prompt_text,
                 user_prompt=user_prompt,
-                reasoning_effort=reasoning_effort,
+                reasoning_effort=effective_reasoning_effort,
                 image_urls=attachment_image_urls,
                 kb_tool_ids=_kb_tool_ids,
             ):
@@ -1588,7 +1695,7 @@ class PDFChatService:
             import json as _json
             from src.services.llm_adapters import format_provider_url
 
-            prefer_responses = self._is_responses_api(provider_type)
+            prefer_responses = _should_use_responses_api(provider_type, api_host)
             text_content = user_prompt or prompt
 
             # 格式化 URL
@@ -2076,10 +2183,12 @@ class PDFChatService:
         from src.services.llm_adapters import (
             create_adapter_for_provider,
             CompletionRequest,
+            CompletionResponse,
             Message,
             MessageRole,
             MessageContent,
             ToolDefinition,
+            UsageInfo,
         )
 
         logger.info(
@@ -2179,14 +2288,54 @@ class PDFChatService:
                     extra=extra_params,
                 )
 
-                response = await adapter.complete(request)
+                # 使用流式调用以实时展示思考过程（而非 complete 一次性返回）
+                thinking_started_round = False
+                thinking_has_text_round = False
+                text_parts = []
+                final_tool_calls = None
+                final_usage = None
 
-                # Emit thinking events if reasoning content present
-                if response.thinking_content:
-                    yield {"type": "thinking_start"}
-                    yield {"type": "thinking_delta", "content": response.thinking_content}
+                async for chunk in adapter.stream(request):
+                    # 流式思考内容 → 实时推送前端
+                    if chunk.thinking:
+                        if chunk.thinking == "__reasoning_start__":
+                            # 代理返回 reasoning 输出项但无 summary 文本
+                            if not thinking_started_round:
+                                thinking_started_round = True
+                                yield {"type": "thinking_start"}
+                                has_yielded_content = True
+                        else:
+                            # 实际思考文本（含 batch summary 回退文本）
+                            if not thinking_started_round:
+                                thinking_started_round = True
+                                yield {"type": "thinking_start"}
+                                has_yielded_content = True
+                            yield {"type": "thinking_delta", "content": chunk.thinking}
+                            thinking_has_text_round = True
+                    # 流式文本 — Cherry Studio 模式：文本到达时关闭思考
+                    if chunk.text:
+                        if thinking_started_round:
+                            yield {"type": "thinking_complete"}
+                            thinking_started_round = False
+                        text_parts.append(chunk.text)
+                    # 最终 chunk 携带工具调用和 usage
+                    if chunk.is_final:
+                        final_tool_calls = chunk.tool_calls
+                        final_usage = chunk.usage
+
+                # 安全关闭
+                if thinking_started_round:
                     yield {"type": "thinking_complete"}
-                    has_yielded_content = True
+
+                # 构造等效 response 对象以复用后续逻辑
+                response = CompletionResponse(
+                    text="".join(text_parts),
+                    usage=final_usage or UsageInfo(input_tokens=0, output_tokens=0, total_tokens=0),
+                    tool_calls=final_tool_calls or [],
+                    finish_reason="completed",
+                    model=model_id or "",
+                    thinking_content="",
+                )
 
                 logger.info(
                     f"[PDF Chat] LLM响应: text_length={len(response.text or '')}, "
@@ -2422,7 +2571,7 @@ class PDFChatService:
         # Provider-specific handling first
         if pt == "openai-response":
             return wrap_newapi_params({
-                "reasoning": {"effort": effort, "summary": "concise"},
+                "reasoning": {"effort": effort, "summary": "detailed"},
             })
 
         if pt in ("openrouter",):
@@ -2504,7 +2653,7 @@ class PDFChatService:
         import json as _json
         from src.services.llm_adapters import format_provider_url
 
-        prefer_responses = self._is_responses_api(provider_type)
+        prefer_responses = _should_use_responses_api(provider_type, api_host)
 
         # 构建 base URL（与 Cherry Studio 保持一致）
         raw_host = api_host or ""
@@ -2687,7 +2836,7 @@ class PDFChatService:
         import json as _json
         from src.services.llm_adapters import format_provider_url
 
-        use_responses = self._is_responses_api(provider_type)
+        use_responses = _should_use_responses_api(provider_type, api_host)
 
         # 格式化 URL
         base_url = format_provider_url(provider_type, api_host) if api_host else api_host
@@ -2698,9 +2847,11 @@ class PDFChatService:
 
         user_text = user_prompt or prompt
 
-        # Normalize effort
+        # Normalize effort (very_high/xhigh → high)
         effort = reasoning_effort.lower() if reasoning_effort else "medium"
-        if effort not in ("low", "medium", "high"):
+        if effort in ("very_high", "xhigh"):
+            effort = "high"
+        elif effort not in ("low", "medium", "high"):
             effort = "medium"
 
         # Cherry Studio headers
@@ -2749,7 +2900,7 @@ class PDFChatService:
                     "max_output_tokens": 4096,
                     "reasoning": {
                         "effort": effort,
-                        "summary": "concise",
+                        "summary": "detailed",
                     },
                 }
 
@@ -2757,6 +2908,7 @@ class PDFChatService:
                 logger.info(f"[PDF Chat] httpx POST {url} (Responses + thinking, effort={effort})")
 
                 has_content = False
+                thinking_has_text = False  # 是否收到了实际的思考文本
                 async with httpx.AsyncClient(timeout=180.0) as hc:
                     async with hc.stream(
                         "POST", url, headers=headers,
@@ -2779,12 +2931,37 @@ class PDFChatService:
                             except _json.JSONDecodeError:
                                 continue
                             evt_type = event.get("type", "")
+
+                            # === 推理输出项开始（所有代理都会发送） ===
+                            if evt_type == "response.output_item.added":
+                                item = event.get("item", {})
+                                if item.get("type") == "reasoning" and not thinking_started:
+                                    thinking_started = True
+                                    yield {"type": "thinking_start"}
+
+                            # === 推理输出项完成 — 提取批量 summary 文本（Cherry Studio 模式） ===
+                            elif evt_type == "response.output_item.done":
+                                item = event.get("item", {})
+                                if item.get("type") == "reasoning":
+                                    # Cherry Studio: 不在 output_item.done 关闭思考
+                                    # 提取 item.summary 中的批量文本作为回退
+                                    summary_list = item.get("summary", [])
+                                    if summary_list:
+                                        for s in summary_list:
+                                            if s.get("type") == "summary_text" and s.get("text"):
+                                                if not thinking_started:
+                                                    thinking_started = True
+                                                    yield {"type": "thinking_start"}
+                                                yield {"type": "thinking_delta", "content": s["text"]}
+                                                thinking_has_text = True
+                                                has_content = True
+
                             # Reasoning summary part separator (Cherry Studio alignment)
-                            if evt_type == "response.reasoning_summary_part.added":
+                            elif evt_type == "response.reasoning_summary_part.added":
                                 if thinking_started:
-                                    # Inject separator between reasoning parts
                                     yield {"type": "thinking_delta", "content": "\n\n"}
-                            # Reasoning text (thinking content)
+
+                            # Reasoning text (thinking content — 部分代理支持)
                             elif evt_type in (
                                 "response.reasoning_text.delta",
                                 "response.reasoning_summary_text.delta",
@@ -2793,9 +2970,12 @@ class PDFChatService:
                                     thinking_started = True
                                     yield {"type": "thinking_start"}
                                 yield {"type": "thinking_delta", "content": event.get("delta", "")}
+                                thinking_has_text = True
                                 has_content = True
+
                             # Normal text output
                             elif evt_type == "response.output_text.delta":
+                                # 安全检查：如果因为某种原因思考还没关闭，在此关闭
                                 if thinking_started:
                                     yield {"type": "thinking_complete"}
                                     thinking_started = False
@@ -2803,6 +2983,7 @@ class PDFChatService:
                                 if delta:
                                     has_content = True
                                     yield {"type": "chunk", "content": delta}
+
                             elif evt_type == "response.completed":
                                 break
 
@@ -2837,8 +3018,8 @@ class PDFChatService:
                 "messages": sdk_messages,
                 "stream": True,
                 "max_tokens": 4096,
-                "reasoning_effort": effort,
             }
+            body.update(_build_chat_completions_reasoning_params(provider_type, model_id, effort))
 
             url = f"{base_url}/chat/completions"
             logger.info(f"[PDF Chat] httpx POST {url} (Chat Completions + thinking, effort={effort})")

@@ -233,7 +233,10 @@ export interface Message {
     type?: string
     page?: number
     bbox?: number[]
+    highlightRects?: Array<{ left: number; top: number; width: number; height: number }>
+    captureScale?: number
     regionImageBase64?: string
+    elementType?: string
   }>
 }
 

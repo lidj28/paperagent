@@ -400,10 +400,14 @@ PDF分析内容：
     # ==================== v2.0 契约化输出方法 ====================
 
     async def read_to_note(self, paper: Paper, pdf_content: Optional[str] = None) -> ReadingNote:
-        """生成符合契约的ReadingNote输出
+        """生成符合契约的ReadingNote输出（支持可选工具调用）
 
         这是Reader的主要输出接口，生成类型安全的结构化阅读笔记。
         输出保证只包含事实信息，不包含评价性判断。
+
+        工具调用（可选）：
+        - search_papers_s2: 搜索相关论文，丰富 key_references
+        - search_analyzed_papers: 查阅已分析的相似论文
 
         Args:
             paper: 论文对象
@@ -423,12 +427,13 @@ PDF分析内容：
         # 构建提取提示词（纯事实提取，禁止评价）
         extraction_prompt = self._build_extraction_prompt(paper, paper_type_str, pdf_content)
 
-        # 调用LLM进行结构化提取
-        tier = ModelTier.SONNET if pdf_content else ModelTier.HAIKU
-        response = await self.llm.generate(
+        # 使用工具增强的 LLM 调用
+        # Reader 的工具主要用于搜索相关工作上下文（可选，不强制）
+        # call_with_tools 在无工具可用时自动回退到 plain generate
+        response, tool_calls = await self.call_with_tools(
             prompt=extraction_prompt,
             system_prompt=self._get_extraction_system_prompt(),
-            tier=tier,
+            max_tool_rounds=2,  # Reader 工具使用保守，最多2轮
         )
 
         # 解析响应为结构化数据
@@ -439,6 +444,12 @@ PDF分析内容：
             self._parse_claims(extracted_data.get("contributions", [])),
             extracted_data.get("notes", []),
         )
+
+        # 如果工具搜索到了相关论文，丰富 key_references
+        key_references = extracted_data.get("key_references", [])
+        if tool_calls:
+            key_references = self._enrich_references_from_tools(key_references, tool_calls)
+
         reading_note = ReadingNote(
             paper_id=paper_id,
             paper_type=paper_type,
@@ -453,28 +464,32 @@ PDF分析内容：
             claimed_improvements=self._parse_claims(extracted_data.get("improvements", [])),
             acknowledged_limitations=self._parse_limitations(extracted_data.get("limitations", [])),
             future_work=extracted_data.get("future_work", []),
-            key_references=extracted_data.get("key_references", []),
+            key_references=key_references,
             compared_methods=extracted_data.get("compared_methods", []),
             code_available=extracted_data.get("code_available", False),
             code_url=extracted_data.get("code_url"),
             data_available=extracted_data.get("data_available", False),
             extraction_confidence=extracted_data.get("confidence", 0.8),
             extraction_notes=extraction_notes,
+            figure_references=extracted_data.get("figure_references", []),
         )
 
         # 记忆这次阅读
         if self._memory_system:
-            self._memory_system.remember(
-                type="reading_note",
-                content={
-                    "paper_id": paper_id,
-                    "title": title,
-                    "paper_type": paper_type_str,
-                    "contributions_count": len(reading_note.main_contributions),
-                },
-                importance=0.7,
-                tags=["reading_note", paper_type_str],
-            )
+            try:
+                self._memory_system.remember(
+                    type="result",
+                    content={
+                        "paper_id": paper_id,
+                        "title": title,
+                        "paper_type": paper_type_str,
+                        "contributions_count": len(reading_note.main_contributions),
+                    },
+                    importance=0.7,
+                    tags=["reading_note", paper_type_str],
+                )
+            except Exception:
+                pass  # 记忆系统错误不影响主流程
 
         return reading_note
 
@@ -511,16 +526,21 @@ PDF分析内容：
         # 构建PDF分析提示词
         extraction_prompt = self._build_pdf_extraction_prompt(paper, paper_type_str)
 
-        # 使用LLM的原生PDF分析能力
-        response = await self.llm.analyze_pdf(
-            pdf_path=path,
+        # 使用带工具的PDF分析（可搜索相关论文、查询知识库）
+        response, tool_calls = await self.call_with_tools_pdf(
             prompt=extraction_prompt,
+            pdf_path=str(path),
             system_prompt=self._get_extraction_system_prompt(),
-            tier=ModelTier.SONNET,  # PDF分析需要严谨
+            max_tool_rounds=2,  # Reader保守，最多2轮工具调用
         )
 
         # 解析响应为结构化数据
         extracted_data = self._parse_extraction_response(response, paper, paper_type)
+
+        # 如果工具搜索到了相关论文，丰富 key_references
+        key_references = extracted_data.get("key_references", [])
+        if tool_calls:
+            key_references = self._enrich_references_from_tools(key_references, tool_calls)
 
         # 构建ReadingNote
         contributions, extraction_notes = self._ensure_contributions(
@@ -541,29 +561,33 @@ PDF分析内容：
             claimed_improvements=self._parse_claims(extracted_data.get("improvements", [])),
             acknowledged_limitations=self._parse_limitations(extracted_data.get("limitations", [])),
             future_work=extracted_data.get("future_work", []),
-            key_references=extracted_data.get("key_references", []),
+            key_references=key_references,
             compared_methods=extracted_data.get("compared_methods", []),
             code_available=extracted_data.get("code_available", False),
             code_url=extracted_data.get("code_url"),
             data_available=extracted_data.get("data_available", False),
             extraction_confidence=extracted_data.get("confidence", 0.85),  # PDF分析置信度较高
             extraction_notes=extraction_notes or ["Extracted from PDF with native analysis"],
+            figure_references=extracted_data.get("figure_references", []),
         )
 
         # 记忆这次阅读
         if self._memory_system:
-            self._memory_system.remember(
-                type="reading_note",
-                content={
-                    "paper_id": paper_id,
-                    "title": title,
-                    "paper_type": paper_type_str,
-                    "source": "pdf_native",
-                    "contributions_count": len(reading_note.main_contributions),
-                },
-                importance=0.8,  # PDF分析更完整，重要性更高
-                tags=["reading_note", paper_type_str, "pdf"],
-            )
+            try:
+                self._memory_system.remember(
+                    type="result",
+                    content={
+                        "paper_id": paper_id,
+                        "title": title,
+                        "paper_type": paper_type_str,
+                        "source": "pdf_native",
+                        "contributions_count": len(reading_note.main_contributions),
+                    },
+                    importance=0.8,  # PDF分析更完整，重要性更高
+                    tags=["reading_note", paper_type_str, "pdf"],
+                )
+            except Exception:
+                pass
 
         return reading_note
 
@@ -668,25 +692,29 @@ PDF分析内容：
                 f"Extracted with Unstructured ({parsed_doc.parse_strategy})",
                 f"Tables: {parsed_doc.table_count}, Figures: {parsed_doc.figure_count}",
             ],
+            figure_references=extracted_data.get("figure_references", []),
         )
 
         # 记忆这次阅读
         if self._memory_system:
-            self._memory_system.remember(
-                type="reading_note",
-                content={
-                    "paper_id": paper_id,
-                    "title": title,
-                    "paper_type": paper_type_str,
-                    "source": "structured_pdf",
-                    "parse_strategy": parsed_doc.parse_strategy,
-                    "tables_extracted": parsed_doc.table_count,
-                    "figures_extracted": parsed_doc.figure_count,
-                    "contributions_count": len(reading_note.main_contributions),
-                },
-                importance=0.85,  # 结构化解析更完整
-                tags=["reading_note", paper_type_str, "pdf", "structured"],
-            )
+            try:
+                self._memory_system.remember(
+                    type="result",
+                    content={
+                        "paper_id": paper_id,
+                        "title": title,
+                        "paper_type": paper_type_str,
+                        "source": "structured_pdf",
+                        "parse_strategy": parsed_doc.parse_strategy,
+                        "tables_extracted": parsed_doc.table_count,
+                        "figures_extracted": parsed_doc.figure_count,
+                        "contributions_count": len(reading_note.main_contributions),
+                    },
+                    importance=0.85,  # 结构化解析更完整
+                    tags=["reading_note", paper_type_str, "pdf", "structured"],
+                )
+            except Exception:
+                pass
 
         return reading_note
 
@@ -772,9 +800,55 @@ PDF分析内容：
 1. 图表中的信息（架构图、结果表格、对比图等）
 2. 数学公式和算法伪代码
 3. 实验结果的具体数值
+4. **标注页码**：在 location 字段使用 `p.N` 格式标注内容所在页码（如 `"p.3, Section 3.1"`），图表引用记录在 `figure_references` 中
 
 严格按照系统提示词中的JSON格式输出。
 特别注意：confidence字段只能使用小写值 "explicit"、"inferred" 或 "uncertain"。"""
+
+    def _enrich_references_from_tools(
+        self,
+        existing_refs: list[str],
+        tool_calls: list[dict],
+    ) -> list[str]:
+        """将工具搜索结果中的论文标题合并到 key_references
+
+        Args:
+            existing_refs: LLM 提取的引用列表
+            tool_calls: 工具调用历史
+
+        Returns:
+            合并后的引用列表
+        """
+        merged = list(existing_refs)
+        seen = {ref.lower() for ref in merged}
+
+        for call in tool_calls:
+            name = call.get("name", "")
+            result = call.get("result", "")
+
+            if name in ("search_papers_s2", "search_analyzed_papers"):
+                if isinstance(result, str):
+                    try:
+                        data = json.loads(result)
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                else:
+                    data = result
+
+                papers = []
+                if isinstance(data, list):
+                    papers = data
+                elif isinstance(data, dict):
+                    papers = data.get("papers", data.get("results", []))
+
+                for p in papers[:5]:
+                    if isinstance(p, dict):
+                        title = p.get("title", "")
+                        if title and title.lower() not in seen:
+                            seen.add(title.lower())
+                            merged.append(title)
+
+        return merged
 
     def _get_extraction_system_prompt(self) -> str:
         """获取纯事实提取的系统提示词"""
@@ -793,6 +867,7 @@ PDF分析内容：
 - ✓ 只提取论文明确陈述的内容
 - ✓ 使用引述方式（"作者声称..."、"论文提到..."）
 - ✓ 保持中立客观的语气
+- ✓ **引用时标注页码**：论文文本中包含 `--- Page N ---` 标记，请在 location 中用 `p.N` 格式标注页码（如 `"p.3, Section 3.1"`）
 
 ## 输出格式
 必须输出有效的JSON，严格按照以下结构：
@@ -803,7 +878,7 @@ PDF分析内容：
   "contributions": [
     {
       "claim": "贡献内容",
-      "location": "论文位置（如abstract/section1）",
+      "location": "p.1, abstract",
       "confidence": "explicit"
     }
   ],
@@ -811,7 +886,7 @@ PDF分析内容：
     "name": "方法名称",
     "description": "方法描述",
     "components": ["组件1", "组件2"],
-    "novelty_claims": [{"claim": "创新点", "location": "位置", "confidence": "explicit"}]
+    "novelty_claims": [{"claim": "创新点", "location": "p.3, Section 3", "confidence": "explicit"}]
   },
   "experiments": {
     "datasets": ["数据集1", "数据集2"],
@@ -820,7 +895,7 @@ PDF分析内容：
     "main_results": {"指标": "结果"},
     "ablation_studies": ["消融1"]
   },
-  "improvements": [{"claim": "改进内容", "location": "位置", "confidence": "explicit"}],
+  "improvements": [{"claim": "改进内容", "location": "p.5, Table 1", "confidence": "explicit"}],
   "limitations": ["局限1", "局限2"],
   "future_work": ["未来工作1"],
   "key_references": ["关键引用1"],
@@ -829,7 +904,11 @@ PDF分析内容：
   "code_url": "https://...",
   "data_available": false,
   "confidence": 0.8,
-  "notes": ["提取备注"]
+  "notes": ["提取备注"],
+  "figure_references": [
+    {"figure_id": "Figure 1", "page": 3, "description": "模型整体架构图"},
+    {"figure_id": "Table 2", "page": 6, "description": "主实验结果对比"}
+  ]
 }
 ```
 
@@ -839,7 +918,20 @@ PDF分析内容：
 - "inferred" - 从上下文合理推断
 - "uncertain" - 不确定，需要验证
 
-绝对不要使用括号格式如[EXPLICIT]，那只用于内联文本标注。"""
+绝对不要使用括号格式如[EXPLICIT]，那只用于内联文本标注。
+
+## 页码引用规则
+- 文本中 `--- Page N ---` 后的内容属于第 N 页
+- 在 location 字段使用 `p.N` 格式（如 `"p.3, Section 3.1"`）
+- 图表引用请记录在 `figure_references` 中，包含 page（页码数字）和 description
+
+## 工具使用（可选）
+如果你有工具可用，你可以在信息不足时搜索相关论文来补充上下文：
+- **search_papers_s2**: 搜索该领域的相关论文，帮助理解研究背景
+- **search_analyzed_papers**: 查看本系统已分析过的类似论文
+
+注意：工具使用是可选的。你的核心职责仍然是从论文本身提取信息。
+只在你认为背景信息不足以理解论文内容时才使用工具。"""
 
     def _build_extraction_prompt(
         self,
@@ -875,6 +967,7 @@ PDF分析内容：
 2. 使用中立语言，避免评价性词汇
 3. 严格按照系统提示词中的JSON格式输出
 4. confidence字段只能使用小写值："explicit"、"inferred" 或 "uncertain"
+5. 文本包含 `--- Page N ---` 页码标记，在 location 字段使用 `p.N` 格式标注页码
 
 请输出JSON："""
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, provide, computed } from 'vue'
+import { ref, provide, computed, onUnmounted } from 'vue'
 import TopBar from './TopBar.vue'
 import Sidebar from './Sidebar.vue'
 
@@ -73,6 +73,10 @@ const gridStyle = computed(() => ({
 
 provide('sidebarCollapsed', sidebarCollapsed)
 provide('toggleSidebar', toggleSidebar)
+
+onUnmounted(() => {
+  if (isResizing.value) stopResize()
+})
 </script>
 
 <template>
@@ -86,9 +90,11 @@ provide('toggleSidebar', toggleSidebar)
     <div class="sidebar-resizer" @mousedown="startResize"></div>
     <main class="main-view">
       <router-view v-slot="{ Component }">
-        <KeepAlive include="PdfChatView">
-          <component :is="Component" />
-        </KeepAlive>
+        <Transition name="page-fade" mode="out-in">
+          <KeepAlive include="PdfChatView">
+            <component :is="Component" />
+          </KeepAlive>
+        </Transition>
       </router-view>
     </main>
   </div>
@@ -136,5 +142,19 @@ provide('toggleSidebar', toggleSidebar)
 
 .is-resizing {
   cursor: col-resize;
+}
+
+/* ===================== PAGE TRANSITION ===================== */
+.page-fade-enter-active,
+.page-fade-leave-active {
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.page-fade-enter-from {
+  opacity: 0;
+  transform: translateY(6px);
+}
+.page-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-6px);
 }
 </style>

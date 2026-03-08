@@ -174,8 +174,8 @@ class LLMService:
 
     # 熔断器配置
     CIRCUIT_CONFIG = CircuitBreakerConfig(
-        failure_threshold=5,      # 5次失败后熔断
-        recovery_timeout=60.0,    # 60秒后尝试恢复
+        failure_threshold=10,     # 10次失败后熔断（批量分析时upstream偶尔400）
+        recovery_timeout=30.0,    # 30秒后尝试恢复（降低等待时间）
         success_threshold=2,      # 2次成功后关闭熔断
         half_open_max_calls=3,    # 半开状态最多3次测试
     )
@@ -252,14 +252,122 @@ class LLMService:
         self._circuit_breaker.reset()
         logger.info("LLM服务熔断器已重置")
 
+    # 默认模型映射（仅在用户未配置 provider 时使用）
+    _DEFAULT_MODEL_MAP = {
+        ModelTier.OPUS: "claude-sonnet-4-6",
+        ModelTier.SONNET: "claude-sonnet-4-6",
+        ModelTier.HAIKU: "claude-haiku-4-5-20251001",
+    }
+
     def _get_model_name(self, tier: ModelTier) -> str:
-        """Get model name from tier"""
-        model_map = {
-            ModelTier.OPUS: "claude-sonnet-4-20250514",
-            ModelTier.SONNET: "claude-sonnet-4-20250514",
-            ModelTier.HAIKU: "claude-haiku-3-5-20241022",
+        """Get model name from tier — 优先使用用户配置的活跃模型"""
+        try:
+            resolved = self._resolve_provider_config()
+            if resolved and resolved.get("model_id"):
+                return resolved["model_id"]
+        except Exception:
+            pass
+        return self._DEFAULT_MODEL_MAP.get(tier, "claude-sonnet-4-6")
+
+    def _resolve_provider_config(
+        self,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+    ) -> dict | None:
+        """从数据库解析 provider 配置
+
+        优先级：
+        1. 显式传入的 provider_id + model_id
+        2. 数据库中的 active model 设置
+        3. 返回 None（调用方使用默认值）
+
+        Returns:
+            {"provider_id": ..., "model_id": ..., "provider_type": ...,
+             "api_host": ..., "api_key": ...} 或 None
+        """
+        try:
+            from src.services.database import get_database
+            db = get_database()
+        except Exception:
+            return None
+
+        actual_provider_id = provider_id
+        actual_model_id = model_id
+
+        # 如果没有显式指定，尝试从 active model 获取
+        if not actual_provider_id:
+            active_model = db.get_active_model()
+            if active_model:
+                actual_provider_id = active_model.get("providerId")
+                if not actual_model_id:
+                    actual_model_id = active_model.get("modelId")
+
+        if not actual_provider_id:
+            return None
+
+        # 查找 provider 配置
+        provider_config = db.get_llm_provider(actual_provider_id)
+        if not provider_config or not provider_config.get("enabled"):
+            return None
+
+        # 从 provider 的 models 列表中查找对应模型的 endpointType
+        models = provider_config.get("models") or []
+        model_endpoint_type = None
+
+        # 如果还没有 model_id，使用 provider 的第一个模型
+        if not actual_model_id:
+            if models:
+                actual_model_id = models[0].get("id") or models[0].get("name")
+
+        if not actual_model_id:
+            return None
+
+        # 查找当前模型的 endpointType（如 "openai-response"）
+        for m in models:
+            mid = m.get("id") or m.get("name")
+            if mid == actual_model_id:
+                model_endpoint_type = m.get("endpointType")
+                break
+
+        return {
+            "provider_id": actual_provider_id,
+            "model_id": actual_model_id,
+            "provider_type": provider_config.get("type"),   # 原始 provider type
+            "endpoint_type": model_endpoint_type,            # model endpointType
+            "api_host": provider_config.get("apiHost"),
+            "api_key": provider_config.get("apiKey"),
         }
-        return model_map.get(tier, "claude-sonnet-4-20250514")
+
+    @staticmethod
+    def _effective_provider_type(
+        provider_type: str,
+        endpoint_type: str | None,
+        api_host: str | None,
+    ) -> str:
+        """根据主机判断实际使用的 adapter 类型
+
+        对齐 PDF Reader 的 _should_use_responses_api() 逻辑:
+        - 只有直连 openai.com 时才使用 Responses API
+        - 第三方代理统一用 Chat Completions（代理内部自动转换）
+        """
+        if not endpoint_type or endpoint_type.lower() not in (
+            "openai-response",
+            "openai-responses",
+        ):
+            return provider_type or ""
+
+        # endpointType 指定了 openai-response，检查是否直连 OpenAI
+        if not api_host:
+            return endpoint_type  # 无自定义主机 → 默认 OpenAI
+
+        from urllib.parse import urlparse
+
+        hostname = urlparse(api_host.strip()).hostname or ""
+        if hostname.endswith("openai.com"):
+            return endpoint_type  # 官方 OpenAI → Responses API
+
+        # 第三方代理 → 降级为 Chat Completions
+        return provider_type or "openai"
 
     async def _call_cli(
         self,
@@ -494,18 +602,32 @@ class LLMService:
             provider_id: LLM提供商ID（如果提供则覆盖默认）
             model_id: 模型ID（如果提供则覆盖tier选择）
         """
+        # 解析 provider 配置
+        resolved = self._resolve_provider_config(provider_id, model_id)
+        actual_model = model_id or (resolved or {}).get("model_id")
+        actual_provider_type = self._effective_provider_type(
+            (resolved or {}).get("provider_type", ""),
+            (resolved or {}).get("endpoint_type"),
+            (resolved or {}).get("api_host"),
+        ) if resolved else None
+        actual_api_host = (resolved or {}).get("api_host")
+        actual_api_key = (resolved or {}).get("api_key")
+
+        if not actual_model:
+            actual_model = self._get_model_name(tier)
+
         # 预算检查
         estimated_tokens = estimate_tokens(prompt)
         if not self._budget_manager.check_context_budget(estimated_tokens):
             warnings = self._budget_manager.get_warnings()
             logger.warning(f"Context budget warning: {warnings}")
-            # 继续执行但记录警告
 
         # 开始审计
         provider_tier = ProviderModelTier(tier.value)
+        provider_name = actual_provider_type or ("cli" if self.use_cli else "anthropic")
         audit_context = self._audit_service.start_call(
-            provider="cli" if self.use_cli else "anthropic",
-            model=self._get_model_name(tier),
+            provider=provider_name,
+            model=actual_model,
             tier=provider_tier,
             capability=ProviderCapability.TEXT,
             job_id=job_id,
@@ -514,10 +636,27 @@ class LLMService:
         audit_context.prompt_tokens = estimated_tokens
 
         try:
-            if self.use_cli:
+            # 如果有非 Anthropic provider 配置，使用 adapter
+            use_adapter = actual_provider_type and not self._is_anthropic_provider(actual_provider_type, actual_api_key)
+            if use_adapter:
+                result = await self._generate_with_adapter(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    max_tokens=max_tokens,
+                    model_id=actual_model,
+                    provider_type=actual_provider_type,
+                    api_host=actual_api_host,
+                    api_key=actual_api_key,
+                )
+            elif self.use_cli and not resolved:
                 result = await self._call_cli(prompt, system_prompt, max_tokens)
             else:
-                result = await self._generate_sdk(prompt, system_prompt, tier, max_tokens, temperature, model_id)
+                result = await self._generate_sdk(
+                    prompt, system_prompt, tier, max_tokens, temperature,
+                    model_id=actual_model,
+                    api_host=actual_api_host,
+                    api_key=actual_api_key,
+                )
 
             # 记录 token 使用
             output_tokens = estimate_tokens(result)
@@ -542,6 +681,8 @@ class LLMService:
         max_tokens: int | None = None,
         temperature: float | None = None,
         model_id: str | None = None,
+        api_host: str | None = None,
+        api_key: str | None = None,
     ) -> str:
         """SDK 模式生成（带熔断器保护）"""
         self._stats["total_calls"] += 1
@@ -551,10 +692,18 @@ class LLMService:
 
             # 检查是否需要分块
             if len(prompt) > CHUNK_SIZE_CHARS:
-                return await self._generate_chunked(prompt, system_prompt, tier, max_tokens)
+                return await self._generate_chunked(
+                    prompt, system_prompt, tier, max_tokens,
+                    api_host=api_host, api_key=api_key,
+                )
 
-            client = anthropic.Anthropic()
-            # 优先使用显式指定的 model_id，否则使用 tier 映射
+            # 构建 client 参数
+            client_kwargs = {}
+            if api_host:
+                client_kwargs["base_url"] = api_host
+            if api_key:
+                client_kwargs["api_key"] = api_key
+            client = anthropic.Anthropic(**client_kwargs)
             model = model_id if model_id else self._get_model_name(tier)
 
             response = client.messages.create(
@@ -589,12 +738,62 @@ class LLMService:
             logger.error(f"LLM调用异常: {e}")
             raise
 
+    async def _generate_with_adapter(
+        self,
+        prompt: str,
+        system_prompt: str | None,
+        max_tokens: int | None,
+        model_id: str,
+        provider_type: str,
+        api_host: str | None,
+        api_key: str | None,
+    ) -> str:
+        """使用 adapter 进行流式收集生成（兼容仅支持 streaming 的代理）
+
+        对齐 PDF Chat 的做法：始终使用 stream() + 收集，避免部分代理
+        不支持非流式请求导致 400 错误。
+        """
+        from src.services.llm_adapters import (
+            CompletionRequest,
+            Message,
+            MessageRole,
+            create_adapter_for_provider,
+        )
+
+        adapter = create_adapter_for_provider(
+            provider_type=provider_type,
+            api_key=api_key or "",
+            api_host=api_host,
+            default_model=model_id,
+        )
+
+        try:
+            messages = [Message(role=MessageRole.USER, content=prompt)]
+            if system_prompt:
+                messages.insert(0, Message(role=MessageRole.SYSTEM, content=system_prompt))
+
+            request = CompletionRequest(
+                messages=messages,
+                max_tokens=max_tokens or 8192,
+                model=model_id,
+            )
+            # 使用流式收集（对齐 PDF Chat，兼容仅支持 streaming 的代理）
+            collected = []
+            async for chunk in adapter.stream(request):
+                if chunk.text:
+                    collected.append(chunk.text)
+            return "".join(collected)
+        finally:
+            await adapter.close()
+
     async def _generate_chunked(
         self,
         prompt: str,
         system_prompt: str | None = None,
         tier: ModelTier = ModelTier.SONNET,
         max_tokens: int | None = None,
+        api_host: str | None = None,
+        api_key: str | None = None,
     ) -> str:
         """分块处理长文本"""
         import anthropic
@@ -602,9 +801,15 @@ class LLMService:
         # 分割文本
         chunks = self._split_text(prompt, CHUNK_SIZE_CHARS)
 
+        client_kwargs = {}
+        if api_host:
+            client_kwargs["base_url"] = api_host
+        if api_key:
+            client_kwargs["api_key"] = api_key
+
         if len(chunks) == 1:
             # 单块直接处理
-            client = anthropic.Anthropic()
+            client = anthropic.Anthropic(**client_kwargs)
             model = self._get_model_name(tier)
             response = client.messages.create(
                 model=model,
@@ -619,7 +824,7 @@ class LLMService:
         for i, chunk in enumerate(chunks):
             chunk_prompt = f"[第 {i+1}/{len(chunks)} 部分]\n\n{chunk}\n\n请分析以上内容。"
 
-            client = anthropic.Anthropic()
+            client = anthropic.Anthropic(**client_kwargs)
             model = self._get_model_name(tier)
             response = client.messages.create(
                 model=model,
@@ -638,7 +843,7 @@ class LLMService:
 
 请综合以上分析，给出完整的总结。"""
 
-        client = anthropic.Anthropic()
+        client = anthropic.Anthropic(**client_kwargs)
         model = self._get_model_name(tier)
         response = client.messages.create(
             model=model,
@@ -681,28 +886,194 @@ class LLMService:
         prompt: str,
         system_prompt: str | None = None,
         tier: ModelTier = ModelTier.SONNET,
+        provider_id: str | None = None,
+        model_id: str | None = None,
     ) -> str:
-        """分析 PDF 文件 - 自动选择 CLI 或 SDK 模式"""
+        """分析 PDF 文件 — 统一走 provider 解析 + adapter 基础设施
+
+        路由优先级:
+        1. 非 Anthropic provider → adapter（与 PDF reader 相同的基础设施）
+        2. CLI 模式 → _call_cli_with_file
+        3. Anthropic SDK → _analyze_pdf_direct（传入 resolved 的 api_host/api_key）
+        """
         if not pdf_path.exists():
             return f"Error: PDF file not found: {pdf_path}"
 
-        if self.use_cli:
+        # 解析 provider 配置（与 generate() 一致）
+        resolved = self._resolve_provider_config(provider_id=provider_id, model_id=model_id)
+        actual_provider_type = self._effective_provider_type(
+            (resolved or {}).get("provider_type", ""),
+            (resolved or {}).get("endpoint_type"),
+            (resolved or {}).get("api_host"),
+        ) if resolved else None
+        actual_api_host = (resolved or {}).get("api_host")
+        actual_api_key = (resolved or {}).get("api_key")
+        actual_model = (resolved or {}).get("model_id") or self._DEFAULT_MODEL_MAP.get(tier, "claude-sonnet-4-6")
+
+        use_adapter = actual_provider_type and not self._is_anthropic_provider(actual_provider_type, actual_api_key)
+
+        if use_adapter:
+            # 非 Anthropic provider → 走 adapter 基础设施
+            return await self._analyze_pdf_with_adapter(
+                pdf_path, prompt, system_prompt, actual_model,
+                actual_provider_type, actual_api_host, actual_api_key,
+            )
+
+        if self.use_cli and not resolved:
             # CLI 模式：直接让 Claude 读取文件
             return await self._call_cli_with_file(pdf_path, prompt, system_prompt)
 
-        # SDK 模式
+        # Anthropic SDK 模式（传入 resolved 的 api_host/api_key）
         import base64
 
-        # 读取 PDF 文件
         pdf_content = pdf_path.read_bytes()
         pdf_size = len(pdf_content)
 
-        # 如果文件小于限制，直接处理
         if pdf_size < CHUNK_SIZE_BYTES:
-            return await self._analyze_pdf_direct(pdf_content, prompt, system_prompt, tier)
+            return await self._analyze_pdf_direct(
+                pdf_content, prompt, system_prompt, tier,
+                api_host=actual_api_host, api_key=actual_api_key,
+            )
 
-        # 大文件：分块处理
-        return await self._analyze_pdf_chunked(pdf_path, prompt, system_prompt, tier)
+        return await self._analyze_pdf_chunked(
+            pdf_path, prompt, system_prompt, tier,
+            api_host=actual_api_host, api_key=actual_api_key,
+        )
+
+    async def _analyze_pdf_with_adapter(
+        self,
+        pdf_path: Path,
+        prompt: str,
+        system_prompt: str | None,
+        model_id: str,
+        provider_type: str,
+        api_host: str | None,
+        api_key: str | None,
+    ) -> str:
+        """使用 adapter 基础设施分析 PDF（与 PDF reader 共享 adapter 路径）
+
+        优先尝试 adapter 原生 file content（部分 provider 支持），
+        不支持时自动回退到文本提取 + 纯文本生成。
+        """
+        import base64
+        from src.services.llm_adapters import (
+            CompletionRequest,
+            Message,
+            MessageContent,
+            MessageRole,
+            create_adapter_for_provider,
+        )
+
+        adapter = create_adapter_for_provider(
+            provider_type=provider_type,
+            api_key=api_key or "",
+            api_host=api_host,
+            default_model=model_id,
+        )
+
+        try:
+            pdf_b64 = base64.standard_b64encode(pdf_path.read_bytes()).decode("utf-8")
+
+            user_msg = Message(
+                role=MessageRole.USER,
+                content=[
+                    MessageContent(
+                        type="file",
+                        file_data=pdf_b64,
+                        file_name=pdf_path.name,
+                        mime_type="application/pdf",
+                    ),
+                    MessageContent(type="text", text=prompt),
+                ],
+            )
+            messages = [user_msg]
+            if system_prompt:
+                messages.insert(0, Message(role=MessageRole.SYSTEM, content=system_prompt))
+
+            request = CompletionRequest(
+                messages=messages,
+                max_tokens=8192,
+                model=model_id,
+            )
+
+            try:
+                response = await adapter.complete(request)
+                if response.text:
+                    return response.text
+            except Exception as e:
+                logger.warning(f"Adapter PDF file content failed ({e}), falling back to text extraction")
+        finally:
+            await adapter.close()
+
+        # 回退：提取 PDF 文本后走纯文本 adapter
+        return await self._analyze_pdf_text_fallback(
+            pdf_path, prompt, system_prompt,
+            model_id, provider_type, api_host, api_key,
+        )
+
+    @staticmethod
+    def _extract_pdf_text(pdf_path: str | Path) -> str:
+        """提取 PDF 纯文本（pdfplumber 优先，PyMuPDF 降级）
+
+        每页之间插入 '--- Page N ---' 标记，供 LLM 引用具体页码。
+        """
+        pdf_text = ""
+        try:
+            import pdfplumber
+            doc = pdfplumber.open(str(pdf_path))
+            for i, page in enumerate(doc.pages):
+                t = page.extract_text()
+                if t:
+                    pdf_text += f"\n--- Page {i + 1} ---\n{t}\n"
+            doc.close()
+        except Exception:
+            pass
+
+        if not pdf_text.strip():
+            try:
+                import fitz
+                with fitz.open(str(pdf_path)) as doc:
+                    for i, page in enumerate(doc):
+                        t = page.get_text()
+                        if t:
+                            pdf_text += f"\n--- Page {i + 1} ---\n{t}\n"
+            except Exception:
+                pass
+
+        return pdf_text.strip()
+
+    async def _analyze_pdf_text_fallback(
+        self,
+        pdf_path: Path,
+        prompt: str,
+        system_prompt: str | None,
+        model_id: str,
+        provider_type: str,
+        api_host: str | None,
+        api_key: str | None,
+    ) -> str:
+        """提取 PDF 文本后走 adapter 纯文本生成（与 pdf_chat.py 使用相同的 pdfplumber）"""
+        pdf_text = self._extract_pdf_text(pdf_path)
+
+        if not pdf_text:
+            return "Error: PDF contains no extractable text"
+
+        # 截断过长文本
+        max_chars = 60000
+        if len(pdf_text) > max_chars:
+            pdf_text = pdf_text[:max_chars] + "\n\n[... truncated ...]"
+
+        combined_prompt = f"## PDF Full Text\n\n{pdf_text}\n\n---\n\n{prompt}"
+
+        return await self._generate_with_adapter(
+            prompt=combined_prompt,
+            system_prompt=system_prompt,
+            max_tokens=8192,
+            model_id=model_id,
+            provider_type=provider_type,
+            api_host=api_host,
+            api_key=api_key,
+        )
 
     async def _analyze_pdf_direct(
         self,
@@ -710,14 +1081,21 @@ class LLMService:
         prompt: str,
         system_prompt: str | None = None,
         tier: ModelTier = ModelTier.SONNET,
+        api_host: str | None = None,
+        api_key: str | None = None,
     ) -> str:
-        """直接分析 PDF（不分块）"""
+        """直接分析 PDF（不分块）— Anthropic SDK 路径"""
         import base64
         import anthropic
 
         pdf_base64 = base64.standard_b64encode(pdf_content).decode("utf-8")
 
-        client = anthropic.Anthropic()
+        client_kwargs = {}
+        if api_host:
+            client_kwargs["base_url"] = api_host
+        if api_key:
+            client_kwargs["api_key"] = api_key
+        client = anthropic.Anthropic(**client_kwargs)
         model = self._get_model_name(tier)
 
         messages = [
@@ -755,6 +1133,8 @@ class LLMService:
         prompt: str,
         system_prompt: str | None = None,
         tier: ModelTier = ModelTier.SONNET,
+        api_host: str | None = None,
+        api_key: str | None = None,
     ) -> str:
         """分块分析大 PDF 文件"""
         import fitz  # PyMuPDF
@@ -791,7 +1171,10 @@ class LLMService:
             chunk_pdf = self._extract_pdf_pages(pdf_path, page_nums)
             chunk_prompt = f"[第 {i+1}/{len(chunks)} 部分，页码 {page_nums[0]+1}-{page_nums[-1]+1}]\n\n{prompt}"
 
-            result = await self._analyze_pdf_direct(chunk_pdf, chunk_prompt, system_prompt, tier)
+            result = await self._analyze_pdf_direct(
+                chunk_pdf, chunk_prompt, system_prompt, tier,
+                api_host=api_host, api_key=api_key,
+            )
             chunk_results.append(f"## 第 {i+1} 部分（页 {page_nums[0]+1}-{page_nums[-1]+1}）\n\n{result}")
 
         # 合并结果
@@ -977,8 +1360,11 @@ class LLMService:
         max_tool_rounds: int = 5,
         job_id: str | None = None,
         paper_id: str | None = None,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+        pdf_path: str | None = None,
     ) -> tuple[str, list[dict]]:
-        """带工具调用的生成
+        """带工具调用的生成 — 支持用户配置的多 Provider
 
         Args:
             prompt: 用户提示
@@ -989,12 +1375,29 @@ class LLMService:
             max_tool_rounds: 最大工具调用轮数
             job_id: 任务ID（用于审计）
             paper_id: 论文ID（用于审计）
+            provider_id: LLM提供商ID（覆盖默认）
+            model_id: 模型ID（覆盖tier选择）
+            pdf_path: PDF文件路径 — 直接传给 LLM（无需文本提取）
 
         Returns:
             (final_response, tool_calls_history)
         """
         import anthropic
         from src.services.tools import get_tool_executor
+
+        # 解析 provider 配置
+        resolved = self._resolve_provider_config(provider_id, model_id)
+        actual_model = (resolved or {}).get("model_id") if not model_id else model_id
+        actual_provider_type = self._effective_provider_type(
+            (resolved or {}).get("provider_type", ""),
+            (resolved or {}).get("endpoint_type"),
+            (resolved or {}).get("api_host"),
+        ) if resolved else None
+        actual_api_host = (resolved or {}).get("api_host")
+        actual_api_key = (resolved or {}).get("api_key")
+
+        if not actual_model:
+            actual_model = self._DEFAULT_MODEL_MAP.get(tier, "claude-sonnet-4-6")
 
         # 预算检查
         estimated_tokens = estimate_tokens(prompt)
@@ -1003,9 +1406,10 @@ class LLMService:
 
         # 开始审计
         provider_tier = ProviderModelTier(tier.value)
+        provider_name = actual_provider_type or ("cli" if self.use_cli else "anthropic")
         audit_context = self._audit_service.start_call(
-            provider="anthropic",
-            model=self._get_model_name(tier),
+            provider=provider_name,
+            model=actual_model,
             tier=provider_tier,
             capability=ProviderCapability.TOOLS,
             job_id=job_id,
@@ -1014,11 +1418,60 @@ class LLMService:
         audit_context.prompt_tokens = estimated_tokens
 
         try:
-            client = anthropic.Anthropic()
-            model = self._get_model_name(tier)
+            # 判断是否使用 Anthropic SDK（原生 tool_use）或 adapter
+            use_anthropic_native = self._is_anthropic_provider(actual_provider_type, actual_api_key)
+
+            if use_anthropic_native:
+                # Anthropic 原生 tool_use — 支持自定义 api_host
+                client_kwargs = {}
+                if actual_api_host and actual_provider_type in ("anthropic", None):
+                    client_kwargs["base_url"] = actual_api_host
+                if actual_api_key:
+                    client_kwargs["api_key"] = actual_api_key
+                client = anthropic.Anthropic(**client_kwargs)
+            else:
+                # OpenAI 兼容或其他 provider — 走 adapter
+                return await self._generate_with_tools_adapter(
+                    prompt=prompt,
+                    tools=tools,
+                    system_prompt=system_prompt,
+                    max_tokens=max_tokens,
+                    max_tool_rounds=max_tool_rounds,
+                    model_id=actual_model,
+                    provider_type=actual_provider_type,
+                    api_host=actual_api_host,
+                    api_key=actual_api_key,
+                    audit_context=audit_context,
+                    estimated_tokens=estimated_tokens,
+                    pdf_path=pdf_path,
+                )
+
             tool_executor = get_tool_executor()
 
-            messages = [{"role": "user", "content": prompt}]
+            # 构建首条消息 — 若有 PDF 则附加为 document 内容块
+            if pdf_path:
+                import base64
+                from pathlib import Path
+                pdf_file = Path(pdf_path)
+                if pdf_file.exists():
+                    pdf_b64 = base64.standard_b64encode(pdf_file.read_bytes()).decode("utf-8")
+                    messages = [{"role": "user", "content": [
+                        {
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": pdf_b64,
+                            },
+                        },
+                        {"type": "text", "text": prompt},
+                    ]}]
+                else:
+                    logger.warning(f"PDF not found: {pdf_path}, falling back to text-only")
+                    messages = [{"role": "user", "content": prompt}]
+            else:
+                messages = [{"role": "user", "content": prompt}]
+
             tool_calls_history = []
             start_time = time.time()
 
@@ -1030,7 +1483,7 @@ class LLMService:
                     break
 
                 response = client.messages.create(
-                    model=model,
+                    model=actual_model,
                     max_tokens=max_tokens or 8192,
                     system=system_prompt or self.settings.llm.default_system_prompt,
                     tools=tools,
@@ -1108,6 +1561,199 @@ class LLMService:
         except Exception as e:
             self._audit_service.end_call(audit_context, success=False, error=str(e))
             raise
+
+    def _is_anthropic_provider(self, provider_type: str | None, api_key: str | None) -> bool:
+        """判断是否为 Anthropic 兼容的 provider（使用原生 Messages API）"""
+        if not provider_type or provider_type.lower() == "anthropic":
+            return True
+        # 没有 api_key 且没有 provider_type → 使用环境变量的 Anthropic
+        if not provider_type and not api_key:
+            return True
+        return False
+
+    async def _generate_with_tools_adapter(
+        self,
+        prompt: str,
+        tools: list[dict],
+        system_prompt: str | None,
+        max_tokens: int | None,
+        max_tool_rounds: int,
+        model_id: str,
+        provider_type: str,
+        api_host: str | None,
+        api_key: str | None,
+        audit_context,
+        estimated_tokens: int,
+        pdf_path: str | None = None,
+    ) -> tuple[str, list[dict]]:
+        """使用 OpenAI 兼容 adapter 进行带工具的生成
+
+        将 Claude 工具格式转为 OpenAI function calling 格式。
+        """
+        from src.services.llm_adapters import (
+            CompletionRequest,
+            Message,
+            MessageContent,
+            MessageRole,
+            ToolDefinition,
+            create_adapter_for_provider,
+        )
+        from src.services.tools import get_tool_executor
+
+        adapter = create_adapter_for_provider(
+            provider_type=provider_type,
+            api_key=api_key or "",
+            api_host=api_host,
+            default_model=model_id,
+        )
+
+        tool_executor = get_tool_executor()
+
+        # 转换 Claude 工具格式 → OpenAI function calling 格式
+        openai_tools = []
+        for tool in tools:
+            openai_tools.append(ToolDefinition(
+                name=tool["name"],
+                description=tool.get("description", ""),
+                parameters=tool.get("input_schema", {}),
+            ))
+
+        # 构建首条消息 — PDF 提取文本后附加到 prompt（代理通常不支持 file 内容块）
+        if pdf_path:
+            from pathlib import Path
+            pdf_file = Path(pdf_path)
+            if pdf_file.exists():
+                pdf_text = self._extract_pdf_text(str(pdf_file))
+                if pdf_text:
+                    # 截断过长文本，保留最重要的前 80000 字符
+                    if len(pdf_text) > 80000:
+                        pdf_text = pdf_text[:80000] + "\n\n[... truncated ...]"
+                    combined_prompt = (
+                        f"Below is the full text of the paper:\n\n"
+                        f"{pdf_text}\n\n---\n\n{prompt}"
+                    )
+                    user_msg = Message(role=MessageRole.USER, content=combined_prompt)
+                else:
+                    logger.warning(f"PDF text extraction failed: {pdf_path}, using prompt only")
+                    user_msg = Message(role=MessageRole.USER, content=prompt)
+            else:
+                logger.warning(f"PDF not found: {pdf_path}, falling back to text-only")
+                user_msg = Message(role=MessageRole.USER, content=prompt)
+        else:
+            user_msg = Message(role=MessageRole.USER, content=prompt)
+
+        messages = [user_msg]
+        if system_prompt:
+            messages.insert(0, Message(role=MessageRole.SYSTEM, content=system_prompt))
+
+        tool_calls_history = []
+
+        async def _stream_collect(req):
+            """流式收集完整响应（对齐 PDF Chat，兼容仅支持 streaming 的代理）"""
+            from src.services.llm_adapters import CompletionResponse, UsageInfo
+            collected_text = []
+            collected_thinking = []
+            final_tool_calls = None
+            final_usage = None
+            final_finish = "stop"
+            async for chunk in adapter.stream(req):
+                if chunk.text:
+                    collected_text.append(chunk.text)
+                if chunk.thinking:
+                    collected_thinking.append(chunk.thinking)
+                if chunk.tool_calls:
+                    final_tool_calls = chunk.tool_calls
+                if chunk.usage:
+                    final_usage = chunk.usage
+                if chunk.finish_reason:
+                    final_finish = chunk.finish_reason
+            return CompletionResponse(
+                text="".join(collected_text),
+                usage=final_usage or UsageInfo(input_tokens=0, output_tokens=0, total_tokens=0),
+                tool_calls=final_tool_calls or [],
+                finish_reason=final_finish,
+                model=req.model or "",
+                thinking_content="".join(collected_thinking),
+            )
+
+        try:
+            for round_num in range(max_tool_rounds):
+                request = CompletionRequest(
+                    messages=messages,
+                    max_tokens=max_tokens or 8192,
+                    tools=openai_tools if openai_tools else None,
+                    model=model_id,
+                )
+                try:
+                    response = await _stream_collect(request)
+                except Exception as err:
+                    raise
+
+                # 检查是否有工具调用
+                if not response.tool_calls:
+                    result = response.text or ""
+
+                    output_tokens = estimate_tokens(result)
+                    audit_context.output_tokens = output_tokens
+                    audit_context.tool_calls = tool_calls_history
+                    self._budget_manager.record_input_tokens(estimated_tokens)
+                    self._budget_manager.record_output_tokens(output_tokens)
+                    self._audit_service.end_call(audit_context, success=True)
+
+                    return result, tool_calls_history
+
+                # 执行工具调用
+                tool_calls = [
+                    {"id": tc.id, "name": tc.name, "input": tc.arguments}
+                    for tc in response.tool_calls
+                ]
+                tool_calls_history.extend(tool_calls)
+                logger.info(f"Tool calls via adapter (round {round_num + 1}): {[c['name'] for c in tool_calls]}")
+
+                # 执行工具
+                tool_results_raw = await tool_executor.execute_tool_calls(tool_calls)
+
+                # 将工具结果加入消息 — 使用正确的 MessageContent 类型
+                # Assistant 消息需要包含 tool_use 内容块
+                assistant_content = []
+                if response.text:
+                    assistant_content.append(MessageContent(type="text", text=response.text))
+                for tc in response.tool_calls:
+                    assistant_content.append(MessageContent(
+                        type="tool_use",
+                        tool_call_id=tc.id,
+                        tool_name=tc.name,
+                        tool_input=tc.arguments,
+                    ))
+                messages.append(Message(
+                    role=MessageRole.ASSISTANT,
+                    content=assistant_content if assistant_content else (response.text or ""),
+                ))
+
+                # Tool 结果消息使用 TOOL 角色 + tool_result 类型
+                for i, tr in enumerate(tool_results_raw):
+                    content_str = tr.get("content", "") if isinstance(tr, dict) else str(tr)
+                    tool_id = tool_calls[i]["id"] if i < len(tool_calls) else f"call_{i}"
+                    messages.append(Message(
+                        role=MessageRole.TOOL,
+                        content=[MessageContent(
+                            type="tool_result",
+                            tool_call_id=tool_id,
+                            tool_result=content_str,
+                        )],
+                    ))
+
+            # 达到最大轮数
+            result = response.text or ""
+            output_tokens = estimate_tokens(result)
+            audit_context.output_tokens = output_tokens
+            audit_context.tool_calls = tool_calls_history
+            self._audit_service.end_call(audit_context, success=True)
+
+            return result, tool_calls_history
+
+        finally:
+            await adapter.close()
 
 
     async def generate_stream(
