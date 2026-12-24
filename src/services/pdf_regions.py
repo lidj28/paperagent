@@ -22,6 +22,12 @@ EQ_START = re.compile(r"^[\(（](?:[A-Z]\.?)?\d+(?:\.\d+)*[a-z]?[\)）]")
 SYMBOL = re.compile(r"[=+≤≥≔∈←→∑∏∫≈≠∇√−⋅∥⊗∼∞±×∣∂⊙⊕∧∨∃∀∝⊂]")
 MATH_FONT = re.compile(r"CM(?:MI|SY|EX)|Math|Symbol|MSAM|MSBM|CMM|STIX", re.I)
 NUMERIC = re.compile(r"(?<!\w)[+−-]?(?:\d+[.,]?\d*|\.\d+)%?(?!\w)")
+PROSE_LEAD = re.compile(r"^(?:(?:where|here|which|using|since|hence|thus)\b|其中|式中|因此)", re.I)
+TEX_COMMAND = re.compile(r"\\[A-Za-z]{2,}")
+FUNCTION_CALL = re.compile(r"^[A-Za-z][\w.]*\s*[(\[]")
+CONTINUATION = re.compile(r"^(?:[+−×]|:=)")
+ASSIGNMENT = re.compile(r"^[\w{}^∥.]+(?:\([^()]{1,48}\))?\s*(?:[=≈≔≡≤≥∝]|:=)")
+PANEL_TITLE = re.compile(r"^\([a-z]\)\s+", re.I)
 OBJECTS = {"figure", "table", "algorithm", "formula"}
 
 
@@ -126,25 +132,44 @@ def page_lines(page):
     return result
 
 
-def graphics(page, width, height):
-    ink, rules = [], []
+def _closed_frame(items, box):
+    if len(items) == 1:
+        return items[0][0] == "re"
+    # Rounded frames contain four lines joined by short arcs.
+    if not 4 <= len(items) <= 12:
+        return False
+    sides = [v for v in items if v[0] == "l"]
+    return all(
+        sum(abs(v[1][axis] - v[2][axis]) >= 0.9 * length for v in sides) >= 2
+        for axis, length in enumerate((w(box), h(box)))
+    )
+
+
+def graphics(page, width, height, *, include_ink, include_frames):
+    ink, rules, frames = [], [], []
 
     def put(b, is_rule=True):
         if not b or h(b) > 0.89 * height or w(b) > 0.96 * width or b[3] < 0 or b[1] > height:
             return
         if is_rule and w(b) > 0.13 * width and h(b) < 2.1:
             rules.append(b)
-        if w(b) + h(b) >= 1.5:
+        if include_ink and w(b) + h(b) >= 1.5:
             ink.append(b)
 
-    for kind, rect in page.get_bboxlog():
-        if kind == "fill-image":
-            put(rect, False)
+    # Only figures consume the image inventory. Vector rules also serve
+    # tables and equations, even on pages without captions.
+    if include_ink:
+        for kind, rect in page.get_bboxlog():
+            if kind == "fill-image":
+                put(rect, False)
     for path in page.get_cdrawings():
         r = path.get("rect")
         if not r or (path["type"] == "f" and min(path.get("fill") or (0,)) > 0.975):
             continue
         put(r)
+        if include_frames and w(r) > 0.24 * width and 0.08 * height < h(r) < 0.85 * height:
+            if _closed_frame(path["items"], r):
+                frames.append(r)
         # A single compound path may contain every row rule of a table.
         if h(r) > 2.1 and w(r) > 0.13 * width:
             for item in path["items"]:
@@ -155,16 +180,26 @@ def graphics(page, width, height):
                 ):
                     y = item[1][1]
                     rules.append((min(item[1][0], item[2][0]), y, max(item[1][0], item[2][0]), y))
-    return ink, sorted(set(rules), key=lambda b: b[1])
+    return ink, sorted(set(rules), key=lambda b: b[1]), frames
 
 
 class Page:
     def __init__(self, page, visual=True):
         self.page = page
         self.visual = visual and not page.rotation
+        self._display_list = None
         self.W, self.H = page.cropbox.width, page.cropbox.height
         self.lines = page_lines(page)
-        self.ink, self.rules = graphics(page, self.W, self.H) if self.lines else ([], [])
+        self.caps = [line for line in self.lines if line.role]
+        self.ink, self.rules, self.frames = [], [], []
+        if self.lines:
+            self.ink, self.rules, self.frames = graphics(
+                page,
+                self.W,
+                self.H,
+                include_ink=any(cap.role == "figure" for cap in self.caps),
+                include_frames=any(cap.role == "table" for cap in self.caps),
+            )
         body = [
             line
             for line in self.lines
@@ -177,7 +212,7 @@ class Page:
         right = sum(line.b[0] >= self.c - 1 for line in body)
         across = sum(line.b[0] < self.c - 12 and line.b[2] > self.c + 12 for line in body)
         self.dual = min(left, right) >= 3 and left + right > 0.8 * across
-        self.caps = [line for line in self.lines if line.role]
+        self.table_captions, self.panel_titles = self._table_headings()
         self.objects = []
 
     def lane(self, b, prefer_half=False):
@@ -191,8 +226,27 @@ class Page:
     def pad(self, b, d=1.0):
         return (max(0, b[0] - d), max(0, b[1] - d), min(self.W, b[2] + d), min(self.H, b[3] + d))
 
+    def _math_lane(self, line):
+        # A full-height table may leave too little prose on one side to
+        # classify the page as two columns. Use the opposite object locally.
+        if not self.dual:
+            for item in self.objects:
+                b = item["box"]
+                if (
+                    item["type"] != "formula"
+                    and b[1] <= line.y <= b[3]
+                    and (b[2] <= self.c <= line.b[0] or line.b[2] <= self.c <= b[0])
+                ):
+                    return self.lane(line.b, prefer_half=True)
+        return self.lane(line.b)
+
     def covered(self, b):
-        return any(within(obj["box"], *mid(b)) for obj in self.objects)
+        if self.objects:
+            x, y = mid(b)
+            for obj in self.objects:
+                if within(obj["box"], x, y):
+                    return True
+        return False
 
     def add(self, kind, b, evidence, cap=None, pad=1.0):
         if w(b) < self.em or h(b) < 0.45 * self.em or self.covered(b):
@@ -222,12 +276,14 @@ class Page:
     def visual_rows(self, b):
         """Optional native rendering, no OCR. Cap the longest side to contain work."""
         scale = min(1.0, 1050 / max(self.W, self.H))
-        pix = self.page.get_pixmap(
+        # PyMuPDF otherwise rebuilds the display list for every small clip.
+        if self._display_list is None:
+            self._display_list = self.page.get_displaylist(annots=False)
+        pix = self._display_list.get_pixmap(
             matrix=fitz.Matrix(scale, scale),
             clip=fitz.Rect(b),
             colorspace=fitz.csGRAY,
             alpha=False,
-            annots=False,
         )
         rows = pix.samples
         for y in range(pix.height):
@@ -241,6 +297,8 @@ class Page:
             return
         for cap in self.caps:
             if cap.role != "table":
+                continue
+            if any(o.get("anchor") == cap.b for o in self.objects):
                 continue
             lane = self.lane(cap.b)
             close = [r for r in self.rules if in_lane(r, lane) and abs(r[1] - cap.y) < 9 * self.em]
@@ -276,12 +334,16 @@ class Page:
             for b in self.ink
         ):
             return (0, self.W)
+        half = self.lane(anchor, prefer_half=True)
+        if self.dual and abs(mid(anchor)[0] - sum(half) / 2) < 0.06 * self.W:
+            # Centered captions can be much narrower than the graphic or the
+            # table above it. Respect the column's full width in both cases.
+            return half
         if w(anchor) < 0.52 * self.W and abs(mid(anchor)[0] - self.c) > 0.12 * self.W:
             margin = 0.012 * self.W
             if mid(anchor)[0] > self.c:
                 return (max(0, anchor[0] - margin), self.W)
             return (0, min(self.W, anchor[2] + margin))
-        half = self.lane(anchor, prefer_half=True)
         if half != (0, self.W) and any(
             in_lane(b, half) and w(b) > 0.18 * self.W and 0 < cap.y - b[3] < 4 * self.em
             for b in self.ink
@@ -349,8 +411,12 @@ class Page:
                         and any(line.prose and 0 < r[1] - line.y < self.em for line in self.lines)
                     ]
                 )
+            # A table's bottom rule can be less than two points above its
+            # padded edge. A path must extend past that edge to enter the figure.
             marks = [
-                b for b in self.ink if b[1] >= stop - 2 and b[3] <= end + 1 and in_lane(b, lane)
+                b
+                for b in self.ink
+                if b[1] >= stop - 2 and stop < b[3] <= end + 1 and in_lane(b, lane)
             ]
             if not marks:
                 continue
@@ -377,11 +443,10 @@ class Page:
             if not paths:
                 continue
             box = union(cluster)
-            # Isolated outlying paths can extend beyond their clipping mask.
-            if box[1] < 0.06 * self.H or any(
-                h(b) > 3 * self.em and b[1] < box[1] + 0.5 * self.em and w(b) < w(box) * 0.55
-                for b in paths
-            ):
+            # A lone narrow path can extend beyond its clipping mask. Aligned
+            # tiles that collectively span the figure already give a reliable edge.
+            upper = [b for b in paths if h(b) > 3 * self.em and b[1] < box[1] + 0.5 * self.em]
+            if box[1] < 0.06 * self.H or (upper and w(union(upper)) < w(box) * 0.55):
                 box = self.visible_bounds(box)
             if (
                 h(box) >= self.em * 2
@@ -473,21 +538,67 @@ class Page:
             ]
             self.add("figure", union(connected + labels), "title above + ink", cap)
 
+    def _table_headings(self):
+        """Measure distance from the last wrapped line, keeping the first line as anchor."""
+        captions, panels = [], []
+        if not self.rules and not any(cap.role == "table" for cap in self.caps):
+            return captions, panels
+        for index, cap in enumerate(self.lines):
+            if cap.role != "table" and not PANEL_TITLE.match(cap.text):
+                continue
+            group = [cap.b]
+            for i in range(index + 1, len(self.lines)):
+                line = self.lines[i]
+                if (
+                    line.block != cap.block
+                    or line.role
+                    or PANEL_TITLE.match(line.text)
+                    or line.b[1] - group[-1][3] > 0.75 * self.em
+                    or line.y < mid(group[-1])[1] - 0.45 * self.em
+                    or line.b[0] > cap.b[2] + self.em
+                    or line.b[2] < cap.b[0] - self.em
+                ):
+                    break
+                group.append(line.b)
+            target = captions if cap.role == "table" else panels
+            target.append((cap, union(group)))
+        return captions, panels
+
+    def _panel_above(self, box):
+        for line, title in self.panel_titles:
+            if box[0] < line.x < box[2] and -1 <= box[1] - title[3] < 1.6 * self.em:
+                return line, title
+        return None
+
     def nearby_table_caption(self, box):
         lane = self.lane(box)
         possible = []
-        for line in self.caps:
-            if line.role != "table" or not in_lane(line.b, lane):
+        for line, caption in self.table_captions:
+            if not in_lane(line.b, lane):
+                continue
+            # A single-column page can still have two tables at exactly the same height.
+            overlap = min(box[2], caption[2]) - max(box[0], caption[0])
+            if overlap <= 0:
                 continue
             if line.b[3] <= box[1] + 1:
-                gap = box[1] - line.b[3]
+                bottom = caption[3] if caption[3] <= box[1] + 1 else line.b[3]
+                gap = box[1] - bottom
             elif line.b[1] >= box[3] - 1:
                 gap = line.b[1] - box[3]
             else:
                 continue
             if gap <= 7 * self.em:
-                possible.append((gap, line))
-        return min(possible, key=lambda x: x[0])[1] if possible else None
+                possible.append((gap, abs(mid(caption)[0] - mid(box)[0]), line))
+        return min(possible, key=lambda item: item[:2])[2] if possible else None
+
+    def framed_tables(self):
+        # A captioned, closed frame can hold prose rather than numeric rows.
+        for box in self.frames:
+            cap = self.nearby_table_caption(box)
+            if cap is None or any(within(box, c.x, c.y) for c in self.caps):
+                continue
+            if sum(v.prose and within(box, v.x, v.y) for v in self.lines) >= 3:
+                self.add("table", box, "caption + enclosed text", cap)
 
     def ruled_tables(self, require_caption=False):
         groups = []
@@ -509,13 +620,38 @@ class Page:
                     for line in self.lines
                     if r[0] - 3 <= line.x <= r[2] + 3 and prev[1] < line.y < r[1]
                 ]
+                # A running footer may have the same width as the table.
+                # Measure intervening paragraphs against their own column.
+                wide = self.dual and w(r) > 0.65 * self.W
+                prose = [
+                    line
+                    for line in between
+                    if line.prose
+                    and len(line.text) > 35
+                    and (
+                        w(line.b) > 0.78 * w(r)
+                        or (wide and line.size >= 0.9 * self.em and w(line.b) > 0.36 * w(r))
+                    )
+                ]
+                # Paragraphs usually separate tables. Dense, inset text under
+                # an established header can instead be a long cell.
+                cell = (
+                    len(prose) >= 2
+                    and len(parts[-1]) >= 2
+                    and min(line.b[1] for line in between) - prev[1] < 1.3 * self.em
+                    and r[1] - max(line.b[3] for line in between) < 1.3 * self.em
+                    and all(
+                        line.size <= self.em
+                        and line.b[0] > r[0] + 0.25 * self.em
+                        and line.b[2] < r[2] - 0.25 * self.em
+                        for line in prose
+                    )
+                    and self.nearby_table_caption(union([parts[-1][0], r]))
+                )
                 if (
                     any(line.role for line in between)
-                    or sum(
-                        line.prose and len(line.text) > 35 and w(line.b) > 0.78 * w(r)
-                        for line in between
-                    )
-                    >= 2
+                    or self._panel_above(r)
+                    or (len(prose) >= 2 and not cell)
                 ):
                     parts.append([])
                 parts[-1].append(r)
@@ -528,8 +664,13 @@ class Page:
                 inside = [line for line in self.lines if within(box, line.x, line.y)]
                 count = sum(len(NUMERIC.findall(line.text)) for line in inside)
                 cap = self.nearby_table_caption(box)
-                if (cap and len(inside) >= 4) or (
-                    not require_caption and len(inside) >= 8 and count >= 6 and len(part) >= 3
+                panel = (
+                    len(part) >= 3 and len(inside) >= 6 and count >= 2 and self._panel_above(box)
+                )
+                if (
+                    (cap and len(inside) >= 4)
+                    or panel
+                    or (not require_caption and len(inside) >= 8 and count >= 6 and len(part) >= 3)
                 ):
                     self.add("table", box, "aligned rules + rows", cap)
 
@@ -539,37 +680,27 @@ class Page:
         for obj in self.objects:
             if obj["type"] != "table":
                 continue
-            b = obj["box"]
-            heading = next(
-                (
-                    line
-                    for line in self.lines
-                    if 0 <= b[1] - line.y < 1.75 * self.em
-                    and b[0] < line.x < b[2]
-                    and re.match(r"^\([a-z]\)\s+", line.text, re.I)
-                ),
-                None,
-            )
+            heading = self._panel_above(obj["box"])
             if heading:
-                pairs.append((obj, heading))
+                pairs.append((obj, *heading))
         previous, parent = None, None
-        for obj, heading in sorted(pairs, key=lambda pair: pair[0]["box"][1]):
+        for obj, heading, title in sorted(pairs, key=lambda pair: pair[0]["box"][1]):
             b = obj["box"]
             letter = heading.text[1].lower()
             if (
                 previous
                 and ord(letter) == ord(previous) + 1
                 and same_edges(b, parent["box"], 2 * self.em)
-                and 0 < b[1] - parent["box"][3] < 4 * self.em
+                and -2 < title[1] - parent["box"][3] < 4 * self.em
                 and not any(parent["box"][3] < c.y < b[1] and b[0] < c.x < b[2] for c in self.caps)
             ):
-                parent["children"].append(make("part", union([heading.b, b]), heading.text))
+                parent["children"].append(make("part", union([title, b]), heading.text))
                 parent["box"] = union(c["box"] for c in parent["children"])
                 parent["evidence"] = "consecutive panel titles + rules"
                 self.objects.remove(obj)
             elif letter == "a":
                 parent = obj
-                parent["children"] = [make("part", union([heading.b, b]), heading.text)]
+                parent["children"] = [make("part", union([title, b]), heading.text)]
             else:
                 parent = None
             previous = letter if parent else None
@@ -643,25 +774,76 @@ class Page:
                         )
                 i = j
 
+    def _word_fraction(self, tag, neighbors):
+        # Metric definitions sometimes put entire phrases on both sides
+        # of a fraction bar. Require a tag, an assignment and a centered
+        # denominator before accepting either phrase as math.
+        if not self.rules or not EQ_START.fullmatch(tag.text):
+            return None
+        em = self.em
+        for rule in self.rules:
+            y = rule[1]
+            if not 0 < tag.y - y < 2 * em or self.covered(rule):
+                continue
+            rows = [v for v in neighbors if not v.role and abs(v.y - y) < em]
+            if not any(
+                v.prose
+                and "=" in v.text
+                and v.y < y
+                and v.b[0] < rule[0]
+                and v.b[2] >= rule[2] - em
+                for v in rows
+            ):
+                continue
+            if any(
+                v.prose
+                and v.y > y
+                and abs(v.x - mid(rule)[0]) < em
+                and 0.5 * w(rule) < w(v.b) < w(rule) + em
+                for v in rows
+            ):
+                return union([tag.b, rule, *(v.b for v in rows)])
+        return None
+
     def equations(self):
         def body_line(line):
+            # A short "where ..." fragment can be followed by mathematical
+            # fragments in other PDF blocks on the very same prose line.
+            if line.math and PROSE_LEAD.match(line.text):
+                return True
             # A standalone relation can contain many multi-letter identifiers.
-            if (
-                line.prose
-                and line.math
-                and re.match(r"^\s*[\w{}^∥.]+\s*(?:[=≈≔≡≤≥∝]|:=)", line.text)
-            ):
-                return False
+            if line.prose and line.math:
+                if ASSIGNMENT.match(line.text) and not re.search(
+                    r"\b[a-z]{3,}\s+[a-z]{3,}\b", line.text
+                ):
+                    return False
+                # ActualText may expose TeX commands as words. Require both
+                # equation syntax and several commands to overrule prose.
+                if (
+                    re.match(r"^(?:[=≈≔≡≤≥∝]|:=|\\[A-Za-z])", line.text)
+                    and len(TEX_COMMAND.findall(line.text)) >= 2
+                ):
+                    return False
             return line.prose
 
         tags = []
         for line in self.lines:
-            if line.role or line.prose or self.covered(line.b):
+            if line.role:
                 continue
-            lane = self.lane(line.b)
+            right_tag = EQ_END.search(line.text)
+            left_tag = EQ_START.match(line.text)
+            if not (right_tag or left_tag) or self.covered(line.b):
+                continue
+            if line.prose and body_line(line):
+                continue
+            lane = self._math_lane(line)
             extent = lane[1] - lane[0]
-            if (EQ_END.search(line.text) and line.b[2] > lane[0] + 0.70 * extent) or (
-                EQ_START.search(line.text) and line.b[0] < lane[0] + 0.3 * extent
+            if (right_tag and line.b[2] > lane[0] + 0.70 * extent) or (
+                left_tag
+                # A parenthesized value in a sentence may itself use a math
+                # font. A left-hand tag sharing a line needs an actual operator.
+                and (EQ_START.fullmatch(line.text) or SYMBOL.search(line.text))
+                and line.b[0] < lane[0] + 0.3 * extent
             ):
                 tags.append((line, lane))
         for tag, lane in tags:
@@ -669,21 +851,56 @@ class Page:
                 continue
             y = tag.y
             em = self.em
-            lower = max(
-                [y - 1.38 * em]
-                + [(y + line.y) / 2 for line, g in tags if g == lane and line.y < y - 0.4 * em]
+            neighbors = [
+                line for line in self.lines if abs(line.y - y) < 7.5 * em and in_lane(line.b, lane)
+            ]
+            # Check the fraction before accepting a trailing multiplier such
+            # as ×100 as the only mathematical fragment near the tag.
+            if self.rules and any(
+                v.prose and v.math and "=" in v.text and abs(v.y - y) < 3 * em for v in neighbors
+            ):
+                fraction = self._word_fraction(tag, neighbors)
+                if fraction:
+                    self.add("formula", fraction, "equation tag + word fraction", pad=0.12 * em)
+                    continue
+            # A long expression can push its number onto a line of its own.
+            # An isolated tag may reach up to a close preceding relation.
+            dropped = EQ_START.fullmatch(tag.text) and any(
+                y - 1.8 * em < v.y < y - 1.38 * em
+                and tag.b[1] - v.b[3] < 0.75 * em
+                and v.math
+                and not body_line(v)
+                and not self.covered(v.b)
+                and SYMBOL.search(v.text)
+                for v in neighbors
             )
-            upper = min(
-                [y + 1.38 * em]
-                + [(y + line.y) / 2 for line, g in tags if g == lane and line.y > y + 0.4 * em]
-            )
+            # Keep large operators with the nearer numbered row. Apply the
+            # same boundary when joining blocks as when starting a formula.
+            dividers = [
+                (y + other.y) / 2
+                for other, column in tags
+                if column == lane and 0.4 * em < abs(y - other.y) < 3.6 * em
+            ]
+            start = max((d for d in dividers if d < y), default=0)
+            end = min((d for d in dividers if d > y), default=self.H)
+            lower = max(y - (1.8 if dropped else 1.38) * em, start)
+            upper = min(y + 1.38 * em, end)
+            # Inline fractions in the next paragraph can put their numerator
+            # inside the tag band. Keep it with its own explanatory block.
+            explanations = [
+                v
+                for v in neighbors
+                if y + 0.85 * em < v.y < upper + 0.85 * em and PROSE_LEAD.match(v.text)
+            ]
             parts = [
                 line
-                for line in self.lines
+                for line in neighbors
                 if lower < line.y < upper
-                and in_lane(line.b, lane)
                 and not body_line(line)
                 and not line.role
+                and not any(
+                    line.block == v.block and abs(line.y - v.y) < 0.85 * em for v in explanations
+                )
                 and (
                     abs(line.y - y) < 0.58 * em
                     or line.math
@@ -691,16 +908,12 @@ class Page:
                 )
             ]
             if not any(line.math for line in parts) or any(
-                body_line(line) and abs(line.y - y) < em * 0.53 and in_lane(line.b, lane)
-                for line in self.lines
+                abs(line.y - y) < em * 0.53 and body_line(line) for line in neighbors
             ):
                 continue
             eq = union(line.b for line in parts)
             # For a multi-line derivation, extend across close aligned math rows,
             # stopping at prose, another number, or a column boundary.
-            neighbors = [
-                line for line in self.lines if in_lane(line.b, lane) and abs(line.y - y) < 7.5 * em
-            ]
             above = max(
                 [
                     line.b[3]
@@ -732,10 +945,14 @@ class Page:
                     or (
                         re.search(r"\b[A-Za-z]{4,}\b", line.text)
                         and not re.search(r"[=∈∥]|(?:arg|log|lim|exp)\b", line.text)
+                        and not (line.math and FUNCTION_CALL.match(line.text))
+                        and not (
+                            CONTINUATION.match(line.text) and re.search(r"\w+\s*\(", line.text)
+                        )
                     )
                 ):
                     blocked.add(line.block)
-                elif above < line.y < below:
+                elif above < line.y < below and start < line.y < end:
                     fragments.setdefault(line.block, []).append(line)
             candidates = [
                 union(v.b for v in group)
@@ -764,7 +981,60 @@ class Page:
                 and eq[0] - em <= r[0]
                 and r[2] <= eq[2] + em
             ]
-            self.add("formula", union([eq] + edges), "equation tag + same column", pad=em * 0.12)
+            eq = union([eq] + edges)
+            if abs(mid(eq)[1] - y) > 0.25 * em:
+                eq = self._display_bounds(eq, parts, tag_y=y, upper=upper)
+            # Give small single-line expressions a usable click target, but
+            # never extend them across the midpoint to another number.
+            pad = 0.12 * em
+            extra = min(0.15 * em, (1.6 * em - h(eq)) / 2 - pad)
+            if extra > 0:
+                above, below = max(above, lower), min(below, upper)
+            # Stacked cases may encode a tall brace as a short glyph.
+            if h(eq) > 2 * em:
+                rows = [
+                    line.y
+                    for line in neighbors
+                    if line.math and w(line.b) >= 2 * em and within(eq, line.x, line.y)
+                ]
+                if rows and min(rows) < y - 0.45 * em and max(rows) > y + 0.45 * em:
+                    extra = 0.2 * em
+            if extra > 0:
+                top = max(eq[1] - extra, min(eq[1], above + pad))
+                bottom = min(eq[3] + extra, max(eq[3], below - pad))
+                eq = (eq[0], top, eq[2], bottom)
+            self.add("formula", eq, "equation tag + same column", pad=pad)
+
+    def _display_bounds(self, box, lines, *, tag_y=None, upper=None):
+        # Some TeX extension fonts place the extraction box for an accent
+        # below the baseline. Verify only suspicious single-row displays.
+        em = self.em
+        if not self.visual or not 1.4 * em < h(box) < 2.2 * em:
+            return box
+        radical = next((v for v in lines if v.text == "√"), None)
+        if not radical and not any("\ufffd" in line.text for line in lines):
+            return box
+        clip = self.pad(box, 0.5 * em)
+        if radical:
+            clip = (clip[0], box[1], clip[2], clip[3])
+        if upper is not None:
+            clip = (*clip[:3], min(clip[3], upper))
+        ink = self.visible_bounds(clip)
+        if (
+            (box[3] - ink[3] > 0.4 * em or (radical and ink[1] - box[1] > 0.4 * em))
+            and ink[3] < clip[3] - 1
+            and w(ink) >= 0.8 * w(box)
+            and h(ink) >= 0.65 * em
+            and ink[1] < (tag_y if tag_y is not None else mid(box)[1]) < ink[3]
+        ):
+            bottom = ink[3] + 0.16 * em
+            if upper is not None:
+                bottom = min(bottom, upper - 0.12 * em)
+            top = ink[1] - 0.16 * em
+            if radical:
+                top = min(top, radical.y + 0.1 * em)
+            return (box[0], top, box[2], bottom)
+        return box
 
     def displays(self):
         # A weak display proposal requires alignment, math and no surrounding
@@ -779,7 +1049,7 @@ class Page:
                 or (not relation.search(line.text) and len(SYMBOL.findall(line.text)) < 2)
             ):
                 continue
-            lane = self.lane(line.b)
+            lane = self._math_lane(line)
             extent = lane[1] - lane[0]
             on_line = [
                 v for v in self.lines if abs(v.y - line.y) <= 0.53 * self.em and in_lane(v.b, lane)
@@ -790,6 +1060,22 @@ class Page:
                 sum(v.math for v in on_line) >= 2
                 and sum(len(SYMBOL.findall(v.text)) for v in on_line) >= 3
             )
+            # A cases expression may use descriptive function names. Require
+            # two aligned conditions to the right of a dangling relation.
+            if not math_run and line.text.endswith("="):
+                math_run = any(
+                    0.75 * self.em < second.y - first.y < 1.8 * self.em
+                    and abs(first.b[0] - second.b[0]) < self.em
+                    and second.math
+                    and not second.prose
+                    and in_lane(second.b, lane)
+                    and not second.role
+                    and not self.covered(second.b)
+                    and relation.search(second.text)
+                    for first in on_line
+                    if first.b[0] > line.b[2] and first.math and relation.search(first.text)
+                    for second in self.lines
+                )
             if not math_run and any(
                 re.search(r"\b[A-Za-z]{5,}\b(?!\s*(?:[:=≔]|[(){}]))", v.text) for v in on_line
             ):
@@ -843,9 +1129,10 @@ class Page:
             edge = min([v.b[1] for v in below if v.prose or v.role or self.covered(v.b)] + [self.H])
             linked = [v for v in below if v.y < edge and v.math]
             if linked and any(
-                re.match(r"^(?:[+−×]|:=)", v.text) and v.y < box[3] + 2.25 * self.em for v in linked
+                CONTINUATION.match(v.text) and v.y < box[3] + 2.25 * self.em for v in linked
             ):
                 box = union([box] + [v.b for v in linked])
+            box = self._display_bounds(box, on_line)
             self.add("formula", box, "centered display + relation", pad=0.14 * self.em)
 
     def prose(self):
@@ -880,11 +1167,8 @@ class Page:
             groups[-1].append(line)
         # Wide leading can cause the PDF extractor to return one block per
         # line. Learn it from long lines before joining matching neighbors.
-        long_rows = [
-            union(line.b for line in group)
-            for group in groups
-            if not group[0].role and h(union(line.b for line in group)) < 1.6 * self.em
-        ]
+        group_boxes = (union(line.b for line in group) for group in groups if not group[0].role)
+        long_rows = [b for b in group_boxes if h(b) < 1.6 * self.em]
         steps = [
             mid(b)[1] - mid(a)[1]
             for a, b in zip(long_rows, long_rows[1:], strict=False)
@@ -930,6 +1214,7 @@ class Page:
             # A full-page scan has no usable anchors. Leave OCR to an opt-in model.
             return []
         self.algorithms()
+        self.framed_tables()
         self.supplement_rules()
         self.ruled_tables(require_caption=True)
         self.figures()

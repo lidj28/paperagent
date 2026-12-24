@@ -79,8 +79,11 @@ export function usePdfRegions(sessionId: () => string, currentPage: Ref<number>)
   const available = (id: Mode) => methods.value.some(m => m.id === id && m.available)
   const lightMethod = computed<Mode>(() => available('native') ? 'native' : 'pymupdf')
   const options = computed(() => [
-    { id: lightMethod.value, icon: 'bolt', description: available('native')
-      ? '利用文字和图形定位，无需下载模型' : '兼容旧版服务，使用 PyMuPDF' },
+    { id: lightMethod.value, icon: 'bolt', description: !available('native')
+      ? '兼容旧版服务，使用 PyMuPDF'
+      : currentParseMethod.value === 'native'
+        ? '点击重新识别整篇论文，优先处理当前页'
+        : '利用文字和图形定位，无需下载模型' },
     { id: 'pix2text' as const, icon: 'functions', description: '逐页识别公式和扫描文字' },
     { id: 'mineru' as const, icon: 'grid_view', description: '整篇分析复杂版式与表格' },
   ])
@@ -153,6 +156,9 @@ export function usePdfRegions(sessionId: () => string, currentPage: Ref<number>)
 
   async function openRegions(method?: Mode) {
     if (active) return
+    // Only an explicit re-selection requests a refresh. Reopening the
+    // overlay and resuming an interrupted document still reuse cached pages.
+    const force = method === 'native' && currentParseMethod.value === 'native'
     const controller = new AbortController()
     const url = '/api/pdf-chat/sessions/' + encodeURIComponent(sessionId())
     active = controller
@@ -180,7 +186,7 @@ export function usePdfRegions(sessionId: () => string, currentPage: Ref<number>)
         response = await fetch(url + '/reparse', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ method, stream: true, currentPage: currentPage.value, window: 2 }),
+          body: JSON.stringify({ method, stream: true, currentPage: currentPage.value, window: 2, force }),
           signal: controller.signal,
         })
         if (response.status !== 409 || attempt >= 3) break
