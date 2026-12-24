@@ -79,11 +79,14 @@ class TestMethodNormalization:
         from src.services.pdf_structure import normalize_method
         assert normalize_method("pymupdf4llm") == "pymupdf"
 
-    def test_auto_resolution(self):
-        """auto 解析为实际方法"""
+    @pytest.mark.parametrize("installed", [True, False])
+    def test_auto_resolution(self, monkeypatch, installed):
+        """模型即使已经安装，也必须由用户主动选择。"""
         service = PDFStructureService()
-        resolved = service.resolve_auto_method()
-        assert resolved in ("pymupdf", "hybrid")
+        monkeypatch.setattr(service, "is_pix2text_available", lambda: installed)
+        monkeypatch.setattr(service, "is_mineru_available", lambda: installed)
+        assert service.resolve_method("auto") == service.resolve_auto_method() == "native"
+        assert service.resolve_method("native") == "native"
 
 
 if __name__ == "__main__":

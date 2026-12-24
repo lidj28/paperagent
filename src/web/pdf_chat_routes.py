@@ -4,10 +4,12 @@
 """
 
 from datetime import datetime
+from threading import Lock
 from typing import Optional
 from pathlib import Path
 import logging
 import uuid
+from anyio import CancelScope, to_thread
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -479,7 +481,6 @@ async def get_region_image(
         PNG 图片
     """
     import fitz
-    import io
     import os
 
     service = get_pdf_chat_service()
@@ -574,7 +575,7 @@ async def get_pdf_file(session_id: str):
 
 @router.get("/sessions/{session_id}/structure")
 async def get_pdf_structure(session_id: str, page: int = None):
-    """获取 PDF 结构化元素（从数据库缓存读取，首次请求触发懒解析）
+    """获取当前分区缓存，读取时不会加载解析模型。
 
     返回每个元素的 id、页码、类型、标签、归一化边界框和内容。
     """
@@ -598,7 +599,7 @@ async def get_pdf_structure(session_id: str, page: int = None):
     # FIX: 检查结构化状态，允许 "parsing" 状态下也返回已解析的部分数据
     # 这样刷新页面时能保留中途解析的结果
     structure_status = (session_data or {}).get("structure_status", "disabled")
-    structure_enabled = structure_status in ("completed", "parsing")
+    structure_enabled = structure_status in ("completed", "parsing", "partial")
 
     # 尝试从数据库读取缓存的元素（按当前方法过滤）
     # FIX: 即使 status 不是 completed，只要有 current_method 就尝试读取
@@ -612,7 +613,12 @@ async def get_pdf_structure(session_id: str, page: int = None):
     if not elements and not structure_enabled:
         return {"regions": [], "structure_enabled": False, "current_parse_method": None}
 
-    return {"regions": elements, "structure_enabled": structure_enabled or len(elements) > 0, "current_parse_method": current_method}
+    return {
+        "regions": elements,
+        "structure_enabled": structure_enabled or bool(elements),
+        "current_parse_method": current_method,
+        "structure_status": structure_status,
+    }
 
 
 @router.get("/sessions/{session_id}/markdown")
@@ -801,6 +807,9 @@ class ReparseTaskManager:
 
 
 _reparse_manager = ReparseTaskManager()
+# The structure service shares a single Pix2Text instance and GPU context.
+# Native parsing and complete cache hits must never wait on a model.
+_pdf_model_lock = Lock()
 
 
 # =============================================================================
@@ -819,7 +828,7 @@ async def reparse_pdf_structure(session_id: str, request: Request):
     """重新解析 PDF 结构（支持 SSE 渐进解析）
 
     请求体：
-    - method: "auto" | "pymupdf" | "pix2text" | "mineru"
+    - method: "auto" | "native" | "pymupdf" | "pix2text" | "mineru"
     - currentPage: 当前浏览页码（用于优先解析）
     - window: 当前页前后各取多少页
     - stream: 是否使用 SSE 流式返回
@@ -839,19 +848,24 @@ async def reparse_pdf_structure(session_id: str, request: Request):
     req = ReparseRequestModel(**body)
 
     # 获取结构化服务
-    from src.services.pdf_structure import get_pdf_structure_service
-    struct_service = get_pdf_structure_service()
+    from src.services.pdf_structure import CANONICAL_METHODS, get_pdf_structure_service
 
-    # 规范化 method
+    struct_service = get_pdf_structure_service()
     resolved_method = struct_service.resolve_method(req.method)
+    if resolved_method not in CANONICAL_METHODS:
+        raise HTTPException(status_code=400, detail="不支持的分区方法")
 
     db = get_database()
     total_pages = session.page_count
 
     # 检查缓存完整性
-    cached_pages = set(db.get_parsed_pages(session_id, parse_method=resolved_method))
+    cached_pages = set(await asyncio.to_thread(
+        db.get_parsed_pages, session_id, parse_method=resolved_method,
+    ))
     all_pages = set(range(1, total_pages + 1))
 
+    if total_pages < 1:
+        raise HTTPException(status_code=400, detail="PDF 没有可解析的页面")
     if cached_pages == all_pages:
         cache_status = "FULL_HIT"
     elif cached_pages:
@@ -859,9 +873,16 @@ async def reparse_pdf_structure(session_id: str, request: Request):
     else:
         cache_status = "MISS"
 
+    # Do not force-release a running model or allow its late results to overwrite a new mode.
+    if _reparse_manager.is_busy(session_id):
+        _reparse_manager.cancel(session_id)
+        raise HTTPException(status_code=409, detail="正在停止上一次解析，请稍后重试")
+
     # FULL_HIT 且非强制：直接返回 JSON
     if cache_status == "FULL_HIT" and not req.force:
-        elements = db.get_structure_elements(session_id, parse_method=resolved_method)
+        elements = await asyncio.to_thread(
+            db.get_structure_elements, session_id, parse_method=resolved_method,
+        )
         db.update_pdf_chat_session(session_id, {
             "structure_status": "completed",
             "current_parse_method": resolved_method,
@@ -875,12 +896,26 @@ async def reparse_pdf_structure(session_id: str, request: Request):
             "cache_status": cache_status,
         }
 
+    # A complete cache remains readable even if the model was later uninstalled.
+    if resolved_method == "pix2text" and not struct_service.is_pix2text_available():
+        raise HTTPException(status_code=400, detail="服务端未安装 Pix2Text，可改用轻量分区")
+    if resolved_method == "mineru" and not struct_service.is_mineru_available():
+        raise HTTPException(status_code=400, detail="服务端未安装 MinerU，可改用轻量分区")
+
+    uses_model = resolved_method in ("pix2text", "mineru")
+    if uses_model and _pdf_model_lock.locked():
+        raise HTTPException(status_code=409, detail="另一个文档正在使用模型，请稍后重试")
+
     # 非流式模式：全量解析后返回
     if not req.stream:
+        if uses_model and not _pdf_model_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="另一个文档正在使用模型，请稍后重试")
         try:
-            result = struct_service.extract_structure(
-                Path(session.pdf_path), session_id, method=resolved_method
+            result = await to_thread.run_sync(
+                struct_service.extract_structure, Path(session.pdf_path), session_id, resolved_method,
             )
+            if result and result.parse_method != resolved_method:
+                return {"success": False, "error": "模型解析失败，请改用轻量分区"}
             if result and result.elements:
                 elem_dicts = [e.model_dump() for e in result.elements]
                 db.save_structure_elements(session_id, elem_dicts, parse_method=result.parse_method)
@@ -903,28 +938,9 @@ async def reparse_pdf_structure(session_id: str, request: Request):
             raise HTTPException(status_code=501, detail=str(e))
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"重新解析失败: {str(e)}")
-
-    # 流式模式：SSE 渐进解析
-    # 检查是否已有进行中的任务，发取消信号并等待释放
-    if _reparse_manager.is_busy(session_id):
-        _reparse_manager.cancel(session_id)
-        # 等待锁释放（最多 5 秒 — 线程池中的批次解析完成后即释放）
-        for _ in range(50):
-            await asyncio.sleep(0.1)
-            if not _reparse_manager.is_busy(session_id):
-                break
-        else:
-            # 超时仍未释放，强制释放陈旧锁
-            logger.warning(f"[Reparse] 会话 {session_id} 等待锁释放超时，强制释放")
-            _reparse_manager._force_release(session_id)
-
-    async def _ensure_lock_released():
-        """BackgroundTask: 确保锁在 SSE 结束后一定释放（防止 async generator finally 未执行）"""
-        if _reparse_manager.is_busy(session_id):
-            logger.warning(f"[Reparse] BackgroundTask 检测到会话 {session_id} 锁未释放，强制释放")
-            _reparse_manager._force_release(session_id)
-
-    from starlette.background import BackgroundTask
+        finally:
+            if uses_model:
+                _pdf_model_lock.release()
 
     return StreamingResponse(
         _stream_reparse(
@@ -943,7 +959,6 @@ async def reparse_pdf_structure(session_id: str, request: Request):
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
-        background=BackgroundTask(_ensure_lock_released),
     )
 
 
@@ -973,141 +988,127 @@ async def _stream_reparse(
         yield f"data: {json.dumps({'type': 'error', 'message': '该会话已有正在进行的解析任务'})}\n\n"
         return
 
+    def event(kind, **payload):
+        return "data: " + json.dumps({"type": kind, "method": method, **payload}) + "\n\n"
+
+    def cancelled():
+        return not acquired_lock.locked() or _reparse_manager.is_cancelled(session_id)
+
+    def select_method(status):
+        if not db.update_pdf_chat_session(session_id, {
+            "structure_status": status, "current_parse_method": method,
+        }):
+            raise RuntimeError("分区状态保存失败")
+
+    activated = False
+    completed = False
+    owns_model = False
     try:
-        # 强制模式清空缓存
+        if method in ("mineru", "pix2text"):
+            owns_model = _pdf_model_lock.acquire(blocking=False)
+            if not owns_model:
+                yield event("error", message="另一个文档正在使用模型，请稍后重试")
+                return
+        # Only replace a page after the requested method has produced its result.
+        # Sending cached pages with start keeps partially parsed methods isolated.
         if force:
             cached_pages = set()
-            db.delete_structure_elements_by_method(session_id, method)
+        cached = await asyncio.to_thread(
+            db.get_structure_elements, session_id, parse_method=method,
+        ) if cached_pages else []
+        done = len(cached_pages)
+        yield event("start", done=done, total=total_pages,
+                    parsedPages=sorted(cached_pages), elements=cached)
 
-        # 生成页面调度
-        batches = struct_service.schedule_pages(current_page, window, total_pages)
-        done_count = len(cached_pages)
-
-        # Pix2Text: 预加载模型，避免逐页重复加载
+        current_page = max(1, min(current_page, total_pages))
+        order = struct_service.schedule_pages_radiating(current_page, total_pages)
+        pending = [n for n in order if n not in cached_pages]
+        # Prioritize the visible page and keep subsequent batches bounded even
+        # when the reader starts near the end of a long document.
+        size = max(1, min(2 * window + 1, 10))
         if method == "pix2text":
-            try:
-                await asyncio.to_thread(struct_service.ensure_p2t_model)
-            except Exception as e:
-                yield f"data: {json.dumps({'type': 'error', 'message': f'Pix2Text 模型加载失败: {str(e)}'})}\n\n"
+            yield event("status", message="正在加载 Pix2Text 模型…")
+            await to_thread.run_sync(struct_service.ensure_p2t_model)
+            size = 1
+        elif method == "mineru":
+            yield event("status", message="MinerU 正在分析整篇论文…")
+            # MinerU analyzes the whole file. Run it once, then stream its pages.
+            document = await to_thread.run_sync(
+                struct_service.extract_structure, Path(pdf_path), session_id, method,
+            )
+            if document.parse_method != method or not document.elements:
+                raise RuntimeError("MinerU 未返回有效分区，请检查模型或改用轻量分区")
+            by_page = defaultdict(list)
+            for element in document.elements:
+                by_page[element.page].append(element)
+
+        batches = [pending[:1]] + [pending[i:i + size] for i in range(1, len(pending), size)]
+        has_regions = bool(cached)
+        for pages in batches:
+            if not pages:
+                continue
+            if cancelled():
+                yield event("done", done=done, total=total_pages, cancelled=True)
+                return
+            if method == "mineru":
+                elements = [element for page in pages for element in by_page[page]]
+            else:
+                if method == "pix2text":
+                    result = await to_thread.run_sync(
+                        struct_service.extract_p2t_single_page, Path(pdf_path), session_id, pages[0],
+                    )
+                else:
+                    result = await asyncio.to_thread(
+                        struct_service.extract_pages, Path(pdf_path), session_id, pages, method,
+                    )
+                if not result or result.parse_method != method:
+                    raise RuntimeError("所选方法解析失败，未将其他方法的结果写入缓存")
+                elements = result.elements
+            if cancelled():
+                yield event("done", done=done, total=total_pages, cancelled=True)
                 return
 
-        # 发送 start 事件（包含方法名供前端展示）
-        method_labels = {
-            "pymupdf": "轻量模式 (PyMuPDF)",
-            "pix2text": "标准模式 (Pix2Text)",
-            "mineru": "高级模式 (MinerU)",
-        }
+            items = [e.model_dump() for e in elements]
+            for page in pages:
+                group = [item for item in items if item["page"] == page]
+                if (group or force) and not await asyncio.to_thread(
+                    db.save_structure_elements_page, session_id, page, group, method,
+                ):
+                    raise RuntimeError(f"第 {page} 页分区保存失败")
+            has_regions = has_regions or bool(items)
+            if has_regions and not activated:
+                select_method("parsing")
+                activated = True
+            done += len(pages)
+            yield event("pages_done", pages=pages, elements=items, done=done, total=total_pages)
 
-        # FIX: 在解析开始时设置状态为 "parsing"，这样刷新页面时能返回已解析的部分结果
-        db.update_pdf_chat_session(session_id, {
-            "structure_status": "parsing",
-            "current_parse_method": method,
-        })
-
-        yield f"data: {json.dumps({'type': 'start', 'method': method, 'methodLabel': method_labels.get(method, method), 'done': done_count, 'total': total_pages, 'parsedPages': sorted(cached_pages)})}\n\n"
-
-        # Pix2Text: 逐页辐射式流式，从当前页向外扩展
-        if method == "pix2text":
-            radiating_pages = struct_service.schedule_pages_radiating(current_page, total_pages)
-            for page_num in radiating_pages:
-                if _reparse_manager.is_cancelled(session_id):
-                    yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages, 'cancelled': True})}\n\n"
-                    break
-
-                if page_num in cached_pages:
-                    continue
-
-                try:
-                    await asyncio.sleep(0)
-                    result = await asyncio.to_thread(
-                        struct_service.extract_p2t_single_page,
-                        Path(pdf_path), session_id, page_num
-                    )
-
-                    if _reparse_manager.is_cancelled(session_id):
-                        yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages, 'cancelled': True})}\n\n"
-                        break
-
-                    if result and result.elements:
-                        db.save_structure_elements_page(
-                            session_id, page_num,
-                            [e.model_dump() for e in result.elements],
-                            method
-                        )
-
-                    done_count += 1
-                    cached_pages.add(page_num)
-
-                    yield f"data: {json.dumps({'type': 'pages_done', 'method': method, 'pages': [page_num], 'elements': [e.model_dump() for e in (result.elements if result else [])], 'done': done_count, 'total': total_pages})}\n\n"
-
-                except Exception as e:
-                    logger.error(f"[Reparse] p2t 单页解析失败 page={page_num}: {e}")
-                    yield f"data: {json.dumps({'type': 'error', 'message': f'页面 {page_num} 解析失败: {str(e)}'})}\n\n"
-
-        # 其他方法：批量处理
-        else:
-            for batch in batches:
-                if _reparse_manager.is_cancelled(session_id):
-                    yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages, 'cancelled': True})}\n\n"
-                    break
-
-                pages_to_parse = [p for p in batch if p not in cached_pages]
-                if not pages_to_parse:
-                    continue
-
-                try:
-                    await asyncio.sleep(0)
-                    if _reparse_manager.is_cancelled(session_id):
-                        yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages, 'cancelled': True})}\n\n"
-                        break
-
-                    result = await asyncio.to_thread(
-                        struct_service.extract_pages,
-                        Path(pdf_path), session_id, pages_to_parse, method
-                    )
-
-                    if _reparse_manager.is_cancelled(session_id):
-                        yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages, 'cancelled': True})}\n\n"
-                        break
-
-                    if result and result.elements:
-                        for page in pages_to_parse:
-                            page_elements = [e for e in result.elements if e.page == page]
-                            if page_elements:
-                                db.save_structure_elements_page(
-                                    session_id, page,
-                                    [e.model_dump() for e in page_elements],
-                                    method
-                                )
-
-                        done_count += len(pages_to_parse)
-                        cached_pages.update(pages_to_parse)
-
-                        yield f"data: {json.dumps({'type': 'pages_done', 'method': method, 'pages': pages_to_parse, 'elements': [e.model_dump() for e in result.elements], 'done': done_count, 'total': total_pages})}\n\n"
-
-                except Exception as e:
-                    logger.error(f"[Reparse] 批次解析失败 pages={pages_to_parse}: {e}")
-                    yield f"data: {json.dumps({'type': 'error', 'message': f'页面 {pages_to_parse} 解析失败: {str(e)}'})}\n\n"
-
-        # 更新会话状态
-        db.update_pdf_chat_session(session_id, {
-            "structure_status": "completed",
-            "current_parse_method": method,
-        })
-
-        # 发送 done 事件
-        if not _reparse_manager.is_cancelled(session_id):
-            yield f"data: {json.dumps({'type': 'done', 'method': method, 'done': done_count, 'total': total_pages})}\n\n"
-
-    except Exception as e:
-        logger.error(f"[Reparse] SSE 解析失败: {e}")
-        yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+        if not has_regions and method in ("pix2text", "mineru"):
+            raise RuntimeError("该模型未识别到区域，请检查模型或改用轻量分区")
+        if not cancelled():
+            select_method("completed")
+            completed = True
+            yield event("done", done=done, total=total_pages, empty=not has_regions)
+    except Exception:
+        logger.exception("[Reparse] %s 分区失败", method)
+        message = "分区失败，请稍后重试"
+        if method in ("pix2text", "mineru"):
+            message = "模型加载或识别失败，请检查模型文件与设备，或改用轻量分区"
+        yield event("error", message=message)
     finally:
-        _reparse_manager.release(session_id, lock_instance=acquired_lock)
-        struct_service.clear_mineru_cache(pdf_path, session_id)
-        # Pix2Text 流式模式：解析完成后卸载模型释放显存
-        if method == "pix2text":
-            struct_service._unload_models()
+        try:
+            if activated and not completed and acquired_lock.locked():
+                select_method("partial")
+        finally:
+            try:
+                if owns_model and method == "pix2text":
+                    # Starlette cancels the response scope on disconnect. Let the
+                    # last inference finish and release it before the next reader.
+                    with CancelScope(shield=True):
+                        await to_thread.run_sync(struct_service._unload_models)
+            finally:
+                if owns_model:
+                    _pdf_model_lock.release()
+                _reparse_manager.release(session_id, lock_instance=acquired_lock)
 
 
 @router.get("/parse-methods")
@@ -1115,28 +1116,27 @@ async def get_available_parse_methods():
     """获取可用的解析方法"""
     from src.services.pdf_structure import get_pdf_structure_service
     struct_service = get_pdf_structure_service()
-    
-    pix2text_available = struct_service.is_pix2text_available()
-    
+
     return {
         "methods": [
             {
-                "id": "pymupdf",
-                "name": "轻量模式",
-                "description": "PyMuPDF4LLM — 快速解析，零额外依赖",
+                "id": "native", "name": "轻量分区",
+                "description": "利用 PDF 文字和图形定位区域，无需下载模型",
                 "available": True,
             },
             {
-                "id": "pix2text",
-                "name": "标准模式",
-                "description": "Pix2Text — 精确公式/表格/图片检测，小模型（~200-400MB）",
-                "available": pix2text_available,
+                "id": "pix2text", "name": "Pix2Text",
+                "description": "可选模型，逐页识别公式和扫描文字",
+                "available": struct_service.is_pix2text_available(),
             },
             {
-                "id": "mineru",
-                "name": "高级模式",
-                "description": "MinerU — 最精确的结构化提取，大模型（~2GB）",
+                "id": "mineru", "name": "MinerU",
+                "description": "可选模型，整篇分析复杂版式与表格",
                 "available": struct_service.is_mineru_available(),
+            },
+            {
+                "id": "pymupdf", "name": "PyMuPDF（旧版）",
+                "description": "保留原有解析方式与缓存", "available": True,
             },
         ],
         "auto_target": struct_service.resolve_auto_method(),

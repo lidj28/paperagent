@@ -230,7 +230,7 @@ export interface Message {
   /** Quoted selections from PDF */
   selections?: Array<{
     text: string
-    type?: string
+    type?: 'text' | 'bbox' | 'table_cell' | 'element'
     page?: number
     bbox?: number[]
     highlightRects?: Array<{ left: number; top: number; width: number; height: number }>

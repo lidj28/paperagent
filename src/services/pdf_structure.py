@@ -1,16 +1,13 @@
 """PDF 结构化解析服务
 
-提供三层 PDF 解析能力：
-- 轻量模式 (pymupdf): 零额外模型下载，开箱即用
-- 标准模式 (pix2text): 小模型（~200-400MB），精确公式/表格/图片检测
-- 高级模式 (mineru): 大模型（~2GB），最精确的结构化提取
+默认使用原生 PDF 文字、线条和图注定位选区，无需模型或显卡。
+保留 pymupdf 旧版解析器。Pix2Text 和 MinerU 仅在显式指定时加载。
 
 输出结构化元素列表 + Markdown 文本，供前端结构化视图和 RAG 使用。
 """
 
 import gc
 import hashlib
-import json
 import logging
 import re
 from pathlib import Path
@@ -21,7 +18,7 @@ from pydantic import BaseModel, Field
 logger = logging.getLogger(__name__)
 
 # ─── Method 归一化 ─────────────────────────────────────────────────
-CANONICAL_METHODS = {"pymupdf", "pix2text", "mineru"}
+CANONICAL_METHODS = {"native", "pymupdf", "pix2text", "mineru"}
 METHOD_ALIASES = {
     "pymupdf4llm": "pymupdf",
     "auto": "auto",  # auto 需要运行时解析，不是 canonical
@@ -57,7 +54,7 @@ SUPERSCRIPT_FONT = re.compile(r"(CMSY|CMEX|CMMI|Math|Symbol|MT Extra)", re.IGNOR
 class StructuredElement(BaseModel):
     """单个结构化元素"""
     id: str = Field(..., description="稳定 hash ID")
-    type: str = Field(..., description="text|heading|table|figure|formula|code|caption")
+    type: str = Field(..., description="text|heading|table|figure|formula|algorithm|code|caption")
     page: int = Field(..., description="页码 (1-indexed)")
     bbox: dict = Field(..., description="{x, y, w, h} 归一化 0-1")
     content: str = Field("", description="文本/markdown 内容")
@@ -72,7 +69,7 @@ class StructureResult(BaseModel):
     elements: list[StructuredElement] = Field(default_factory=list)
     markdown_text: str = Field("", description="完整 Markdown 文本")
     page_count: int = Field(0)
-    parse_method: str = Field("pymupdf", description="pymupdf | hybrid | pix2text | mineru")
+    parse_method: str = Field("pymupdf", description="native | pymupdf | pix2text | mineru")
 
 
 # ─── 服务 ─────────────────────────────────────────────────────────
@@ -123,10 +120,8 @@ class PDFStructureService:
 
     # ── Method 解析 ─────────────────────────────────────────────
     def resolve_auto_method(self) -> str:
-        """解析 auto 的实际目标方法"""
-        if self.is_pix2text_available():
-            return "pix2text"
-        return "pymupdf"
+        """Auto never selects a model, even if the optional packages are installed."""
+        return "native"
 
     def resolve_method(self, method: str) -> str:
         """将用户请求的 method 解析为实际 canonical 方法名"""
@@ -147,11 +142,13 @@ class PDFStructureService:
         Args:
             pdf_path: PDF 文件路径
             session_id: 会话 ID（用于生成元素 ID）
-            method: "auto" | "pymupdf" | "hybrid" | "pix2text" | "mineru"
+            method: "auto" | "native" | "pymupdf" | "pix2text" | "mineru"
         """
         resolved = self.resolve_method(method)
 
         try:
+            if resolved == "native":
+                return self._extract_native(pdf_path, session_id)
             if resolved == "mineru":
                 self._ensure_gpu_for("mineru")
                 return self._extract_with_mineru(pdf_path, session_id)
@@ -162,7 +159,7 @@ class PDFStructureService:
                 return self._extract_with_pymupdf(pdf_path, session_id)
         except Exception as e:
             # OOM/CUDA 异常降级
-            if self._is_oom_error(e) and resolved not in ("pymupdf",):
+            if resolved in ("pix2text", "mineru") and self._is_oom_error(e):
                 logger.warning(f"[PDFStructure] {resolved} OOM，降级到 pymupdf: {e}")
                 self._unload_models()
                 try:
@@ -197,6 +194,8 @@ class PDFStructureService:
         resolved = self.resolve_method(method)
 
         try:
+            if resolved == "native":
+                return self._extract_native(pdf_path, session_id, pages)
             if resolved == "mineru":
                 # MinerU 特殊处理：单次全量推理，按页过滤返回
                 self._ensure_gpu_for("mineru")
@@ -207,7 +206,7 @@ class PDFStructureService:
             else:
                 return self._extract_pymupdf_pages(pdf_path, session_id, pages)
         except Exception as e:
-            if self._is_oom_error(e) and resolved not in ("pymupdf",):
+            if resolved in ("pix2text", "mineru") and self._is_oom_error(e):
                 logger.warning(f"[PDFStructure] {resolved} OOM (pages={pages})，降级到 pymupdf")
                 self._unload_models()
                 return self._extract_pymupdf_pages(pdf_path, session_id, pages)
@@ -215,6 +214,21 @@ class PDFStructureService:
         finally:
             if resolved in ("pix2text", "mineru"):
                 self._unload_models()
+
+    @staticmethod
+    def _detect_p2t_device() -> str:
+        """An installed ONNX provider alone does not imply a usable CUDA device."""
+        try:
+            import onnxruntime as ort
+
+            if "CUDAExecutionProvider" in ort.get_available_providers():
+                import torch
+
+                if torch.cuda.is_available():
+                    return "cuda"
+        except (ImportError, OSError, RuntimeError) as exc:
+            logger.info("[PDFStructure] 无法启用 CUDA，使用 CPU: %s", exc)
+        return "cpu"
 
     def ensure_p2t_model(self):
         """预加载 Pix2Text 模型（供流式逐页解析使用，调用方负责卸载）"""
@@ -227,13 +241,7 @@ class PDFStructureService:
         self._ensure_gpu_for("pix2text")
 
         if self._p2t_instance is None:
-            device = 'cpu'
-            try:
-                import onnxruntime as ort
-                if 'CUDAExecutionProvider' in ort.get_available_providers():
-                    device = 'cuda'
-            except ImportError:
-                pass
+            device = self._detect_p2t_device()
             logger.info(f"[PDFStructure] 流式模式: 预加载 Pix2Text 模型，设备: {device}")
             self._p2t_instance = Pix2Text.from_config(device=device)
 
@@ -334,26 +342,55 @@ class PDFStructureService:
         return any(kw in msg for kw in oom_keywords)
 
     def is_mineru_available(self) -> bool:
-        """检查 MinerU 是否已安装（v2.x: mineru 包）"""
+        """检查 MinerU 是否已安装（v2.x: mineru 包）
+
+        用 find_spec 而非真实 import：真实 import 会拉起 torch 等重依赖
+        （首次可达数十秒），在 async 路由里同步执行会阻塞整个事件循环。
+        真实 import 推迟到解析时（已在线程池中执行）。
+        """
         if self._mineru_available is None:
-            try:
-                from mineru.backend.pipeline.pipeline_analyze import doc_analyze  # noqa: F401
-                self._mineru_available = True
-            except ImportError:
-                self._mineru_available = False
+            import importlib.util
+            self._mineru_available = importlib.util.find_spec("mineru") is not None
         return self._mineru_available
 
     def is_pix2text_available(self) -> bool:
-        """检查 Pix2Text 是否已安装"""
+        """检查 Pix2Text 是否已安装（find_spec，理由同 is_mineru_available）"""
         if self._pix2text_available is None:
-            try:
-                from pix2text import Pix2Text  # noqa: F401
-                self._pix2text_available = True
-            except ImportError:
-                self._pix2text_available = False
+            import importlib.util
+            self._pix2text_available = importlib.util.find_spec("pix2text") is not None
         return self._pix2text_available
 
     # ── 页级解析方法（用于渐进式解析）────────────────────────────
+    def _extract_native(
+        self, pdf_path: Path, session_id: str, pages: list[int] | None = None,
+    ) -> StructureResult:
+        """Detect requested pages only. Never load OCR or a Markdown conversion model."""
+        import fitz
+
+        from src.services.pdf_regions import viewer_regions
+
+        elements = []
+        text = []
+        with fitz.open(pdf_path) as doc:
+            count = doc.page_count
+            requested = range(1, count + 1) if pages is None else sorted(set(pages))
+            for number in requested:
+                if not 1 <= number <= count:
+                    continue
+                page = doc[number - 1]
+                for kind, bbox, content, metadata in viewer_regions(page):
+                    elements.append(StructuredElement(
+                        id=self._make_id(session_id, number, kind, bbox, content),
+                        page=number, type=kind, bbox=bbox, content=content, metadata=metadata,
+                    ))
+                if pages is None:
+                    text.append(page.get_text().strip())
+
+        return StructureResult(
+            elements=elements, page_count=count, parse_method="native",
+            markdown_text="\n\n".join(text),
+        )
+
     def _extract_pymupdf_pages(
         self,
         pdf_path: Path,
@@ -479,26 +516,8 @@ class PDFStructureService:
         pages: list[int],
     ) -> StructureResult:
         """Pix2Text 页级解析"""
-        import os
-
-        if not os.environ.get("HF_ENDPOINT"):
-            os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
-
-        try:
-            from pix2text import Pix2Text
-        except ImportError:
-            raise ImportError("Pix2Text 未安装")
-
         if self._p2t_instance is None:
-            device = 'cpu'
-            try:
-                import onnxruntime as ort
-                if 'CUDAExecutionProvider' in ort.get_available_providers():
-                    device = 'cuda'
-            except ImportError:
-                pass
-            logger.info(f"[PDFStructure] 加载 Pix2Text 模型，设备: {device}")
-            self._p2t_instance = Pix2Text.from_config(device=device)
+            self.ensure_p2t_model()
 
         import fitz
         doc = fitz.open(str(pdf_path))
@@ -767,67 +786,10 @@ class PDFStructureService:
         pdf_path: Path,
         session_id: str,
     ) -> StructureResult:
-        """使用 Pix2Text 进行精确结构化检测（小模型，~200-400MB）"""
-        import os
+        """使用用户选择的 Pix2Text 模型进行整篇解析。"""
         import tempfile
 
-        # 设置 HuggingFace 镜像（解决国内下载 ONNX 模型失败）
-        if not os.environ.get("HF_ENDPOINT"):
-            os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
-            logger.info("[PDFStructure] 已设置 HF_ENDPOINT=https://hf-mirror.com")
-
-        # 清理不完整的模型目录（只有元数据没有实际模型文件）
-        try:
-            import glob as glob_mod
-            import shutil
-            p2t_cache = os.path.join(os.environ.get("APPDATA", ""), "pix2text", "1.1")
-            if os.path.isdir(p2t_cache):
-                # 模型文件扩展名：ONNX 模型 + PyTorch 模型
-                model_exts = ("*.onnx", "*.bin", "*.safetensors", "*.pt", "*.pth", "*.ckpt")
-                for model_dir_name in os.listdir(p2t_cache):
-                    model_dir = os.path.join(p2t_cache, model_dir_name)
-                    if not os.path.isdir(model_dir):
-                        continue
-                    has_model = any(
-                        glob_mod.glob(os.path.join(model_dir, "**/" + ext), recursive=True)
-                        for ext in model_exts
-                    )
-                    if not has_model:
-                        logger.warning(f"[PDFStructure] 删除不完整的模型目录: {model_dir}")
-                        shutil.rmtree(model_dir, ignore_errors=True)
-        except Exception as e:
-            logger.debug(f"[PDFStructure] 模型目录清理检查失败: {e}")
-
-        try:
-            from pix2text import Pix2Text
-            from pix2text.layout_parser import ElementType
-        except ImportError:
-            raise ImportError(
-                "Pix2Text 未安装。请运行: pip install pix2text"
-            )
-
-        logger.info(f"[PDFStructure] Pix2Text 开始分析: {pdf_path.name}")
-
-        # 使用模型实例（按需加载，解析后由 extract_structure 的 finally 卸载）
-        if self._p2t_instance is None:
-            # Pix2Text 的 MFD/MFR 用 ONNX，需要 onnxruntime 有 CUDA 支持
-            device = 'cpu'
-            try:
-                import onnxruntime as ort
-                if 'CUDAExecutionProvider' in ort.get_available_providers():
-                    device = 'cuda'
-                else:
-                    logger.info("[PDFStructure] onnxruntime 无 CUDA 支持，使用 CPU。"
-                                "如需 GPU 加速，请安装: pip install onnxruntime-gpu")
-            except ImportError:
-                pass
-            logger.info(f"[PDFStructure] Pix2Text 初始化模型，设备: {device}")
-            self._p2t_instance = Pix2Text.from_config(
-                enable_formula=True,
-                enable_table=True,
-                device=device,
-            )
-
+        self.ensure_p2t_model()
         p2t = self._p2t_instance
 
         # 解析 PDF
@@ -1200,33 +1162,7 @@ class PDFStructureService:
             if elem_type == "discarded":
                 continue
 
-            content = item.get("text", "") or item.get("content", "")
-
-            # 公式：MinerU 把 LaTeX 放在 text 字段
-            latex = content if elem_type == "formula" else None
-
-            # 表格：HTML 可能是字符串或列表，转换为 markdown 作为 content
-            html = None
-            if elem_type == "table":
-                raw_html = item.get("html", None)
-                if isinstance(raw_html, list):
-                    html = "\n".join(raw_html)
-                elif isinstance(raw_html, str):
-                    html = raw_html
-
-                # 尝试把 LaTeX 表格也当备选
-                raw_latex = item.get("latex", None)
-
-                # 将 HTML/LaTeX 转换为 markdown 文本
-                if html:
-                    content = self._html_table_to_markdown(html) or content
-                elif raw_latex and isinstance(raw_latex, str):
-                    content = raw_latex  # LaTeX 表格直接作为内容
-
-                # 如果 content 仍为空或占位符，用 HTML 原文
-                if not content or content.startswith("[Table"):
-                    content = html or content or f"[Table on page {page_num}]"
-
+            content, html, latex = self._mineru_content(item, elem_type)
             elem_id = self._make_id(session_id, page_num, elem_type, bbox, content)
 
             elements.append(StructuredElement(
@@ -1259,6 +1195,28 @@ class PDFStructureService:
             parse_method="mineru",
         )
 
+    @classmethod
+    def _mineru_content(cls, item: dict, kind: str) -> tuple[str, str | None, str | None]:
+        """Read MinerU v2 content lists, including table bodies and attached captions."""
+        def read(value):
+            if isinstance(value, list):
+                value = "\n".join(part for part in value if isinstance(part, str))
+            if not isinstance(value, str):
+                return ""
+            return value.encode("utf-8", errors="ignore").decode("utf-8").strip()
+
+        text = read(item.get("text")) or read(item.get("content"))
+        html = None
+        if kind == "table":
+            html = read(item.get("table_body")) or read(item.get("html")) or None
+            if html:
+                text = cls._html_table_to_markdown(html) or text or html
+            else:
+                text = read(item.get("latex")) or text or read(item.get("table_caption"))
+        elif kind == "figure":
+            text = text or read(item.get("image_caption")) or read(item.get("img_caption"))
+        return text, html, text if kind == "formula" else None
+
     @staticmethod
     def _html_table_to_markdown(html: str) -> str:
         """将 HTML 表格转换为 Markdown 格式
@@ -1275,7 +1233,9 @@ class PDFStructureService:
         try:
             import pandas as pd
             # pandas can read HTML tables directly
-            dfs = pd.read_html(html)
+            from io import StringIO
+
+            dfs = pd.read_html(StringIO(html))
             if dfs:
                 return dfs[0].to_markdown(index=False)
         except Exception:

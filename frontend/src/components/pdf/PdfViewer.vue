@@ -9,6 +9,7 @@
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { getPdfUrl, type SessionDetail, type SelectionContext, fetchRegionImageBase64 } from '@/api/pdfChat'
 import { usePdfRenderer, type PdfOutlineItem } from '@/composables/usePdfRenderer'
+import { getParseMethodLabel, usePdfRegions, type Region as StructuredRegion } from '@/composables/usePdfRegions'
 import SelectionToolbar from '@/components/pdf-chat/viewer/SelectionToolbar.vue'
 import OutlineNode from '@/components/pdf-chat/viewer/OutlineNode.vue'
 
@@ -69,66 +70,32 @@ const showToolbar = ref(false)
 const outlineItems = ref<PdfOutlineItem[]>([])
 const showOutline = ref(false)
 
-// Structured content regions
-interface StructuredRegion {
-  id: string
-  page: number
-  type: 'figure' | 'table' | 'formula' | 'heading' | 'text' | 'code' | 'caption'
-  label: string
-  bbox: { x: number; y: number; w: number; h: number }
-  content?: string
-  html?: string
-  latex?: string
-  confidence: number
+const {
+  showStructured, structuredRegions, selectedRegionId, hoveredRegion, structuredFilter, byPage, regionTypes,
+  structuredLoading, showParseMenu, reparseLoading, currentParseMethod, runningMethod, pendingParseMethod,
+  parseProgress, parseStatusText, parsedPages, methods, parseMethodsChecking, options, available,
+  toggleStructured, checkParseMethods, requestReparse, confirmDurationWarning, cancelReparse,
+} = usePdfRegions(() => props.session.id, currentPage)
+const showRegionLabels = ref(localStorage.getItem('paperagent-show-region-labels') === 'true')
+const typeNames: Record<string, string> = {
+  text: '正文', caption: '图表说明', figure: '图片', table: '表格',
+  formula: '公式', algorithm: '算法', heading: '标题', code: '代码',
 }
-const structuredRegions = ref<StructuredRegion[]>([])
-const showStructured = ref(false)
-const structuredLoading = ref(false)
-const structuredFetched = ref(false)
-const structureEnabled = ref(false)
-// Element type filter: empty = show all
-const structuredFilter = ref<Set<string>>(new Set())
-// Currently selected structured region
-const selectedRegionId = ref<string | null>(null)
-// Show/hide region labels
-const showRegionLabels = ref(localStorage.getItem('paperagent-show-region-labels') !== 'false')
-// Hover tooltip
-const hoveredRegion = ref<StructuredRegion | null>(null)
-const tooltipPos = ref({ x: 0, y: 0 })
-// Parse mode
-const showParseMenu = ref(false)
-const reparseLoading = ref(false)
-const currentParseMethod = ref<string | null>(null)
-const pix2textAvailable = ref(false)
-const mineruAvailable = ref(false)
-const autoTarget = ref('pymupdf')
-// Track if parse methods availability has been fetched (to avoid showing stale data)
-const parseMethodsChecked = ref(false)
-const parseMethodsChecking = ref(false)
-// Page-level parse completion tracking
-const parsedPages = ref<Set<number>>(new Set())
-// Duration warning dialog
-const showDurationWarning = ref(false)
-const pendingParseMethod = ref<string | null>(null)
-const dontShowDurationWarning = ref(localStorage.getItem('paperagent-no-duration-warn') === 'true')
-// SSE 解析进度
-const parseProgress = ref<{ done: number; total: number } | null>(null)
-// 状态提示文字（告知用户当前操作）
-const parseStatusText = ref('')
-// FIX: AbortController 用于取消进行中的 reparse 请求
-let reparseAbortController: AbortController | null = null
+const modeName = computed(() => getParseMethodLabel(runningMethod.value || currentParseMethod.value || ''))
+const regionHint = computed(() => {
+  if (parseStatusText.value) return parseStatusText.value
+  if (structuredLoading.value || currentParseMethod.value !== 'native') return ''
+  if (!structuredRegions.value.some(r => r.page === currentPage.value)) {
+    return '本页未发现可选区域。扫描件可尝试在分区菜单中选择识别模型。'
+  }
+  return ''
+})
 
 // Guard: prevent click from dismissing a popup that was just shown by mouseup
 let popupJustShown = false
 
 // Zoom debounce
 let zoomDebounceTimer: ReturnType<typeof setTimeout> | null = null
-
-// SSE: track whether new data has started arriving (for smooth region replacement)
-let sseFirstBatchReceived = false
-
-// Track which session a reparse belongs to
-let reparseSessionId: string | null = null
 
 // Page input for navigation
 const pageInput = ref('')
@@ -137,27 +104,9 @@ const pdfUrl = computed(() => getPdfUrl(props.session.id))
 
 // Load document when session changes
 watch(() => props.session.id, async () => {
-  // 取消进行中的 reparse SSE
-  if (reparseAbortController) {
-    reparseAbortController.abort()
-    reparseAbortController = null
-  }
-  reparseSessionId = null
-  reparseLoading.value = false
-  parseProgress.value = null
-  parseStatusText.value = ''
-  structureEnabled.value = false
-  currentParseMethod.value = ''  // 重置解析方法（新 session 可能没有解析过）
   showPopup.value = false
   showToolbar.value = false
   showOutline.value = false
-  showStructured.value = false
-  structuredFetched.value = false
-  structuredRegions.value = []
-  structuredFilter.value = new Set()
-  parsedPages.value = new Set()
-  selectedRegionId.value = null
-  hoveredRegion.value = null
   outlineItems.value = []
   pageRefs.value.clear()
   await loadDocument(pdfUrl.value)
@@ -171,8 +120,6 @@ onMounted(async () => {
   outlineItems.value = await getOutline()
   await nextTick()
   renderVisiblePages()
-  // 预加载解析方法可用性
-  checkParseMethods()
 })
 
 // Re-render visible pages when scale changes (debounced)
@@ -186,11 +133,6 @@ watch(scale, () => {
 
 onUnmounted(() => {
   if (zoomDebounceTimer) clearTimeout(zoomDebounceTimer)
-  // FIX: 组件卸载时取消进行中的 reparse
-  if (reparseAbortController) {
-    reparseAbortController.abort()
-    reparseAbortController = null
-  }
 })
 
 /**
@@ -242,6 +184,7 @@ function renderVisiblePages() {
  * Handle scroll for lazy rendering and current page tracking
  */
 function handleScroll() {
+  hoveredRegion.value = null
   renderVisiblePages()
   updateCurrentPage()
 }
@@ -576,29 +519,6 @@ function getPageHistoryHighlights(pageNum: number): HighlightRegion[] {
 }
 
 /**
- * Toggle structured content overlay and fetch regions from backend
- */
-async function toggleStructured() {
-  if (showStructured.value) {
-    showStructured.value = false
-    selectedRegionId.value = null
-    hoveredRegion.value = null
-    parseStatusText.value = ''
-    parsedPages.value = new Set()
-    return
-  }
-
-  // 立即进入结构化模式，让 UI 响应更即时
-  showStructured.value = true
-
-  if (!structuredFetched.value) {
-    parseStatusText.value = '正在加载结构数据...'
-    await fetchStructuredRegions()
-    parseStatusText.value = ''
-  }
-}
-
-/**
  * Handle click on structured region
  */
 async function handleStructuredClick(region: StructuredRegion) {
@@ -642,29 +562,17 @@ async function handleStructuredClick(region: StructuredRegion) {
     captureScale = scale.value
   }
 
-  // For figure regions, fetch cropped image as base64
-  // For table regions in standard mode, use markdown text directly (no screenshot)
+  // Text, formulas and tables are quoted directly. Only figures need a crop.
+  const session = props.session.id
   let regionImageBase64: string | undefined
-  const isTable = region.type === 'table'
-  if ((region.type === 'figure' || (isTable)) && region.bbox) {
-    // Tables: skip image fetch, use markdown content directly
-    if (!isTable) {
-      try {
-        const bbox = [
-          region.bbox.x,
-          region.bbox.y,
-          region.bbox.x + region.bbox.w,
-          region.bbox.y + region.bbox.h,
-        ]
-        regionImageBase64 = await fetchRegionImageBase64(
-          props.session.id,
-          region.page,
-          bbox,
-        )
-      } catch (e) {
-        console.warn('[PdfViewer] Failed to fetch region image:', e)
-      }
+  if (region.type === 'figure') {
+    const { x, y, w, h } = region.bbox
+    try {
+      regionImageBase64 = await fetchRegionImageBase64(session, region.page, [x, y, x + w, y + h])
+    } catch (error) {
+      console.warn('[PdfViewer] Failed to fetch region image:', error)
     }
+    if (session !== props.session.id || selectedRegionId.value !== region.id || !showStructured.value) return
   }
 
   emit('selectionChange', {
@@ -679,16 +587,32 @@ async function handleStructuredClick(region: StructuredRegion) {
   })
 }
 
-/**
- * Get structured regions for a specific page
- */
-function getPageStructuredRegions(pageNum: number) {
-  let regions = structuredRegions.value.filter(r => r.page === pageNum)
-  // Apply type filter if active
-  if (structuredFilter.value.size > 0) {
-    regions = regions.filter(r => structuredFilter.value.has(r.type))
+// Keep the PDF.js text layer interactive. A drag selects text, a click hits
+// the topmost object, and Alt+click selects a panel of a compound table.
+function hitRegion(page: number, event: MouseEvent): StructuredRegion | undefined {
+  if (!showStructured.value || event.buttons) return
+  const regions = byPage.value.get(page)
+  if (!regions) return
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const x = (event.clientX - rect.left) / rect.width
+  const y = (event.clientY - rect.top) / rect.height
+  const contains = (b: StructuredRegion['bbox']) =>
+    x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h
+  for (let i = regions.length - 1; i >= 0; i--) {
+    const item = regions[i]
+    if (!contains(item.bbox)) continue
+    if (event.altKey && event.type === 'click') {
+      const part = item.metadata?.parts?.find(p => contains(p.bbox))
+      if (part) return { ...item, ...part, html: undefined, id: item.id + '-' + part.bbox.y }
+    }
+    return item
   }
-  return regions
+}
+
+function clickRegion(page: number, event: MouseEvent) {
+  if (popupJustShown || window.getSelection()?.isCollapsed === false) return
+  const hit = hitRegion(page, event)
+  if (hit) void handleStructuredClick(hit)
 }
 
 /** Toggle region label visibility */
@@ -708,342 +632,6 @@ function toggleStructuredFilter(type: string) {
   structuredFilter.value = newFilter
 }
 
-/** Get unique element types present in the regions */
-function getAvailableTypes(): string[] {
-  const types = new Set(structuredRegions.value.map(r => r.type))
-  return Array.from(types).sort()
-}
-
-/** Handle hover on structured region (for tooltip) */
-function handleRegionMouseEnter(region: StructuredRegion, event: MouseEvent) {
-  hoveredRegion.value = region
-  const containerRect = viewerContainer.value?.getBoundingClientRect()
-  if (containerRect) {
-    tooltipPos.value = {
-      x: event.clientX - containerRect.left,
-      y: event.clientY - containerRect.top - 10,
-    }
-  }
-}
-
-function handleRegionMouseLeave() {
-  hoveredRegion.value = null
-}
-
-/** Fetch available parse methods on demand */
-async function checkParseMethods() {
-  // Avoid redundant checks
-  if (parseMethodsChecking.value) return
-  parseMethodsChecking.value = true
-  try {
-    const resp = await fetch('/api/pdf-chat/parse-methods')
-    if (resp.ok) {
-      const data = await resp.json()
-      const methods = data.methods || []
-      const p2t = methods.find((m: any) => m.id === 'pix2text')
-      pix2textAvailable.value = p2t?.available || false
-      const mineru = methods.find((m: any) => m.id === 'mineru')
-      mineruAvailable.value = mineru?.available || false
-      autoTarget.value = data.auto_target || 'pymupdf'
-      parseMethodsChecked.value = true
-    }
-  } catch { /* ignore */ } finally {
-    parseMethodsChecking.value = false
-  }
-}
-
-/** Re-parse with a specific method — with duration warning for slow modes */
-function requestReparse(method: string) {
-  if ((method === 'pix2text' || method === 'mineru') && !dontShowDurationWarning.value) {
-    pendingParseMethod.value = method
-    showDurationWarning.value = true
-    showParseMenu.value = false
-    return
-  }
-  handleReparse(method)
-}
-
-/** Confirm duration warning */
-function confirmDurationWarning() {
-  showDurationWarning.value = false
-  if (pendingParseMethod.value) {
-    handleReparse(pendingParseMethod.value)
-    pendingParseMethod.value = null
-  }
-}
-
-/** Cancel duration warning */
-function cancelDurationWarning() {
-  showDurationWarning.value = false
-  pendingParseMethod.value = null
-}
-
-/** Toggle "don't show again" for duration warning */
-function toggleDontShowWarning() {
-  dontShowDurationWarning.value = !dontShowDurationWarning.value
-  localStorage.setItem('paperagent-no-duration-warn', String(dontShowDurationWarning.value))
-}
-
-/** Re-parse with a specific method (支持 SSE 渐进解析) */
-async function handleReparse(method: string, useStream = true) {
-  showParseMenu.value = false
-  // FIX: 取消进行中的 reparse 请求，允许切换解析方法
-  if (reparseAbortController) {
-    reparseAbortController.abort()
-    reparseAbortController = null
-  }
-  reparseSessionId = props.session.id
-  reparseLoading.value = true
-  structuredFetched.value = false
-  selectedRegionId.value = null
-  parsedPages.value = new Set()
-  parseProgress.value = null
-  parseStatusText.value = ''
-
-  const controller = new AbortController()
-  reparseAbortController = controller
-
-  // FIX: 409 重试逻辑
-  const MAX_RETRIES = 3
-
-  try {
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      if (controller.signal.aborted) break
-
-      if (attempt > 0) {
-        // 重试前等待，递增延迟
-        await new Promise(r => setTimeout(r, 1000 + (attempt - 1) * 500))
-        if (controller.signal.aborted) break
-      }
-
-      const resp = await fetch(`/api/pdf-chat/sessions/${props.session.id}/reparse`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          method,
-          stream: useStream,
-          currentPage: currentPage.value,
-          window: 2,
-        }),
-        signal: controller.signal,
-      })
-
-      // FIX: 处理 409（会话锁忙），重试
-      if (resp.status === 409 && attempt < MAX_RETRIES) {
-        parseStatusText.value = `等待上次解析完成... (重试 ${attempt + 1}/${MAX_RETRIES})`
-        console.warn(`[PdfViewer] Reparse busy (409), retry ${attempt + 1}/${MAX_RETRIES}`)
-        continue
-      }
-
-      // 检查是否是 SSE 流式响应
-      const contentType = resp.headers.get('content-type') || ''
-      if (contentType.includes('text/event-stream')) {
-        // SSE 流式处理
-        const reader = resp.body?.getReader()
-        const decoder = new TextDecoder()
-
-        if (!reader) {
-          throw new Error('无法读取响应流')
-        }
-
-        let buffer = ''
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-
-          buffer += decoder.decode(value, { stream: true })
-          const lines = buffer.split('\n')
-          buffer = lines.pop() || '' // 保留不完整的行
-
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue
-            try {
-              const event = JSON.parse(line.slice(6))
-              handleSSEEvent(event, method)
-            } catch { /* ignore parse error */ }
-          }
-        }
-
-        // 处理剩余的 buffer
-        if (buffer.startsWith('data: ')) {
-          try {
-            const event = JSON.parse(buffer.slice(6))
-            handleSSEEvent(event, method)
-          } catch { /* ignore */ }
-        }
-
-      } else if (resp.ok) {
-        // JSON 响应（缓存命中或非流式）
-        const data = await resp.json()
-        if (data.success) {
-          parseStatusText.value = ''
-          currentParseMethod.value = data.method || method
-          await fetchStructuredRegions()
-          showStructured.value = true
-        }
-      } else {
-        const errText = await resp.text().catch(() => '')
-        parseStatusText.value = `解析失败: HTTP ${resp.status}`
-        console.error(`[PdfViewer] Reparse failed: HTTP ${resp.status}`, errText)
-      }
-
-      break // 成功或非 409 错误，跳出重试循环
-    }
-  } catch (err: any) {
-    if (err?.name !== 'AbortError') {
-      parseStatusText.value = '解析请求失败'
-      console.error('[PdfViewer] Reparse failed:', err)
-    }
-  } finally {
-    if (reparseAbortController === controller) {
-      reparseAbortController = null
-    }
-    reparseLoading.value = false
-    parseProgress.value = null
-    // 3 秒后自动清除状态文字
-    if (parseStatusText.value) {
-      setTimeout(() => { parseStatusText.value = '' }, 3000)
-    }
-  }
-}
-
-/** 处理 SSE 事件 */
-function handleSSEEvent(event: any, method: string) {
-  // 忽略旧 session 的 SSE 事件
-  if (reparseSessionId && reparseSessionId !== props.session.id) {
-    return
-  }
-  switch (event.type) {
-    case 'start':
-      sseFirstBatchReceived = false
-      parseProgress.value = { done: event.done || 0, total: event.total || 1 }
-      parseStatusText.value = event.methodLabel
-        ? `${event.methodLabel} — 准备解析...`
-        : `正在解析 (${getParseMethodLabel(method)})...`
-      break
-
-    case 'pages_done':
-      if (!sseFirstBatchReceived) {
-        sseFirstBatchReceived = true
-        structuredRegions.value = []
-      }
-      if (event.elements && Array.isArray(event.elements)) {
-        mergeStructuredElements(event.elements)
-        // Track parsed pages
-        for (const elem of event.elements) {
-          if (elem.page) parsedPages.value.add(elem.page)
-        }
-      }
-      parseProgress.value = { done: event.done || 0, total: event.total || 1 }
-      parseStatusText.value = `正在解析 ${event.done || 0}/${event.total || '?'} 页...`
-      if (!showStructured.value) {
-        showStructured.value = true
-        structuredFetched.value = true
-      }
-      break
-
-    case 'done':
-      currentParseMethod.value = event.method || method
-      parseProgress.value = null
-      structuredFetched.value = true
-      sseFirstBatchReceived = false
-      parseStatusText.value = event.cancelled
-        ? '解析已取消'
-        : ''
-      break
-
-    case 'error':
-      parseStatusText.value = `解析出错: ${event.message || '未知错误'}`
-      console.error('[PdfViewer] SSE error:', event.message)
-      break
-  }
-}
-
-/** FIX: 取消进行中的解析 */
-function cancelReparse() {
-  if (reparseAbortController) {
-    reparseAbortController.abort()
-    reparseAbortController = null
-  }
-  parseStatusText.value = '正在取消...'
-  // reparseLoading will be set to false in the finally block of handleReparse
-}
-
-/** 增量合并结构化元素（按 id 去重） */
-function mergeStructuredElements(newElements: any[]) {
-  const existingIds = new Set(structuredRegions.value.map(e => e.id))
-  for (const elem of newElements) {
-    if (existingIds.has(elem.id)) continue
-    const elemType = elem.type || 'text'
-    const elemContent = elem.content || elem.text || ''
-    structuredRegions.value.push({
-      id: elem.id,
-      page: elem.page,
-      type: elemType,
-      label: (elem.label && elem.label !== elemType) ? elem.label : (elemContent ? elemContent.slice(0, 60) : elemType),
-      bbox: elem.bbox || { x: 0, y: 0, w: 0, h: 0 },
-      content: elemContent,
-      html: elem.html || null,
-      latex: elem.latex || null,
-      confidence: elem.confidence ?? 1.0,
-    })
-    existingIds.add(elem.id)
-  }
-}
-
-/** 获取解析方法显示名称 */
-function getParseMethodLabel(method: string): string {
-  if (!method) return '未解析'
-  const labels: Record<string, string> = {
-    pymupdf: '轻量 (PyMuPDF)',
-    pix2text: '标准 (Pix2Text)',
-    mineru: '高级 (MinerU)',
-  }
-  return labels[method] || method
-}
-
-/** 获取结构化区域数据（不切换显示状态） */
-async function fetchStructuredRegions() {
-  structuredLoading.value = true
-  try {
-    const resp = await fetch(`/api/pdf-chat/sessions/${props.session.id}/structure`)
-    if (resp.ok) {
-      const data = await resp.json()
-      structureEnabled.value = data.structure_enabled !== false
-      // 设置当前解析方法（仅当有值时更新，避免覆盖默认空值）
-      if (data.current_parse_method) {
-        currentParseMethod.value = data.current_parse_method
-      }
-      const regions = (data.regions || []).map((r: any) => {
-        const rType = r.type || 'text'
-        const rContent = r.content || r.text || ''
-        return {
-          id: r.id || `r-${r.page}-${r.type}-${Math.random().toString(36).slice(2, 6)}`,
-          page: r.page,
-          type: rType,
-          label: (r.label && r.label !== rType) ? r.label : (rContent ? rContent.slice(0, 60) : rType),
-          bbox: r.bbox || { x: 0, y: 0, w: 0, h: 0 },
-          content: rContent,
-          html: r.html || null,
-          latex: r.latex || null,
-          confidence: r.confidence ?? 1.0,
-        }
-      })
-      structuredRegions.value = regions
-      // Track which pages have been parsed
-      parsedPages.value = new Set(regions.map((r: any) => r.page))
-    }
-    structuredFetched.value = true
-  } catch (err) {
-    console.error('[PdfViewer] Failed to fetch structured regions:', err)
-  } finally {
-    structuredLoading.value = false
-  }
-}
-
-/**
- * Dismiss popup on outside click — but preserve it when there's an active selection
- */
 /**
  * Scroll to a specific page and optionally highlight position.
  * Called externally via defineExpose when user clicks "locate" on a quote.
@@ -1109,8 +697,22 @@ function scrollToHighlight(page: number, rects?: { left: number; top: number; wi
 
 defineExpose({ scrollToHighlight })
 
+const cancelModelButton = ref<HTMLButtonElement | null>(null)
+watch(pendingParseMethod, async method => {
+  if (method) {
+    await nextTick()
+    cancelModelButton.value?.focus()
+  }
+})
+
+function toggleParseMenu() {
+  showParseMenu.value = !showParseMenu.value
+  if (showParseMenu.value) void checkParseMethods()
+}
+
 function handleContainerClick(event: MouseEvent) {
   const target = event.target as HTMLElement
+  if (!target.closest('.parse-mode-wrapper')) showParseMenu.value = false
   // Don't dismiss if clicking on the popup itself
   if (target.closest('.selection-popup')) return
   // Don't dismiss if popup was just shown by mouseup in the same event cycle
@@ -1179,6 +781,9 @@ function handleContainerClick(event: MouseEvent) {
           :ref="(el) => setPageRef(pageInfo.pageNumber, el as HTMLDivElement)"
           :data-page="pageInfo.pageNumber"
           class="page-wrapper"
+          @click="clickRegion(pageInfo.pageNumber, $event)"
+          @mousemove="hoveredRegion = hitRegion(pageInfo.pageNumber, $event) || null"
+          @mouseleave="hoveredRegion = null"
           :style="{
             width: `${pageInfo.width * scale}px`,
             height: `${pageInfo.height * scale}px`,
@@ -1188,7 +793,7 @@ function handleContainerClick(event: MouseEvent) {
           <div class="textLayer" :class="{ hidden: !pageInfo.rendered }" />
 
           <!-- Page-level parse completion badge -->
-          <div v-if="parsedPages.has(pageInfo.pageNumber)" class="page-parsed-badge" :title="`第 ${pageInfo.pageNumber} 页已解析`">
+          <div v-if="showStructured && parsedPages.has(pageInfo.pageNumber)" class="page-parsed-badge" :title="`第 ${pageInfo.pageNumber} 页已解析`">
             <span class="material-symbols-outlined">check_circle</span>
           </div>
 
@@ -1247,12 +852,12 @@ function handleContainerClick(event: MouseEvent) {
           <!-- Structured content overlays (figures/tables/formulas/headings/code) -->
           <template v-if="showStructured">
             <div
-              v-for="region in getPageStructuredRegions(pageInfo.pageNumber)"
+              v-for="region in byPage.get(pageInfo.pageNumber)"
               :key="`sr-${region.id}`"
               class="structured-region"
               :class="[
                 `region-${region.type}`,
-                { 'region-selected': selectedRegionId === region.id }
+                { 'region-selected': selectedRegionId === region.id, 'region-hover': hoveredRegion?.id === region.id }
               ]"
               :style="{
                 left: `${region.bbox.x * 100}%`,
@@ -1260,32 +865,16 @@ function handleContainerClick(event: MouseEvent) {
                 width: `${region.bbox.w * 100}%`,
                 height: `${region.bbox.h * 100}%`,
               }"
-              :title="`${region.type}: ${region.content?.slice(0, 80) || region.label}`"
-              @click.stop="handleStructuredClick(region)"
-              @mouseenter="handleRegionMouseEnter(region, $event)"
-              @mouseleave="handleRegionMouseLeave"
+              aria-hidden="true"
             >
-              <span v-if="showRegionLabels" class="region-label">{{ region.type === 'text' && region.content ? region.content.slice(0, 40) + (region.content.length > 40 ? '…' : '') : (region.label || region.type) }}</span>
+              <span v-if="showRegionLabels || hoveredRegion?.id === region.id" class="region-label">
+                {{ typeNames[region.type] || region.type }}
+              </span>
             </div>
           </template>
-          <!-- 结构化未启用提示（已移除） -->
         </div>
       </div>
 
-      <!-- Structured region hover tooltip -->
-      <Transition name="popup">
-        <div
-          v-if="hoveredRegion && showStructured"
-          class="region-tooltip"
-          :style="{
-            left: `${tooltipPos.x}px`,
-            top: `${tooltipPos.y}px`,
-          }"
-        >
-          <div class="tooltip-type">{{ hoveredRegion.type }}</div>
-          <div class="tooltip-content">{{ (hoveredRegion.content || hoveredRegion.html || hoveredRegion.latex || '').slice(0, 120) }}{{ ((hoveredRegion.content || hoveredRegion.html || hoveredRegion.latex || '').length) > 120 ? '…' : '' }}</div>
-        </div>
-      </Transition>
     </div>
 
     <!-- Selection Popup -->
@@ -1327,20 +916,23 @@ function handleContainerClick(event: MouseEvent) {
 
     <!-- Duration Warning Dialog -->
     <Transition name="popup">
-      <div v-if="showDurationWarning" class="duration-warning-overlay" @click.self="cancelDurationWarning">
-        <div class="duration-warning-dialog">
+      <div
+        v-if="pendingParseMethod" class="duration-warning-overlay"
+        @click.self="pendingParseMethod = null" @keydown.esc="pendingParseMethod = null"
+      >
+        <div class="duration-warning-dialog" role="dialog" aria-modal="true" aria-labelledby="region-warning">
           <div class="dw-icon">
             <span class="material-symbols-outlined">schedule</span>
           </div>
-          <h3 class="dw-title">此模式可能耗时较长，是否继续？</h3>
-          <p class="dw-subtitle">{{ getParseMethodLabel(pendingParseMethod || '') }} 需要对每页进行深度分析</p>
-          <label class="dw-checkbox">
-            <input type="checkbox" :checked="dontShowDurationWarning" @change="toggleDontShowWarning" />
-            <span>不再提醒</span>
-          </label>
+          <h3 id="region-warning" class="dw-title">使用 {{ getParseMethodLabel(pendingParseMethod) }} 分区？</h3>
+          <p class="dw-subtitle">
+            <template v-if="pendingParseMethod === 'mineru'">MinerU 会一次分析整份 PDF，共 {{ totalPages }} 页。</template>
+            <template v-else>Pix2Text 会从第 {{ currentPage }} 页开始，逐页识别整份 PDF，共 {{ totalPages }} 页。可随时停止后续页面。</template>
+            首次使用可能需要下载模型。识别会占用更多内存或显存，处理时间取决于页数和设备。
+          </p>
           <div class="dw-actions">
-            <button class="dw-btn dw-cancel" @click="cancelDurationWarning">取消</button>
-            <button class="dw-btn dw-confirm" @click="confirmDurationWarning">继续</button>
+            <button ref="cancelModelButton" class="dw-btn dw-cancel" @click="pendingParseMethod = null">取消</button>
+            <button class="dw-btn dw-confirm" @click="confirmDurationWarning">确认使用</button>
           </div>
         </div>
       </div>
@@ -1394,108 +986,84 @@ function handleContainerClick(event: MouseEvent) {
       </div>
 
       <button
-        class="bar-btn"
+        class="bar-btn region-toggle"
         :class="{ active: showStructured }"
-        :title="showStructured ? `结构化内容 (${getParseMethodLabel(currentParseMethod || '')})` : '结构化内容 (图表/公式)'"
+        :aria-pressed="showStructured"
+        :title="showStructured ? '关闭论文分区' : '打开论文分区，默认使用轻量识别'"
         @click="toggleStructured"
       >
-        <span class="material-symbols-outlined" :class="{ spinning: structuredLoading }">dashboard</span>
+        <span class="material-symbols-outlined">dashboard</span>
+        <span v-if="!showStructured">分区</span>
       </button>
 
-      <!-- Element type filter chips (shown when structured view is active) -->
-      <template v-if="showStructured && structuredRegions.length">
-        <div class="type-filter-chips">
-          <button
-            v-for="t in getAvailableTypes()"
-            :key="t"
-            class="filter-chip"
-            :class="[`chip-${t}`, { active: structuredFilter.size === 0 || structuredFilter.has(t) }]"
-            @click="toggleStructuredFilter(t)"
-          >{{ t }}</button>
-        </div>
-      </template>
-
-      <!-- Region label toggle (shown when structured view is active) -->
-      <button
-        v-if="showStructured"
-        class="bar-btn"
-        :class="{ active: showRegionLabels }"
-        :title="showRegionLabels ? '隐藏选区标签' : '显示选区标签'"
-        @click="toggleRegionLabels"
-      >
-        <span class="material-symbols-outlined">label</span>
-      </button>
-
-      <!-- Parse mode switch (shown when structured view is active) -->
-      <div v-if="showStructured" class="parse-mode-wrapper">
+      <div v-if="showStructured" class="parse-mode-wrapper" @keydown.esc="showParseMenu = false">
         <button
           class="bar-btn parse-mode-btn"
-          :disabled="reparseLoading"
-          :title="currentParseMethod ? `当前模式: ${getParseMethodLabel(currentParseMethod)}` : '选择解析模式'"
-          @click="showParseMenu = !showParseMenu; checkParseMethods()"
+          :disabled="structuredLoading"
+          :aria-expanded="showParseMenu"
+          :title="'选择分区方式，当前为' + modeName"
+          @click="toggleParseMenu"
         >
-          <span class="material-symbols-outlined">{{ reparseLoading ? 'sync' : 'tune' }}</span>
+          <span>{{ modeName }}</span>
+          <span class="material-symbols-outlined" :class="{ spinning: structuredLoading }">
+            {{ structuredLoading ? 'sync' : 'expand_less' }}
+          </span>
         </button>
-        <!-- 解析进度条 -->
         <div v-if="parseProgress" class="parse-progress">
-          <div class="parse-progress-bar" :style="{ width: `${(parseProgress.done / parseProgress.total) * 100}%` }"></div>
+          <div class="parse-progress-bar" :style="{ width: (parseProgress.done / parseProgress.total) * 100 + '%' }"></div>
           <span class="parse-progress-text">{{ parseProgress.done }}/{{ parseProgress.total }}</span>
         </div>
-        <!-- FIX: 取消解析按钮 -->
-        <button
-          v-if="reparseLoading"
-          class="bar-btn cancel-btn"
-          title="取消解析"
-          @click="cancelReparse"
-        >
+        <button v-if="reparseLoading" class="bar-btn cancel-btn" title="取消分区" @click="cancelReparse">
           <span class="material-symbols-outlined">close</span>
         </button>
-        <span v-if="parseStatusText && !parseProgress" class="parse-status-text">{{ parseStatusText }}</span>
+        <div v-if="regionHint && !showParseMenu" role="status" class="parse-status-text">
+          {{ regionHint }}
+        </div>
         <Transition name="popup">
-          <div v-if="showParseMenu" class="parse-menu">
-            <div class="parse-menu-header">选择解析模式</div>
-            <!-- Loading state while checking parse methods -->
-            <div v-if="parseMethodsChecking || !parseMethodsChecked" class="parse-menu-loading">
-              <span class="material-symbols-outlined spinning" style="font-size: 16px;">sync</span>
-              <span>检测可用模式...</span>
-            </div>
+          <div v-if="showParseMenu" class="parse-menu" aria-label="论文分区">
+            <div class="parse-menu-header">分区方式</div>
+            <div v-if="parseMethodsChecking" class="parse-menu-loading">正在检测可用方式…</div>
+            <button v-else-if="!methods.length" class="parse-menu-item" @click="checkParseMethods">
+              检测失败，点击重试
+            </button>
             <template v-else>
               <button
+                v-for="option in options"
+                :key="option.id"
                 class="parse-menu-item"
-                :class="{ active: currentParseMethod === 'pymupdf' }"
-                @click="requestReparse('pymupdf')"
+                :class="{ active: currentParseMethod === option.id, disabled: !available(option.id) }"
+                :disabled="!available(option.id)"
+                :aria-pressed="currentParseMethod === option.id"
+                @click="requestReparse(option.id)"
               >
-                <span class="material-symbols-outlined" style="font-size: 14px;">bolt</span>
-                <div class="parse-item-info">
-                  <span class="parse-item-name">轻量模式</span>
-                </div>
-                <span v-if="currentParseMethod === 'pymupdf'" class="material-symbols-outlined parse-check">check_circle</span>
-              </button>
-              <button
-                class="parse-menu-item"
-                :class="{ active: currentParseMethod === 'pix2text', disabled: !pix2textAvailable }"
-                :disabled="!pix2textAvailable"
-                @click="pix2textAvailable && requestReparse('pix2text')"
-              >
-                <span class="material-symbols-outlined" style="font-size: 14px;">auto_awesome</span>
-                <div class="parse-item-info">
-                  <span class="parse-item-name">标准模式</span>
-                </div>
-                <span v-if="currentParseMethod === 'pix2text'" class="material-symbols-outlined parse-check">check_circle</span>
-              </button>
-              <button
-                class="parse-menu-item"
-                :class="{ active: currentParseMethod === 'mineru', disabled: !mineruAvailable }"
-                :disabled="!mineruAvailable"
-                @click="mineruAvailable && requestReparse('mineru')"
-              >
-                <span class="material-symbols-outlined" style="font-size: 14px;">science</span>
-                <div class="parse-item-info">
-                  <span class="parse-item-name">高级模式</span>
-                </div>
-                <span v-if="currentParseMethod === 'mineru'" class="material-symbols-outlined parse-check">check_circle</span>
+                <span class="material-symbols-outlined parse-icon">{{ option.icon }}</span>
+                <span class="parse-item-info">
+                  <span class="parse-item-name">
+                    {{ getParseMethodLabel(option.id) }}
+                    <small v-if="!available(option.id)">服务端未安装</small>
+                    <small v-else-if="option.id === 'native' || option.id === 'pymupdf'">默认</small>
+                    <small v-else>可选模型</small>
+                  </span>
+                  <span class="parse-item-description">{{ option.description }}</span>
+                </span>
+                <span v-if="currentParseMethod === option.id" class="material-symbols-outlined parse-check">check</span>
               </button>
             </template>
+            <div v-if="regionTypes.length" class="parse-settings">
+              <label class="region-label-toggle">
+                <input type="checkbox" :checked="showRegionLabels" @change="toggleRegionLabels" />
+                显示区域标签
+              </label>
+              <div class="type-filter-chips">
+                <button
+                  v-for="t in regionTypes" :key="t" class="filter-chip"
+                  :class="['chip-' + t, { active: !structuredFilter.size || structuredFilter.has(t) }]"
+                  :aria-pressed="!structuredFilter.size || structuredFilter.has(t)"
+                  @click="toggleStructuredFilter(t)"
+                >{{ typeNames[t] || t }}</button>
+              </div>
+            </div>
+            <p class="parse-hint">单击引用整块，拖动选择文字。组合表格可用 Alt + 单击引用子表。</p>
           </div>
         </Transition>
       </div>
@@ -1783,16 +1351,18 @@ function handleContainerClick(event: MouseEvent) {
   position: absolute;
   border: 2px dashed rgba(0, 200, 100, 0.5);
   border-radius: 4px;
-  cursor: pointer;
+  pointer-events: none;
+  user-select: none;
+  box-sizing: border-box;
   z-index: 6;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
   display: flex;
   align-items: flex-end;
   justify-content: flex-start;
   animation: region-fade-in 0.3s ease both;
 }
 
-.structured-region:hover {
+.structured-region.region-hover {
   border-color: rgba(0, 200, 100, 0.9);
   background: rgba(0, 200, 100, 0.08);
 }
@@ -1801,7 +1371,7 @@ function handleContainerClick(event: MouseEvent) {
   border-color: rgba(59, 130, 246, 0.5);
 }
 
-.structured-region.region-figure:hover {
+.structured-region.region-figure.region-hover {
   border-color: rgba(59, 130, 246, 0.9);
   background: rgba(59, 130, 246, 0.08);
 }
@@ -1810,7 +1380,7 @@ function handleContainerClick(event: MouseEvent) {
   border-color: rgba(168, 85, 247, 0.5);
 }
 
-.structured-region.region-table:hover {
+.structured-region.region-table.region-hover {
   border-color: rgba(168, 85, 247, 0.9);
   background: rgba(168, 85, 247, 0.08);
 }
@@ -1819,7 +1389,7 @@ function handleContainerClick(event: MouseEvent) {
   border-color: rgba(245, 158, 11, 0.5);
 }
 
-.structured-region.region-formula:hover {
+.structured-region.region-formula.region-hover {
   border-color: rgba(245, 158, 11, 0.9);
   background: rgba(245, 158, 11, 0.08);
 }
@@ -1830,16 +1400,17 @@ function handleContainerClick(event: MouseEvent) {
   border-width: 0 0 1.5px 0;
 }
 
-.structured-region.region-heading:hover {
+.structured-region.region-heading.region-hover {
   border-color: rgba(156, 163, 175, 0.8);
   background: rgba(156, 163, 175, 0.06);
 }
 
+.structured-region.region-algorithm,
 .structured-region.region-code {
   border-color: rgba(34, 197, 94, 0.5);
 }
 
-.structured-region.region-code:hover {
+.structured-region.region-code.region-hover {
   border-color: rgba(34, 197, 94, 0.9);
   background: rgba(34, 197, 94, 0.08);
 }
@@ -1854,78 +1425,30 @@ function handleContainerClick(event: MouseEvent) {
   border-style: none;
 }
 
-.structured-region.region-text:hover {
+.structured-region.region-text.region-hover {
   border: 1px dashed rgba(148, 163, 184, 0.4);
   background: rgba(148, 163, 184, 0.04);
 }
 
 /* Selected region */
 .structured-region.region-selected {
+  border-color: var(--c-primary, #0891b2);
   border-style: solid !important;
   border-width: 2.5px !important;
   background: rgba(0, 242, 255, 0.1) !important;
   box-shadow: 0 0 8px rgba(0, 242, 255, 0.25);
 }
 
-/* Hover tooltip */
-.region-tooltip {
-  position: absolute;
-  z-index: 200;
-  transform: translate(-50%, -100%);
-  max-width: 320px;
-  padding: 6px 10px;
-  background: var(--bg-card, #1e2336);
-  border: 1px solid var(--c-border, rgba(255, 255, 255, 0.1));
-  border-radius: 6px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
-  pointer-events: none;
-}
-
-.tooltip-type {
-  font-size: 0.65rem;
-  text-transform: uppercase;
-  color: var(--c-text-muted, #8899aa);
-  margin-bottom: 2px;
-}
-
-.tooltip-content {
-  font-size: 0.75rem;
-  color: var(--c-text-main, #e0e0e0);
-  line-height: 1.3;
-  word-break: break-word;
-}
-
-/* Type filter chips */
 .type-filter-chips {
   display: flex;
-  gap: 3px;
-  margin-left: 2px;
 }
 
 .filter-chip {
-  font-size: 0.6rem;
-  padding: 1px 6px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  background: transparent;
-  color: var(--text-muted, #8899aa);
   cursor: pointer;
-  transition: all 0.15s ease;
-  text-transform: capitalize;
+  border: 1px solid;
+  border-radius: 8px;
+  background: transparent;
 }
-
-.filter-chip.active {
-  color: white;
-  border-color: transparent;
-}
-
-.filter-chip.chip-figure.active { background: rgba(59, 130, 246, 0.4); }
-.filter-chip.chip-table.active { background: rgba(168, 85, 247, 0.4); }
-.filter-chip.chip-formula.active { background: rgba(245, 158, 11, 0.4); }
-.filter-chip.chip-heading.active { background: rgba(156, 163, 175, 0.4); }
-.filter-chip.chip-text.active { background: rgba(148, 163, 184, 0.3); }
-.filter-chip.chip-code.active { background: rgba(34, 197, 94, 0.4); }
-.filter-chip.chip-caption.active { background: rgba(148, 163, 184, 0.3); }
 
 /* Parse mode switch */
 .parse-mode-wrapper {
@@ -1943,8 +1466,10 @@ function handleContainerClick(event: MouseEvent) {
   position: absolute;
   bottom: calc(100% + 8px);
   right: 0;
-  min-width: 220px;
-  padding: 4px;
+  width: min(278px, 76vw);
+  max-height: min(460px, 75vh);
+  overflow-y: auto;
+  padding: 5px;
   background: var(--bg-card, #1e2336);
   border: 1px solid var(--c-border, rgba(255, 255, 255, 0.1));
   border-radius: 12px;
@@ -2013,7 +1538,7 @@ function handleContainerClick(event: MouseEvent) {
 }
 
 .parse-menu-item.disabled {
-  opacity: 0.4;
+  opacity: 0.7;
   cursor: not-allowed;
 }
 
@@ -2070,14 +1595,94 @@ function handleContainerClick(event: MouseEvent) {
      1px  1px 0 rgba(0,0,0,0.6);
 }
 
-/* Status text next to progress */
-.parse-status-text {
-  font-size: 0.6rem;
-  color: var(--c-text-muted, #8899aa);
+.pdf-bottom-bar .region-toggle,
+.pdf-bottom-bar .parse-mode-btn {
+  width: auto;
+  padding: 0 5px;
+  gap: 3px;
+  margin-left: 0;
+  opacity: 1;
   white-space: nowrap;
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-size: 0.73rem;
+  flex-shrink: 0;
+}
+
+.pdf-bottom-bar .parse-mode-btn {
+  border: 1px solid var(--c-border, rgba(148, 163, 184, 0.28));
+  padding-right: 2px;
+}
+
+.parse-icon {
+  font-size: 19px;
+}
+
+.parse-item-name small {
+  margin-left: 4px;
+  color: var(--c-text-muted, #8899aa);
+  font-size: 0.68rem;
+}
+
+.parse-item-description,
+.parse-hint {
+  font-size: 0.72rem;
+  color: var(--c-text-muted, #8899aa);
+  line-height: 1.5;
+}
+
+.parse-hint {
+  padding: 8px 10px 6px;
+  margin: 0;
+}
+
+.parse-settings {
+  padding: 8px 10px 4px;
+  border-top: 1px solid var(--c-border, rgba(148, 163, 184, 0.2));
+}
+
+.region-label-toggle {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 8px;
+  color: var(--c-text-main);
+  cursor: pointer;
+}
+
+.parse-mode-wrapper .type-filter-chips {
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 0;
+}
+
+.parse-mode-wrapper .filter-chip {
+  font-size: 0.7rem;
+  padding: 2px 7px;
+  color: var(--c-text-muted);
+  border-color: var(--c-border, rgba(148, 163, 184, 0.35));
+}
+
+.parse-mode-wrapper .filter-chip.active {
+  background: var(--c-primary-dim, rgba(35, 152, 192, 0.14));
+  border-color: var(--c-primary, #0891b2);
+  color: var(--c-text-main);
+}
+
+.parse-status-text {
+  position: absolute;
+  bottom: calc(100% + 9px);
+  right: 0;
+  min-width: 220px;
+  width: max-content;
+  max-width: min(300px, 76vw);
+  background: var(--bg-card, #1e2336);
+  color: var(--c-text-main, #e0e0e0);
+  border: 1px solid var(--c-border, rgba(148, 163, 184, 0.25));
+  padding: 9px 12px;
+  border-radius: 9px;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  z-index: 20;
 }
 
 /* Cancel button during parsing */
@@ -2102,8 +1707,17 @@ function handleContainerClick(event: MouseEvent) {
   border-radius: 2px;
   color: white;
   background: rgba(0, 0, 0, 0.5);
-  margin: 2px;
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform: translateY(-100%);
   white-space: nowrap;
+}
+
+.pdf-viewer button .material-symbols-outlined {
+  pointer-events: none;
+  max-width: 1.1em;
+  overflow: hidden;
 }
 
 /* Selection Popup */
