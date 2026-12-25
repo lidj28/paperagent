@@ -20,6 +20,7 @@ from src.web.routes import assistants as assistants_routes
 from src.web.routes import prompt_templates as prompt_templates_routes
 from src.web.routes import memory as memory_routes
 from src.web.routes import subscriptions as subscriptions_routes
+from src.web.routes import research as research_routes
 from src.web.routes import pipeline as pipeline_routes
 from src.web.routes import preferences as preferences_routes
 from src.web.routes import agent_profiles as agent_profiles_routes
@@ -73,6 +74,7 @@ app.include_router(prompt_templates_routes.router)
 app.include_router(memory_routes.router)
 app.include_router(subscriptions_routes.router)
 app.include_router(subscriptions_routes.papers_router)
+app.include_router(research_routes.router)
 app.include_router(pipeline_routes.router)
 app.include_router(preferences_routes.router)
 app.include_router(agent_profiles_routes.router)
@@ -140,6 +142,50 @@ async def shutdown_scheduler():
 
 from src.web.pdf_chat_routes import router as pdf_chat_router
 app.include_router(pdf_chat_router, prefix="/api/pdf-chat", tags=["PDF Chat"])
+
+
+def _mount_frontend(app: FastAPI) -> None:
+    from pathlib import Path
+    import logging
+
+    logger = logging.getLogger(__name__)
+    dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    index_file = dist_dir / "index.html"
+
+    if not index_file.exists():
+        logger.info("frontend/dist not found; skipping static frontend mount (dev mode)")
+        return
+
+    from fastapi.responses import FileResponse
+    from fastapi.staticfiles import StaticFiles
+
+    # 静态资源（js/css/字体等都在 assets 下，带 hash 可长缓存）
+    assets_dir = dist_dir / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    async def index():
+        return FileResponse(str(index_file))
+
+    # Only serve Vue entry points. A catch-all GET route changes unknown
+    # API requests from 404 to 405 and masks missing static resources.
+    for route in (
+        "/", "/papers", "/papers/{paper_id}", "/pdf-reader", "/pdf-reader/{session_id}",
+        "/assistants", "/agents", "/mcp", "/skills", "/knowledge", "/settings",
+        "/test-rendering", "/library", "/pipeline", "/scheduler", "/analysis/{paper_id}",
+    ):
+        app.add_api_route(route, index, methods=["GET"], include_in_schema=False)
+
+    worker = dist_dir / "pdf.worker.min.mjs"
+    if worker.is_file():
+        @app.get("/pdf.worker.min.mjs", include_in_schema=False)
+        async def pdf_worker():
+            return FileResponse(str(worker), media_type="text/javascript")
+
+    logger.info(f"Serving frontend from {dist_dir}")
+
+
+_mount_frontend(app)
 
 
 # ==================== 启动入口 ====================

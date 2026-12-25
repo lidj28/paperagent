@@ -40,12 +40,12 @@ function sleep(ms: number) {
 api.interceptors.response.use(
   (response) => response,
   async (error: AxiosError) => {
-    const config = error.config as InternalAxiosRequestConfig & { _retryCount?: number }
+    const config = error.config as InternalAxiosRequestConfig & { _retryCount?: number; _noRetry?: boolean }
     if (!config) return Promise.reject(error)
 
     config._retryCount = config._retryCount || 0
 
-    if (isRetryable(error) && config._retryCount < MAX_RETRIES) {
+    if (!config._noRetry && isRetryable(error) && config._retryCount < MAX_RETRIES) {
       config._retryCount++
       const delay = RETRY_DELAY_BASE * Math.pow(2, config._retryCount - 1)
       console.warn(`[API] Retry ${config._retryCount}/${MAX_RETRIES} after ${delay}ms: ${config.url}`)

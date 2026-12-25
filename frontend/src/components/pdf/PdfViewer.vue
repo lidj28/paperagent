@@ -10,11 +10,16 @@ import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { getPdfUrl, type SessionDetail, type SelectionContext, fetchRegionImageBase64 } from '@/api/pdfChat'
 import { usePdfRenderer, type PdfOutlineItem } from '@/composables/usePdfRenderer'
 import { getParseMethodLabel, usePdfRegions, type Region as StructuredRegion } from '@/composables/usePdfRegions'
+import { useResearchProgress } from '@/composables/useResearchProgress'
+import ResearchEditor from '@/components/research/ResearchEditor.vue'
+import { getMemory, type RecordSource } from '@/api/research'
 import SelectionToolbar from '@/components/pdf-chat/viewer/SelectionToolbar.vue'
 import OutlineNode from '@/components/pdf-chat/viewer/OutlineNode.vue'
 
 const props = defineProps<{
   session: SessionDetail
+  jumpPage?: number
+  jumpExcerpt?: string
   /** Persistent selection contexts (quotes) — used to render highlight overlays */
   selectionContexts?: SelectionContext[]
   /** Historical highlights from all past messages — rendered in a different color */
@@ -22,6 +27,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
+  jumped: []
   quickAction: [type: string, prompt?: string]
   selectionChange: [selection: SelectionContext | null]
 }>()
@@ -102,24 +108,98 @@ const pageInput = ref('')
 
 const pdfUrl = computed(() => getPdfUrl(props.session.id))
 
-// Load document when session changes
-watch(() => props.session.id, async () => {
-  showPopup.value = false
-  showToolbar.value = false
-  showOutline.value = false
-  outlineItems.value = []
-  pageRefs.value.clear()
-  await loadDocument(pdfUrl.value)
-  outlineItems.value = await getOutline()
-  await nextTick()
-  renderVisiblePages()
-}, { immediate: false })
+// The parent keys the viewer by session, so a slow previous PDF cannot replace this one.
+const progress = useResearchProgress(props.session.id, currentPage)
+const researchSource = ref<RecordSource>()
+const documentReady = ref(false)
+const researchHighlight = ref<HighlightRegion>()
+let lookup = 0
 
+function relativeRects(page: number) {
+  const bounds = pageRefs.value.get(page)?.canvas.parentElement?.getBoundingClientRect()
+  const mark = pendingHighlight.value
+  if (!bounds?.width || !bounds.height || !mark || mark.page !== page || mark.rects.length > 200) return []
+  return mark.rects.map(rect => {
+    const left = Math.max(0, rect.left / bounds.width)
+    const top = Math.max(0, rect.top / bounds.height)
+    const right = Math.min(1, (rect.left + rect.width) / bounds.width)
+    const bottom = Math.min(1, (rect.top + rect.height) / bounds.height)
+    return { left, top, width: right - left, height: bottom - top }
+  }).filter(rect => rect.width > 0 && rect.height > 0)
+}
+
+function rememberPage(selection = false) {
+  const page = selection ? selectedPage.value : currentPage.value
+  researchSource.value = {
+    title: props.session.title || props.session.filename,
+    session_id: props.session.id,
+    page,
+    quote: selection ? selectedText.value : undefined,
+    rects: selection ? relativeRects(page) : [],
+  }
+  showPopup.value = false
+}
+
+async function highlightExcerpt(id: string, page: number, ticket: number) {
+  try {
+    const item = await getMemory(id)
+    if (ticket !== lookup || item.session_id !== props.session.id || item.page !== page ||
+        item.source_status !== 'available' || !item.rects?.length || currentPage.value !== page) return
+    researchHighlight.value = { page, rects: item.rects }
+    const el = pageRefs.value.get(page)?.canvas.parentElement
+    const container = viewerContainer.value
+    if (!el || !container) return
+    const { top, left } = item.rects[0]
+    container.scrollTop = el.offsetTop + Math.max(0, top * el.offsetHeight - container.clientHeight * 0.3)
+    if (el.offsetWidth > container.clientWidth) {
+      container.scrollLeft = Math.max(0, left * el.offsetWidth - 50)
+    }
+  } catch {
+    // A deleted annotation should not prevent navigation to its page.
+  }
+}
+function locate(page: number) {
+  if (page < 1 || page > totalPages.value) return
+  goToPage(page)
+  const el = pageRefs.value.get(page)?.canvas.parentElement
+  if (el && viewerContainer.value) viewerContainer.value.scrollTop = el.offsetTop
+  renderVisiblePages()
+}
+function applyJump() {
+  if (!documentReady.value || !props.jumpPage) return false
+  const target = props.jumpPage
+  const excerpt = props.jumpExcerpt
+  researchHighlight.value = undefined
+  ++lookup
+  emit('jumped')
+  if (target < 1 || target > totalPages.value) return false
+  locate(target)
+  if (excerpt) void highlightExcerpt(excerpt, target, lookup)
+  return true
+}
+watch(() => props.jumpPage, applyJump, { flush: 'post' })
+
+async function syncProgress() {
+  if (progress.ready.value) {
+    await progress.save()
+    return
+  }
+  const page = await progress.restore()
+  if (page) locate(page)
+  progress.start()
+}
 onMounted(async () => {
+  const bookmark = progress.restore()
   await loadDocument(pdfUrl.value)
-  outlineItems.value = await getOutline()
+  if (loadError.value) return
   await nextTick()
   renderVisiblePages()
+  const saved = await bookmark
+  if (!viewerContainer.value) return
+  documentReady.value = true
+  if (!applyJump() && saved && currentPage.value === 1) locate(saved)
+  progress.start()
+  outlineItems.value = await getOutline()
 })
 
 // Re-render visible pages when scale changes (debounced)
@@ -718,6 +798,10 @@ function handleContainerClick(event: MouseEvent) {
   // Don't dismiss if popup was just shown by mouseup in the same event cycle
   if (popupJustShown) return
   showPopup.value = false
+  if (target.closest('.pages-container')) {
+    ++lookup
+    researchHighlight.value = undefined
+  }
   // Clear pending highlight when clicking outside (deselecting)
   pendingHighlight.value = null
 }
@@ -725,6 +809,8 @@ function handleContainerClick(event: MouseEvent) {
 
 <template>
   <div class="pdf-viewer" @click="handleContainerClick">
+    <ResearchEditor v-if="researchSource" :source="researchSource"
+        @saved="researchSource=undefined" @close="researchSource=undefined" />
     <!-- Loading Overlay -->
     <div v-if="isLoading" class="loading-overlay">
       <span class="material-symbols-outlined spinning text-cyan" style="font-size: 48px;">sync</span>
@@ -799,6 +885,10 @@ function handleContainerClick(event: MouseEvent) {
 
           <!-- Highlight overlays for quoted text — single isolation layer prevents overlapping blending -->
           <div class="highlight-layer">
+            <div v-if="researchHighlight?.page === pageInfo.pageNumber" class="highlight-group">
+              <div v-for="(rect,i) in researchHighlight.rects" :key="i" class="highlight-rect research"
+                 :style="{left:rect.left*100+'%',top:rect.top*100+'%',width:rect.width*100+'%',height:rect.height*100+'%'}" />
+            </div>
             <!-- History highlights (all past message quotes — amber) -->
             <template v-for="(hl, hlIdx) in getPageHistoryHighlights(pageInfo.pageNumber)" :key="`hhl-${hlIdx}`">
               <div class="highlight-group history">
@@ -900,6 +990,9 @@ function handleContainerClick(event: MouseEvent) {
         <button class="popup-btn" title="总结" @click="handleQuickActionFromPopup('summarize')">
           <span class="material-symbols-outlined">summarize</span>
         </button>
+        <button class="popup-btn" title="摘录到课题" aria-label="摘录到课题" @click="rememberPage(true)">
+          <span class="material-symbols-outlined">bookmark_add</span>
+        </button>
         <button class="popup-btn" title="复制" @click="handleCopy">
           <span class="material-symbols-outlined">content_copy</span>
         </button>
@@ -973,6 +1066,21 @@ function handleContainerClick(event: MouseEvent) {
           <span class="material-symbols-outlined">chevron_right</span>
         </button>
       </div>
+
+      <button class="bar-btn memory-action" title="记录当前页" aria-label="记录当前页"
+              :disabled="!documentReady" @click="rememberPage()">
+        <span class="material-symbols-outlined">note_add</span><span>记笔记</span>
+      </button>
+      <button v-if="progress.failed.value" class="bar-btn" title="重试同步进度" @click="syncProgress">
+        <span class="material-symbols-outlined">sync_problem</span>重试
+      </button>
+      <button v-else class="bar-btn memory-action" :class="{ active:progress.finished.value }"
+              :title="progress.finished.value?'改为在读':'标为已读'"
+              :aria-label="progress.finished.value?'改为在读':'标为已读'"
+              :disabled="!progress.ready.value || progress.changing.value" @click="progress.toggle">
+        <span class="material-symbols-outlined">{{progress.finished.value?'check_circle':'task_alt'}}</span>
+        <span>{{ progress.finished.value?'已读':'标为已读' }}</span>
+      </button>
 
       <!-- Right: zoom + toolbar toggle -->
       <div class="zoom-controls">
@@ -1105,6 +1213,7 @@ function handleContainerClick(event: MouseEvent) {
 }
 
 .pdf-viewer {
+  container-type: inline-size;
   width: 100%;
   height: 100%;
   position: relative;
@@ -1300,6 +1409,12 @@ function handleContainerClick(event: MouseEvent) {
 }
 
 /* Pending selection highlight (preview before quoting) — uses blue tint */
+.highlight-rect.research {
+  background: #ffcc3c;
+  opacity: 0.42;
+  outline: 1px solid #e6a91a;
+}
+
 .highlight-rect.pending {
   background: rgb(100, 160, 255);
   opacity: 0.25;
@@ -1788,6 +1903,23 @@ function handleContainerClick(event: MouseEvent) {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+}
+
+.pdf-bottom-bar .memory-action {
+  display: flex;
+  width: auto;
+  padding: 0 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font: inherit;
+  gap: 4px;
+}
+@container (max-width: 670px) {
+  .memory-action > span:last-child, .bar-icon { display:none; }
+}
+@container (max-width: 460px) {
+  .pdf-title { display:none; }
+  .pdf-bottom-bar > .bar-btn { margin-left: 0; }
 }
 
 /* Page Navigation */

@@ -189,6 +189,30 @@ class SpecterService:
         except Exception as e:
             logger.error(f"Cache save error for {paper_id}: {e}")
 
+    def cached_embeddings(self, paper_ids: list[str]) -> dict[str, list[float]]:
+        """批量读取本地已缓存的 embedding（单条 SQL IN，不打网络）
+
+        用于推荐等延迟敏感路径：缓存未命中的论文直接跳过，
+        网络补齐交给分析管道的 prefetch。
+        """
+        result: dict[str, list[float]] = {}
+        if not paper_ids:
+            return result
+        try:
+            with sqlite3.connect(self.db.db_path) as conn:
+                placeholders = ",".join("?" for _ in paper_ids)
+                rows = conn.execute(
+                    f"SELECT paper_id, embedding FROM paper_embeddings "
+                    f"WHERE paper_id IN ({placeholders})",
+                    list(paper_ids),
+                ).fetchall()
+            for pid, blob in rows:
+                if blob:
+                    result[pid] = self._bytes_to_vector(blob)
+        except Exception as e:
+            logger.debug(f"Bulk cache load error: {e}")
+        return result
+
     def _load_all_cached(self) -> dict[str, list[float]]:
         """加载所有缓存的 embedding"""
         result = {}

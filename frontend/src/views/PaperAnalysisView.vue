@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import HudCard from '@/components/common/HudCard.vue'
 import AgentTimeline from '@/components/papers/AgentTimeline.vue'
@@ -17,6 +17,8 @@ import {
   getCitationGraph,
   analyzePaper,
   recordInteraction,
+  getPaperUserState,
+  updateUserState,
   importToPdfReader,
   type Paper,
   type StageTrace,
@@ -48,6 +50,9 @@ const sa = ref<StructuredAnalysis>(parseAnalysis(null))
 // User feedback
 const userRating = ref(0)
 const userNote = ref('')
+const savingFeedback = ref(false)
+const feedbackMessage = ref('')
+let loadTicket = 0
 
 // ── Computed ──
 
@@ -108,13 +113,19 @@ const influentialCount = computed(() => citationData.value?.influentialCitationC
 // ── Data loading ──
 
 async function loadAll() {
+  const ticket = ++loadTicket
+  feedbackMessage.value = ''
   loading.value = true
   error.value = null
   try {
-    const [paperResp, tracesResp] = await Promise.all([
+    const [paperResp, tracesResp, state] = await Promise.all([
       getPaper(paperId.value),
       getPaperTraces(paperId.value).catch(() => ({ latest_traces: [] })),
+      getPaperUserState(paperId.value),
     ])
+    if (ticket !== loadTicket) return
+    userRating.value = state.user_rating ?? 0
+    userNote.value = state.notes || ''
     paper.value = paperResp
     traces.value = tracesResp.latest_traces || []
 
@@ -126,13 +137,14 @@ async function loadAll() {
 
     // Load secondary data in parallel
     Promise.all([
-      getSimilarPapers(paperId.value, 8).then(r => { similarPapers.value = r.similar_papers || [] }).catch(() => {}),
-      getCitationGraph(paperId.value).then(r => { citationData.value = r }).catch(() => {}),
+      getSimilarPapers(paperId.value, 8).then(r => { if (ticket === loadTicket) similarPapers.value = r.similar_papers || [] }).catch(() => {}),
+      getCitationGraph(paperId.value).then(r => { if (ticket === loadTicket) citationData.value = r }).catch(() => {}),
     ])
   } catch (e) {
+    if (ticket !== loadTicket) return
     error.value = e instanceof Error ? e.message : 'Failed to load paper'
   } finally {
-    loading.value = false
+    if (ticket === loadTicket) loading.value = false
   }
 }
 
@@ -170,11 +182,17 @@ async function handleNavigatePage(page: number) {
 }
 
 async function submitRating() {
-  if (userRating.value > 0) {
-    await recordInteraction(paperId.value, 'rate', String(userRating.value)).catch(() => {})
-  }
-  if (userNote.value.trim()) {
-    await recordInteraction(paperId.value, 'note', userNote.value.trim()).catch(() => {})
+  if (savingFeedback.value) return
+  const id = paperId.value
+  savingFeedback.value = true
+  feedbackMessage.value = ''
+  try {
+    await updateUserState(id, { user_rating: userRating.value || undefined, notes: userNote.value.trim() })
+    if (id === paperId.value) feedbackMessage.value = '已保存'
+  } catch {
+    if (id === paperId.value) feedbackMessage.value = '保存失败，请重试'
+  } finally {
+    savingFeedback.value = false
   }
 }
 
@@ -182,7 +200,7 @@ function goBack() {
   router.push({ name: 'papers' })
 }
 
-onMounted(loadAll)
+watch(paperId, loadAll, { immediate: true })
 </script>
 
 <template>
@@ -218,7 +236,7 @@ onMounted(loadAll)
           <button v-if="!paper.is_analyzed" class="btn-ghost btn-sm" @click="handleAnalyze('deep')">
             <span class="material-symbols-outlined">biotech</span> DEEP
           </button>
-          <button v-if="paper.pdf_url" class="btn-cyber btn-sm btn-secondary" @click="handleImportPdf">
+          <button v-if="paper.pdf_url || paper.pdf_downloaded" class="btn-cyber btn-sm btn-secondary" @click="handleImportPdf">
             <span class="material-symbols-outlined">picture_as_pdf</span> PDF READER
           </button>
           <a v-if="paper.url" :href="paper.url" target="_blank" class="btn-ghost btn-sm">
@@ -461,21 +479,22 @@ onMounted(loadAll)
       <!-- ═════════════════════════════════════════════════ -->
 
       <div class="footer-grid">
-        <!-- My Feedback -->
+        <!-- 评分与笔记 -->
         <div class="footer-card">
           <h4 class="footer-title">
             <span class="material-symbols-outlined">rate_review</span>
-            My Feedback
+            评分与笔记
           </h4>
           <div class="rating-row">
             <button
               v-for="n in 5" :key="n"
               class="star-btn" :class="{ active: n <= userRating }"
-              @click="userRating = n"
+              :disabled="savingFeedback" @click="userRating = n; feedbackMessage = ''"
             >★</button>
           </div>
-          <textarea v-model="userNote" class="note-input" placeholder="Add a note..." rows="3" />
-          <button class="btn-cyber btn-sm" style="margin-top: 8px;" @click="submitRating">SAVE</button>
+          <textarea v-model="userNote" class="note-input" aria-label="论文笔记" placeholder="记录关心的方法、研究问题或结论" :disabled="savingFeedback" @input="feedbackMessage = ''" rows="3" />
+          <button class="btn-cyber btn-sm" style="margin-top: 8px;" :disabled="savingFeedback" @click="submitRating">保存笔记</button>
+          <span role="status">{{ feedbackMessage }}</span>
         </div>
 
         <!-- Academic Metrics + Metadata -->

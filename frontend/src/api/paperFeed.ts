@@ -9,6 +9,19 @@ import api from './client'
 // 类型定义
 // =========================================================================
 
+export interface TriageVerdict {
+  paper_id: string
+  worth_reading: boolean
+  confidence: number
+  reason: string
+  focus: string
+  model: string
+  created_at?: string
+  triaged_at?: string
+  /** 调用失败时为 true —— 这条不是判断，是「没筛成」，不能读成「不值得读」 */
+  failed?: boolean
+}
+
 export interface Paper {
   id: string
   title: string
@@ -17,6 +30,9 @@ export interface Paper {
   source: string
   url: string
   pdf_url?: string
+  pdf_downloaded?: boolean
+  pdf_local_path?: string
+  venue?: string
   published_date: string
   score: number
   recommendation: string
@@ -27,9 +43,12 @@ export interface Paper {
   is_analyzed: boolean
   analysis?: Record<string, any>
   dimension_scores?: Record<string, number> | null
+  evidence_short?: boolean
   analyzed_at?: string
   created_at: string
   reading_status?: string  // unread | reading | read | favorite | read-later
+  /** 快筛结论；null 表示还没筛过（与「筛过、判定不值得」是两回事） */
+  triage?: TriageVerdict | null
 }
 
 export interface PaperListResponse {
@@ -158,6 +177,7 @@ export interface Subscription {
 export async function getPapers(params: {
   limit?: number
   offset?: number
+  reading_status?: ReadingStatus
   filter?: string
   sort?: string
   source?: string
@@ -192,7 +212,11 @@ export async function getCitationGraph(paperId: string, limit = 20) {
 }
 
 export async function importToPdfReader(paperId: string) {
-  const { data } = await api.post(`/paper/${paperId}/import-to-pdf`)
+  // 首次导入需要下载 PDF 和建立索引，避免超时重试创建重复会话。
+  const { data } = await api.post(`/paper/${paperId}/import-to-pdf`, undefined, {
+    timeout: 120000,
+    _noRetry: true,
+  } as any)
   return data
 }
 
@@ -345,22 +369,27 @@ export async function getS2Recommendations(limit = 20) {
 
 // 三信号融合推荐
 export interface RecommendationSignals {
-  analysis: number
-  preference: number
-  specter: number
+  analysis: number | null
+  preference: number | null
+  specter: number | null
+  research?: number | null
 }
 
 export interface RecommendedPaper extends Paper {
   recommendation_score?: number
   recommendation_signals?: RecommendationSignals
+  recommendation_basis?: 'report' | 'triage' | 'research'
+  research_match?: import('./research').ResearchMatch
+  recommendation_reasons?: string[]
 }
 
-export async function getRecommendations(limit = 6): Promise<{
+export async function getRecommendations(limit = 6, projectOnly = false, direction?: string): Promise<{
   papers: RecommendedPaper[]
   total: number
   method: string
+  direction_label?: string | null
 }> {
-  const { data } = await api.get('/recommendations', { params: { limit } })
+  const { data } = await api.get('/recommendations', { params: { limit, project_only: projectOnly, direction } })
   return data
 }
 
@@ -375,6 +404,10 @@ export async function getOnboardingQuestions(n = 5) {
 // =========================================================================
 
 export type ReadingStatus = 'unread' | 'reading' | 'read' | 'favorite' | 'read-later'
+
+export async function toggleFavorite(paperId: string) {
+  await api.post(`/paper/${encodeURIComponent(paperId)}/favorite`, undefined, { _noRetry: true } as any)
+}
 
 export interface PaperUserState {
   paper_id: string
@@ -393,6 +426,15 @@ export async function getPaperUserState(paperId: string): Promise<PaperUserState
 
 export async function updateReadingStatus(paperId: string, readingStatus: ReadingStatus) {
   const { data } = await api.patch(`/paper/${paperId}/status`, { reading_status: readingStatus })
+  return data
+}
+
+/** 评分 / 笔记。两边都写：user_state 负责回显，interactions 喂推荐 */
+export async function updateUserState(
+  paperId: string,
+  updates: { user_rating?: number; notes?: string },
+) {
+  const { data } = await api.patch(`/paper/${paperId}/user-state`, updates)
   return data
 }
 

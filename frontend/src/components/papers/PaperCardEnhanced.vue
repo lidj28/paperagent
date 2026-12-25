@@ -229,7 +229,7 @@ function cycleStatus() {
         READ
       </button>
       <button
-        v-if="paper.pdf_url"
+        v-if="paper.pdf_url || paper.pdf_downloaded"
         class="btn-icon"
         title="Import to PDF Reader"
         @click="emit('importPdf', paper.id)"

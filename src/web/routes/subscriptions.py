@@ -10,7 +10,7 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-from fastapi import APIRouter, HTTPException, BackgroundTasks
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -158,6 +158,7 @@ async def list_papers(
     sort: str = "date",
     source: Optional[str] = None,
     search: Optional[str] = None,
+    reading_status: str = "",
 ):
     """获取论文列表
 
@@ -168,6 +169,8 @@ async def list_papers(
     sort: "newest" | "score_desc" | "score_asc" | "citations"
     search: 搜索标题和作者（模糊匹配）
     """
+    if reading_status and reading_status not in VALID_READING_STATUSES:
+        raise HTTPException(status_code=422, detail="Invalid reading status")
     service = get_paper_service()
 
     # 解析复合 filter 格式
@@ -196,7 +199,7 @@ async def list_papers(
 
     papers, total = service.get_papers(
         limit=limit, offset=offset, filter_type=filter_type,
-        sort=sort_key, search=search or "",
+        sort=sort_key, search=search or "", reading_status=reading_status,
     )
 
     # 应用分数过滤（后置过滤）
@@ -279,143 +282,15 @@ async def get_stats():
 
 
 @papers_router.get("/recommendations")
-async def get_recommendations(limit: int = 10):
-    """获取个性化推荐论文 — 三信号融合排序
+async def get_recommendations(
+    limit: int = Query(10, ge=1, le=50),
+    project_only: bool = False,
+    direction: str | None = Query(None, pattern="^[0-9a-f]{24}$"),
+):
+    """按现有报告和快筛结论选择未读候选，读取实时反馈。"""
+    from src.services.paper_recommendations import reading_shortlist
 
-    信号权重：
-    1. 分析评分 (40%) — FinalEvaluation.final_score
-    2. 用户偏好匹配 (35%) — 话题关键词 + 偏好画像
-    3. SPECTER2 语义相似度 (25%) — 与用户收藏论文的向量距离
-    """
-    service = get_paper_service()
-
-    # 获取已分析论文池
-    papers = service.db.get_papers(limit=200, filter_type="analyzed")
-    analyzed = [p for p in papers if p.get('score')]
-
-    if not analyzed:
-        return {"papers": [], "total": 0, "method": "empty"}
-
-    # 加载用户偏好
-    preference_weights = {}
-    favorite_ids = []
-    try:
-        from src.services.preference_manager import PreferenceManager
-        pref_mgr = PreferenceManager(service.db)
-        preference_weights = await pref_mgr.get_topic_weights()
-        favorite_ids = await pref_mgr.get_favorite_paper_ids(limit=50)
-    except Exception as e:
-        logger.warning(f"Preference loading failed, using score-only: {e}")
-
-    # 加载 SPECTER 相似度（与收藏论文的平均相似度）
-    specter_scores = {}
-    if favorite_ids:
-        try:
-            from src.services.specter_service import SpecterService
-            specter = SpecterService(service.db)
-
-            # 获取收藏论文的平均嵌入
-            fav_embeddings = await specter.batch_embeddings(favorite_ids)
-            if fav_embeddings:
-                import numpy as np
-                fav_vectors = list(fav_embeddings.values())
-                centroid = np.mean(fav_vectors, axis=0).tolist()
-
-                # 对每篇候选论文计算与 centroid 的相似度
-                for paper in analyzed:
-                    try:
-                        emb = await specter.get_embedding(paper['id'])
-                        if emb:
-                            # cosine similarity
-                            dot = sum(a * b for a, b in zip(centroid, emb))
-                            norm_a = sum(a * a for a in centroid) ** 0.5
-                            norm_b = sum(b * b for b in emb) ** 0.5
-                            if norm_a > 0 and norm_b > 0:
-                                specter_scores[paper['id']] = dot / (norm_a * norm_b)
-                    except Exception:
-                        pass
-        except ImportError:
-            pass
-        except Exception as e:
-            logger.debug(f"SPECTER similarity failed: {e}")
-
-    # 三信号融合排序
-    w_score = 0.40
-    w_pref = 0.35
-    w_specter = 0.25
-
-    # 如果没有偏好或 SPECTER 数据，调整权重
-    has_pref = bool(preference_weights)
-    has_specter = bool(specter_scores)
-    if not has_pref and not has_specter:
-        w_score = 1.0
-        w_pref = 0.0
-        w_specter = 0.0
-    elif not has_specter:
-        w_score = 0.55
-        w_pref = 0.45
-        w_specter = 0.0
-    elif not has_pref:
-        w_score = 0.60
-        w_pref = 0.0
-        w_specter = 0.40
-
-    scored_papers = []
-    for paper in analyzed:
-        pid = paper['id']
-
-        # Signal 1: 分析评分 (归一化到 0-1)
-        analysis_score = min(paper.get('score', 0) / 10.0, 1.0)
-
-        # Signal 2: 偏好匹配 (关键词重叠)
-        pref_score = 0.0
-        if preference_weights:
-            title_abstract = (paper.get('title', '') + ' ' + (paper.get('abstract', '') or '')).lower()
-            # 双层匹配：完整短语匹配（全权重）+ 词级匹配（半权重）
-            total_weight = 0.0
-            for kw, w in preference_weights.items():
-                kw_lower = kw.lower()
-                if kw_lower in title_abstract:
-                    total_weight += w  # 完整短语匹配
-                else:
-                    # 词级部分匹配：topic 的每个词在文本中出现的比例
-                    words = kw_lower.split()
-                    if len(words) > 1:
-                        hit = sum(1 for wd in words if wd in title_abstract)
-                        if hit > 0:
-                            total_weight += w * (hit / len(words)) * 0.5
-            pref_score = min(total_weight, 1.0)  # cap at 1.0
-
-        # Signal 3: SPECTER 相似度
-        specter_score = specter_scores.get(pid, 0.0)
-
-        # 融合
-        composite = w_score * analysis_score + w_pref * pref_score + w_specter * specter_score
-
-        paper['_composite_score'] = round(composite, 4)
-        paper['_signals'] = {
-            'analysis': round(analysis_score, 3),
-            'preference': round(pref_score, 3),
-            'specter': round(specter_score, 3),
-        }
-        scored_papers.append(paper)
-
-    # 按综合分排序
-    scored_papers.sort(key=lambda x: x['_composite_score'], reverse=True)
-    result = scored_papers[:limit]
-
-    # 清理内部字段，转为 reason；去掉 analysis 大字段
-    STRIP_KEYS = {'analysis', 'full_text', 'abstract'}
-    for p in result:
-        signals = p.pop('_signals', {})
-        composite = p.pop('_composite_score', 0)
-        p['recommendation_score'] = composite
-        p['recommendation_signals'] = signals
-        for k in STRIP_KEYS:
-            p.pop(k, None)
-
-    method = "3-signal" if (has_pref or has_specter) else "score-only"
-    return {"papers": result, "total": len(result), "method": method}
+    return await asyncio.to_thread(reading_shortlist, get_paper_service().db, limit, project_only, direction)
 
 
 @papers_router.get("/trending")
@@ -624,13 +499,13 @@ async def toggle_favorite(paper_id: str):
     if not paper:
         raise HTTPException(status_code=404, detail="Paper not found")
 
-    current = bool(paper.get('is_favorited', False))
-    new_status = not current
-    try:
-        service.db.update_paper_user_state(paper_id, {"is_favorited": new_status})
-        return {"success": True, "isFavorite": new_status}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
+    state = service.db.get_paper_user_state(paper_id) or {}
+    favorite = not (state.get("is_favorited") or state.get("reading_status") == "favorite")
+    from src.services.reading_progress import status_without_favorite
+
+    status = "favorite" if favorite else status_without_favorite(service.db, state)
+    await api_update_reading_status(paper_id, ReadingStatusRequest(reading_status=status))
+    return {"success": True, "isFavorite": favorite}
 
 
 # ==================== Analysis Pipeline Config Routes ====================
@@ -766,18 +641,38 @@ async def import_to_pdf_reader(paper_id: str):
     if not paper:
         raise HTTPException(status_code=404, detail="Paper not found")
 
-    pdf_url = paper.get("pdf_url") or paper.get("url", "")
-    if not pdf_url:
-        raise HTTPException(status_code=400, detail="No PDF URL available")
+    from pathlib import Path
 
-    # 下载 PDF
-    try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=60) as client:
-            resp = await client.get(pdf_url)
-            resp.raise_for_status()
-            pdf_content = resp.content
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Failed to download PDF: {e}")
+    # Reopen the same PDF so bookmarks and cited selections stay attached.
+    existing = service.db.get_pdf_chat_session_by_paper(paper_id)
+    if existing and existing.get("pdf_path") and Path(existing["pdf_path"]).is_file():
+        sid = existing["id"]
+        return {"success": True, "session_id": sid, "redirect": f"/pdf-reader/{sid}"}
+
+    # A downloaded paper should remain readable without access to its source.
+    pdf_content = None
+    local_path = paper.get("pdf_local_path")
+    if local_path and paper.get("pdf_downloaded"):
+        path = Path(local_path)
+        if path.suffix.lower() == ".pdf" and path.is_file():
+            try:
+                cached = await asyncio.to_thread(path.read_bytes)
+                if b"%PDF-" in cached[:1024]:
+                    pdf_content = cached
+            except OSError:
+                logger.warning("Cached PDF unavailable for paper %s", paper_id)
+
+    if pdf_content is None:
+        pdf_url = paper.get("pdf_url") or paper.get("url", "")
+        if not pdf_url:
+            raise HTTPException(status_code=400, detail="No PDF URL available")
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=60) as client:
+                resp = await client.get(pdf_url)
+                resp.raise_for_status()
+                pdf_content = resp.content
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Failed to download PDF: {e}")
 
     # 通过 pdf_chat_service 创建会话（处理文本提取、索引等）
     title = paper.get("title", "Imported Paper")
@@ -787,7 +682,8 @@ async def import_to_pdf_reader(paper_id: str):
         session = await pdf_service.create_session(pdf_content, filename, title)
         # 关联 paper_id 到 PDF session
         db = get_database()
-        db.update_pdf_chat_session(session.id, {"paper_id": paper_id})
+        if not db.update_pdf_chat_session(session.id, {"paper_id": paper_id}):
+            raise RuntimeError("无法将阅读会话关联到论文")
         return {
             "success": True,
             "session_id": session.id,
@@ -808,6 +704,12 @@ class ReadingStatusRequest(BaseModel):
     reading_status: str
 
 
+class UserStateRequest(BaseModel):
+    """评分 / 笔记。两个字段都可选，只改传上来的那个"""
+    user_rating: Optional[float] = None
+    notes: Optional[str] = None
+
+
 @papers_router.get("/paper/{paper_id}/user-state")
 async def api_get_user_state(paper_id: str):
     """获取论文用户状态（阅读状态、评分、收藏等）"""
@@ -825,7 +727,7 @@ async def api_get_user_state(paper_id: str):
         }
     return {
         "paper_id": paper_id,
-        "reading_status": state.get("reading_status", "unread"),
+        "reading_status": "favorite" if state.get("is_favorited") else state.get("reading_status", "unread"),
         "is_read": bool(state.get("is_read", 0)),
         "is_favorited": bool(state.get("is_favorited", 0)),
         "user_rating": state.get("user_rating"),
@@ -850,16 +752,20 @@ async def api_update_reading_status(paper_id: str, req: ReadingStatusRequest):
 
     db = get_database()
 
-    update_data: dict = {"reading_status": req.reading_status}
-    # 同步 is_read 和 is_favorited 字段
-    if req.reading_status == "read":
-        update_data["is_read"] = 1
-    elif req.reading_status == "favorite":
-        update_data["is_favorited"] = 1
-        update_data["is_read"] = 1
-    elif req.reading_status == "unread":
-        update_data["is_read"] = 0
-
+    current = db.get_paper_user_state(paper_id) or {}
+    visible = "favorite" if current.get("is_favorited") else current.get("reading_status")
+    if visible == req.reading_status:
+        return {"success": True, "reading_status": req.reading_status}
+    if req.reading_status == "favorite":
+        # Leave the independent read flag and position untouched. Legacy rows
+        # that used the status itself as a star are handled on removal.
+        update_data = {"is_favorited": 1}
+    else:
+        update_data = {
+            "reading_status": req.reading_status,
+            "is_favorited": 0,
+            "is_read": int(req.reading_status == "read"),
+        }
     success = db.update_paper_user_state(paper_id, update_data)
     if not success:
         raise HTTPException(status_code=500, detail="Failed to update status")
@@ -870,10 +776,50 @@ async def api_update_reading_status(paper_id: str, req: ReadingStatusRequest):
         pref = PreferenceManager(db)
         if req.reading_status == "favorite":
             await pref.record_interaction(paper_id, "favorite")
-        elif req.reading_status == "read":
+        elif req.reading_status == "read" and current.get("reading_status") != "read" and not current.get("is_read"):
             await pref.record_interaction(paper_id, "read")
     except Exception:
         pass  # 偏好记录失败不影响主流程
 
     return {"success": True, "reading_status": req.reading_status}
 
+
+@papers_router.patch("/paper/{paper_id}/user-state")
+async def api_update_user_state(paper_id: str, req: UserStateRequest):
+    """更新评分 / 笔记
+
+    这两项以前只写进 paper_interactions（喂推荐用），paper_user_state 里始终是空的，
+    页面一刷新用户就看不到自己打过的分。现在两边都写：user_state 负责回显，
+    interactions 负责偏好学习。
+    """
+    if req.user_rating is None and req.notes is None:
+        raise HTTPException(status_code=400, detail="user_rating 与 notes 至少给一个")
+    if req.user_rating is not None and not (0 <= req.user_rating <= 10):
+        raise HTTPException(status_code=400, detail="user_rating 取值范围 0-10")
+
+    service = get_paper_service()
+    if not service.get_paper(paper_id):
+        raise HTTPException(status_code=404, detail="Paper not found")
+
+    db = get_database()
+    current = db.get_paper_user_state(paper_id) or {}
+    update_data: dict = {}
+    if req.user_rating is not None and (current.get("user_rating") or 0) != req.user_rating:
+        update_data["user_rating"] = req.user_rating
+    if req.notes is not None and (current.get("notes") or "") != req.notes:
+        update_data["notes"] = req.notes
+
+    if update_data and not db.update_paper_user_state(paper_id, update_data):
+        raise HTTPException(status_code=500, detail="Failed to update user state")
+
+    try:
+        from src.services.preference_manager import PreferenceManager
+        pref = PreferenceManager(db)
+        if update_data.get("user_rating"):
+            await pref.record_interaction(paper_id, "rate", str(req.user_rating))
+        if update_data.get("notes"):
+            await pref.record_interaction(paper_id, "note", req.notes)
+    except Exception:
+        pass  # 偏好记录失败不影响主流程
+
+    return {"success": True, "user_rating": req.user_rating, "notes": req.notes}

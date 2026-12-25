@@ -1,6 +1,8 @@
 """Database Service - SQLite数据库服务"""
 import re
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -13,11 +15,16 @@ logger = logging.getLogger(__name__)
 
 
 def _normalize_title(title: str) -> str:
-    """标题归一化：小写 + 去标点 + 合并空格"""
+    """标题归一化：小写 + 标点替换为空格 + 合并空格
+
+    标点替换为空格（而非删除）使连字符/空格变体归一化结果一致：
+    "Self-Attention" 与 "Self Attention" 均 → "self attention"，
+    跨源爬取（arXiv/DBLP）与 camera-ready 版本的连字符差异可被去重命中。
+    """
     if not title:
         return ''
     t = title.lower()
-    t = re.sub(r'[^\w\s]', '', t)  # 去标点
+    t = re.sub(r'[^\w\s]', ' ', t)  # 标点→空格
     t = re.sub(r'\s+', ' ', t).strip()  # 合并空格
     return t
 
@@ -32,9 +39,96 @@ class DatabaseService:
 
         self._init_database()
 
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """sqlite3 的 with 只处理事务，另用 closing 保证成功和异常时都释放文件。"""
+        with closing(sqlite3.connect(str(self.db_path), timeout=5.0)) as conn:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            with conn:
+                yield conn
+
+    @staticmethod
+    def _create_research_tables(cursor):
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS research_progress (
+                session_id TEXT PRIMARY KEY REFERENCES pdf_chat_sessions(id) ON DELETE CASCADE,
+                page INTEGER NOT NULL CHECK(page >= 1),
+                finished INTEGER NOT NULL DEFAULT 0,
+                opened_at TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS research_projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                question TEXT NOT NULL DEFAULT '',
+                keywords_json TEXT NOT NULL DEFAULT '[]',
+                active INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_research_active
+            ON research_projects(active) WHERE active=1
+        """)
+        # Keep explicit user annotations if the cited PDF or run disappears.
+        # Its live availability is checked on every read and recommendation.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS research_memories (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES research_projects(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK(kind IN ('excerpt','note','question','finding')),
+                body TEXT NOT NULL DEFAULT '',
+                quote TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                paper_id TEXT,
+                session_id TEXT,
+                page INTEGER CHECK(page >= 1),
+                rects_json TEXT NOT NULL DEFAULT '[]',
+                run_id TEXT,
+                finding_id TEXT,
+                anchors_json TEXT NOT NULL DEFAULT '[]',
+                resolved INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_research_memories_project
+            ON research_memories(project_id, updated_at DESC)
+        """)
+
+    @staticmethod
+    def _create_interest_tables(cursor):
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS research_options (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                enabled INTEGER NOT NULL DEFAULT 1,
+                recommend INTEGER NOT NULL DEFAULT 1,
+                ignored TEXT NOT NULL DEFAULT '[]'
+            )
+        """)
+        cursor.execute("INSERT OR IGNORE INTO research_options(id) VALUES(1)")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS research_signals (
+                session_id TEXT NOT NULL REFERENCES pdf_chat_sessions(id) ON DELETE CASCADE,
+                page INTEGER NOT NULL CHECK(page>0),
+                selection_key TEXT NOT NULL,
+                terms TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (session_id,page,selection_key)
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_research_signals_updated
+            ON research_signals(updated_at DESC)
+        """)
+
     def _init_database(self):
         """初始化数据库表结构"""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             cursor = conn.cursor()
 
             # 启用 WAL 模式（允许并发读写）
@@ -1177,15 +1271,220 @@ class DatabaseService:
                 ON subscription_papers(paper_id)
             """)
 
+            # Support existing analysis evidence without changing the analysis pipeline.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS analysis_runs (
+                    id TEXT PRIMARY KEY,
+                    paper_id TEXT NOT NULL,
+                    profile_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    stage TEXT NOT NULL DEFAULT 'plan',
+                    budget INTEGER NOT NULL DEFAULT 30,
+                    rounds_used INTEGER NOT NULL DEFAULT 0,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    report_json TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT,
+                    finished_at TEXT,
+                    FOREIGN KEY (paper_id) REFERENCES papers(id)
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS analysis_findings (
+                    run_id TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    claim TEXT NOT NULL DEFAULT '',
+                    anchors_json TEXT NOT NULL DEFAULT '[]',
+                    confidence TEXT NOT NULL DEFAULT 'medium',
+                    todo_id TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT 'context',
+                    near_duplicate_of TEXT NOT NULL DEFAULT '',
+                    edited_by_user INTEGER NOT NULL DEFAULT 0,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (run_id, id),
+                    FOREIGN KEY (run_id) REFERENCES analysis_runs(id) ON DELETE CASCADE
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS paper_triage (
+                    paper_id TEXT PRIMARY KEY,
+                    worth_reading INTEGER NOT NULL DEFAULT 0,
+                    confidence REAL NOT NULL DEFAULT 0.5,
+                    reason TEXT NOT NULL DEFAULT '',
+                    focus TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (paper_id) REFERENCES papers(id)
+                )
+            """)
+            # Reindex pre-research titles once. Hyphens and spaces are equivalent
+            # for duplicate titles and imported PDFs from different providers.
+            if not cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_options'"
+            ).fetchone():
+                conn.create_function("research_title", 1, _normalize_title)
+                cursor.execute("UPDATE papers SET title_normalized=research_title(title) "
+                               "WHERE title_normalized IS NOT research_title(title)")
+            self._create_research_tables(cursor)
+            self._create_interest_tables(cursor)
+            # Only advance databases already on the versioned migration path.
+            # Unversioned installations still need the full migrations on upgrade.
+            if cursor.execute("PRAGMA user_version").fetchone()[0] in (15, 16):
+                cursor.execute("PRAGMA user_version = 17")
             conn.commit()
 
             # 种子数据
             self._seed_default_agent_profiles()
 
+    def create_analysis_run(
+        self,
+        run_id: str,
+        paper_id: str,
+        budget: int = 30,
+        profile_id: Optional[str] = None,
+        config: Optional[dict] = None,
+    ) -> bool:
+        """登记一次深度分析运行"""
+        try:
+            now = datetime.now().isoformat()
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO analysis_runs
+                        (id, paper_id, profile_id, status, stage, budget, rounds_used,
+                         config_json, created_at, updated_at)
+                    VALUES (?, ?, ?, 'running', 'plan', ?, 0, ?, ?, ?)
+                    """,
+                    (run_id, paper_id, profile_id, int(budget),
+                     json.dumps(config or {}, ensure_ascii=False), now, now),
+                )
+                conn.commit()
+            return True
+        except Exception as e:
+            logger.error(f"Error creating analysis run: {e}")
+            return False
+
+    def upsert_analysis_finding(self, run_id: str, finding: dict) -> bool:
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO analysis_findings
+                        (run_id, id, claim, anchors_json, confidence, todo_id, detail,
+                         kind, near_duplicate_of, edited_by_user, revoked, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    ON CONFLICT(run_id, id) DO UPDATE SET
+                        claim = excluded.claim,
+                        anchors_json = excluded.anchors_json,
+                        confidence = excluded.confidence,
+                        todo_id = excluded.todo_id,
+                        detail = excluded.detail,
+                        kind = excluded.kind,
+                        near_duplicate_of = excluded.near_duplicate_of,
+                        edited_by_user = excluded.edited_by_user,
+                        -- 重新写入即复活：回退重跑把旧行标了 revoked=1，
+                        -- 不清掉的话重做出来的结论会写进墓碑行，查询一律看不见
+                        revoked = 0
+                    """,
+                    (run_id, finding.get("id"), finding.get("claim", ""),
+                     json.dumps(finding.get("anchors") or [], ensure_ascii=False),
+                     finding.get("confidence", "medium"), finding.get("todo_id", ""),
+                     finding.get("detail", ""), finding.get("kind") or "context",
+                     finding.get("near_duplicate_of", ""),
+                     1 if finding.get("edited_by_user") else 0,
+                     datetime.now().isoformat()),
+                )
+                conn.commit()
+            return True
+        except Exception as e:
+            logger.error(f"Error upserting analysis finding: {e}")
+            return False
+
+    def upsert_paper_triage(self, paper_id: str, verdict: dict) -> bool:
+        """写入/覆盖一篇论文的快筛结论"""
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO paper_triage
+                        (paper_id, worth_reading, confidence, reason, focus, model, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(paper_id) DO UPDATE SET
+                        worth_reading = excluded.worth_reading,
+                        confidence = excluded.confidence,
+                        reason = excluded.reason,
+                        focus = excluded.focus,
+                        model = excluded.model,
+                        created_at = excluded.created_at
+                    """,
+                    (
+                        paper_id,
+                        1 if verdict.get("worth_reading") else 0,
+                        float(verdict.get("confidence") or 0.0),
+                        verdict.get("reason") or "",
+                        verdict.get("focus") or "",
+                        verdict.get("model") or "",
+                        verdict.get("triaged_at") or datetime.now().isoformat(),
+                    ),
+                )
+                conn.commit()
+            return True
+        except Exception as e:
+            logger.error(f"Error upserting paper triage: {e}")
+            return False
+
+    def get_paper_triage_batch(self, paper_ids: list[str]) -> dict[str, dict]:
+        """批量取快筛结论 —— 论文列表一次查完，不做 N+1"""
+        if not paper_ids:
+            return {}
+        try:
+            with self._connect() as conn:
+                conn.row_factory = sqlite3.Row
+                out: dict[str, dict] = {}
+                # SQLite 变量上限 999，分批查
+                for i in range(0, len(paper_ids), 500):
+                    chunk = paper_ids[i:i + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    rows = conn.execute(
+                        f"SELECT * FROM paper_triage WHERE paper_id IN ({placeholders})", chunk
+                    ).fetchall()
+                    for row in rows:
+                        data = dict(row)
+                        data["worth_reading"] = bool(data.get("worth_reading"))
+                        out[data["paper_id"]] = data
+                return out
+        except Exception as e:
+            logger.error(f"Error getting paper triage batch: {e}")
+            return {}
+
+    def get_paper_triage(self, paper_id: str) -> Optional[dict]:
+        rows = self.get_paper_triage_batch([paper_id])
+        return rows.get(paper_id)
+
+    def get_pdf_chat_session_by_paper(self, paper_id: str) -> Optional[dict]:
+        """按 paper_id 找已导入的会话
+
+        「导入到 PDF Reader」要能反复点（分析页的每个证据锚点都会走这条路），
+        每次都新建会话的话，同一篇论文会攒出一堆重复条目，而用户之前在旧会话里
+        做的高亮、笔记、问答全成了孤儿。取最近一条复用。
+        """
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM pdf_chat_sessions WHERE paper_id = ? ORDER BY created_at DESC LIMIT 1",
+                (paper_id,),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
     def add_paper(self, paper_data: dict) -> bool:
         """添加论文"""
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cursor = conn.cursor()
 
                 cursor.execute("""
@@ -1235,7 +1534,7 @@ class DatabaseService:
 
     def get_paper(self, paper_id: str) -> Optional[dict]:
         """获取论文"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
@@ -1340,13 +1639,20 @@ class DatabaseService:
 
             return None
 
+    @staticmethod
+    def _reading_state_sql():
+        return (
+            "CASE WHEN s.is_favorited=1 THEN 'favorite' "
+            "ELSE COALESCE(s.reading_status,'unread') END"
+        )
+
     def get_papers(self, limit: int = 50, offset: int = 0,
                    filter_type: str = "all",
                    only_unanalyzed: bool = False,
                    search: str = "",
-                   sort: str = "date") -> list[dict]:
+                   sort: str = "date", reading_status: str = "") -> list[dict]:
         """获取论文列表"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
@@ -1374,6 +1680,10 @@ class DatabaseService:
                 term = f"%{search.strip()}%"
                 params.extend([term, term])
 
+            if reading_status:
+                where_clauses.append(self._reading_state_sql() + " = ?")
+                params.append(reading_status)
+
             where_sql = "WHERE " + " AND ".join(where_clauses) if where_clauses else ""
 
             # Sort clause
@@ -1386,7 +1696,8 @@ class DatabaseService:
                 order_sql = "ORDER BY COALESCE(citation_count, 0) DESC, created_at DESC"
 
             query = f"""
-                SELECT * FROM papers
+                SELECT papers.*, {self._reading_state_sql()} AS reading_status
+                FROM papers LEFT JOIN paper_user_state s ON s.paper_id=papers.id
                 {where_sql}
                 {order_sql}
                 LIMIT ? OFFSET ?
@@ -1466,9 +1777,9 @@ class DatabaseService:
         """获取未分析的论文"""
         return self.get_papers(limit=limit, only_unanalyzed=True)
 
-    def get_paper_count(self, filter_type: str = "all", search: str = "") -> int:
+    def get_paper_count(self, filter_type: str = "all", search: str = "", reading_status: str = "") -> int:
         """获取论文数量"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
 
             where_clauses = []
@@ -1490,13 +1801,17 @@ class DatabaseService:
                 term = f"%{search.strip()}%"
                 params.extend([term, term])
 
+            if reading_status:
+                where_clauses.append(self._reading_state_sql() + " = ?")
+                params.append(reading_status)
+
             where_sql = "WHERE " + " AND ".join(where_clauses) if where_clauses else ""
-            cursor.execute(f"SELECT COUNT(*) FROM papers {where_sql}", params)
+            cursor.execute(f"SELECT COUNT(*) FROM papers LEFT JOIN paper_user_state s ON s.paper_id=papers.id {where_sql}", params)
             return cursor.fetchone()[0]
 
     def get_stats(self) -> dict:
         """获取统计数据"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
 
             # 总数
@@ -1528,7 +1843,15 @@ class DatabaseService:
 
             trending_topics = sorted(topic_count.items(), key=lambda x: x[1], reverse=True)[:5]
 
+            favorites, later = cursor.execute(f"""
+                SELECT COUNT(*) FILTER (WHERE {self._reading_state_sql()} = 'favorite'),
+                       COUNT(*) FILTER (WHERE {self._reading_state_sql()} = 'read-later')
+                FROM paper_user_state s JOIN papers ON papers.id = s.paper_id
+            """).fetchone()
+
             return {
+                "favorite_papers": favorites,
+                "read_later": later,
                 "total_papers": total,
                 "today_papers": today_count,
                 "analyzed_papers": analyzed,
@@ -1822,7 +2145,7 @@ class DatabaseService:
     def add_pdf_chat_session(self, session_data: dict) -> bool:
         """添加PDF问答会话"""
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     INSERT INTO pdf_chat_sessions (
@@ -1858,7 +2181,7 @@ class DatabaseService:
 
     def get_pdf_chat_session(self, session_id: str) -> Optional[dict]:
         """获取PDF问答会话"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM pdf_chat_sessions WHERE id = ?", (session_id,))
@@ -1885,7 +2208,7 @@ class DatabaseService:
     def update_pdf_chat_session(self, session_id: str, update_data: dict) -> bool:
         """更新PDF问答会话"""
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cursor = conn.cursor()
                 sets = []
                 params = []
@@ -1905,7 +2228,7 @@ class DatabaseService:
     def delete_pdf_chat_session(self, session_id: str) -> bool:
         """删除PDF问答会话（级联删除线程和消息）"""
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cursor = conn.cursor()
                 # 先删除结构元素
                 cursor.execute("DELETE FROM pdf_structure_elements WHERE session_id = ?", (session_id,))
@@ -2749,7 +3072,7 @@ class DatabaseService:
     def update_paper_user_state(self, paper_id: str, update_data: dict) -> bool:
         """更新论文用户状态"""
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cursor = conn.cursor()
                 # 检查是否存在
                 cursor.execute("SELECT 1 FROM paper_user_state WHERE paper_id = ?", (paper_id,))
@@ -2790,7 +3113,7 @@ class DatabaseService:
 
     def get_paper_user_state(self, paper_id: str) -> Optional[dict]:
         """获取论文用户状态"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM paper_user_state WHERE paper_id = ?", (paper_id,))
@@ -5157,7 +5480,7 @@ class DatabaseService:
         ]
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with self._connect() as conn:
                 cursor = conn.cursor()
                 now = datetime.now().isoformat()
                 for p in defaults:

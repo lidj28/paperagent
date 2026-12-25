@@ -4,7 +4,7 @@
  *
  * VSCode 风格布局：ActivityBar + SplitPane(PDF Viewer | Side Panel)
  */
-import { ref, computed, onMounted, onActivated, onDeactivated, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, onActivated, onDeactivated, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 defineOptions({ name: 'PdfChatView' })
@@ -83,23 +83,29 @@ const panelIcon = computed(() => {
   return icons[layout.sidePanel || ''] || ''
 })
 
+// Wait for the requested PDF to render before restoring an evidence link.
+const pendingJump = ref<{ page: number; sessionId: string; excerpt?: string } | null>(null)
+
+/** 把 query.page 收下并清掉：不清的话再次激活会跳回旧页，连点同一锚点也不触发 watch */
+function captureQueryPage() {
+  if (!route.path.startsWith('/pdf-reader')) return
+  const raw = route.query.page
+  if (!raw) return
+  const page = parseInt(String(raw), 10)
+  const sessionId = currentSessionId.value
+  const excerpt = typeof route.query.excerpt === 'string' ? route.query.excerpt : undefined
+  router.replace({ path: route.path, query: { ...route.query, page: undefined, excerpt: undefined } })
+  if (page > 0 && sessionId) pendingJump.value = { page, sessionId, excerpt }
+}
+
+watch(() => route.query.page, captureQueryPage)
+
 // ── Lifecycle ───────────────────────────────────────────────────────────────
 onMounted(async () => {
   await loadSessions()
   if (currentSessionId.value) {
+    captureQueryPage()
     await loadSession(currentSessionId.value)
-    // Jump to page if specified in query (e.g., from analysis view "p.3" link)
-    const pageQuery = route.query.page
-    if (pageQuery) {
-      const pageNum = parseInt(String(pageQuery), 10)
-      if (pageNum > 0) {
-        nextTick(() => {
-          setTimeout(() => {
-            pdfViewerRef.value?.scrollToHighlight(pageNum - 1)  // 0-based
-          }, 500)  // wait for PDF to render
-        })
-      }
-    }
   } else if (layout.lastSessionId) {
     router.replace(`/pdf-reader/${layout.lastSessionId}`)
   }
@@ -109,6 +115,7 @@ onMounted(async () => {
 // KeepAlive 重新激活时，恢复路由到最后的 session
 onActivated(() => {
   isViewActive.value = true
+  captureQueryPage()
   // 如果路由没有 sessionId，但上次有打开的 session，恢复路由
   if (!currentSessionId.value && layout.lastSessionId) {
     router.replace(`/pdf-reader/${layout.lastSessionId}`)
@@ -141,6 +148,7 @@ watch(currentSessionId, async (newId, oldId) => {
   }
 
   if (newId) {
+    captureQueryPage()
     // 如果已经是同一个 session，不重复加载
     if (currentSession.value?.id === newId) return
     await loadSession(newId)
@@ -455,7 +463,10 @@ function handlePromptTemplateUse(prompt: string) {
             </div>
 
             <!-- PDF Viewer -->
-            <PdfViewer ref="pdfViewerRef" v-else :session="currentSession" :selection-contexts="selectionContexts" :history-highlights="historyHighlights" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
+            <PdfViewer ref="pdfViewerRef" v-else :key="currentSession.id" :session="currentSession"
+              :jump-page="pendingJump?.sessionId === currentSession.id ? pendingJump.page : undefined"
+              :jump-excerpt="pendingJump?.sessionId === currentSession.id ? pendingJump.excerpt : undefined"
+              @jumped="pendingJump = null" :selection-contexts="selectionContexts" :history-highlights="historyHighlights" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
           </div>
         </template>
 
@@ -566,7 +577,10 @@ function handlePromptTemplateUse(prompt: string) {
           </button>
         </div>
 
-        <PdfViewer ref="pdfViewerRef" v-else :session="currentSession" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
+        <PdfViewer ref="pdfViewerRef" v-else :key="currentSession.id" :session="currentSession"
+              :jump-page="pendingJump?.sessionId === currentSession.id ? pendingJump.page : undefined"
+              :jump-excerpt="pendingJump?.sessionId === currentSession.id ? pendingJump.excerpt : undefined"
+              @jumped="pendingJump = null" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
       </div>
     </div>
 

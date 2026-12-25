@@ -606,11 +606,11 @@ class PaperService:
 
     def get_papers(self, limit: int = 20, offset: int = 0,
                    filter_type: str = "all", sort: str = "date",
-                   search: str = "") -> tuple[list[dict], int]:
+                   search: str = "", reading_status: str = "") -> tuple[list[dict], int]:
         """获取论文列表 + 总数"""
         papers = self.db.get_papers(limit=limit, offset=offset,
-                                    filter_type=filter_type, search=search, sort=sort)
-        total = self.db.get_paper_count(filter_type, search=search)
+                                    filter_type=filter_type, search=search, sort=sort, reading_status=reading_status)
+        total = self.db.get_paper_count(filter_type, search=search, reading_status=reading_status)
         return papers, total
 
     def get_paper(self, paper_id: str) -> Optional[dict]:

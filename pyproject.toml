@@ -20,6 +20,7 @@ dependencies = [
     "aiosqlite>=0.19.0",
     "fastapi>=0.109.0",
     "uvicorn>=0.27.0",
+    "mcp>=1.26,<2",
     "jinja2>=3.1.0",
     "apscheduler>=3.10.0",
     "python-dotenv>=1.0.0",
@@ -30,6 +31,9 @@ dependencies = [
     # 文档解析增强
     "unstructured>=0.16.0",
     "unstructured-inference>=0.8.0",
+    # 知识库混合检索（BM25 关键词通道 + 中文分词）
+    "rank-bm25>=0.2.2",
+    "jieba>=0.42.1",
 ]
 
 [project.optional-dependencies]

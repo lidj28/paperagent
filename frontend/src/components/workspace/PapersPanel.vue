@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, onMounted, onActivated, onDeactivated, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import HudCard from '@/components/common/HudCard.vue'
 import PaperCardEnhanced from '@/components/papers/PaperCardEnhanced.vue'
@@ -15,9 +15,8 @@ import {
   getOnboardingQuestions,
   submitOnboarding,
   updateReadingStatus,
-  getRecommendations,
+  toggleFavorite,
   type Paper,
-  type RecommendedPaper,
   type ReadingStatus,
   type OnboardingQuestion,
 } from '@/api/paperFeed'
@@ -62,23 +61,11 @@ const autoAnalyze = ref(false)
 const crawlLimit = ref(20)
 const crawlToast = ref<{ message: string; type: 'success' | 'info' } | null>(null)
 
-// Recommendations
-const recs = ref<RecommendedPaper[]>([])
-const recsMethod = ref('')
-
 // Profile picker
 const showProfilePicker = ref(false)
 const pendingAnalyzeAction = ref<{ type: 'single' | 'batch'; paperId?: string } | null>(null)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
-let _recsDebounce: ReturnType<typeof setTimeout> | null = null
-
-/** 用户反馈后延迟刷新推荐（防抖 2s，避免快速操作多次请求） */
-function recsRefreshTimer() {
-  if (_recsDebounce) clearTimeout(_recsDebounce)
-  _recsDebounce = setTimeout(() => { loadRecs() }, 2000)
-}
-
 // Computed
 const totalPages = computed(() => Math.max(1, Math.ceil(totalPapers.value / pageSize)))
 
@@ -103,9 +90,10 @@ async function loadPapers() {
     const isReadingFilter = readingStatusFilters.includes(filterStatus.value)
 
     const params: Record<string, any> = {
-      limit: isReadingFilter ? 200 : pageSize,  // 获取更多以供客户端过滤
-      offset: isReadingFilter ? 0 : (currentPage.value - 1) * pageSize,
+      limit: pageSize,
+      offset: (currentPage.value - 1) * pageSize,
     }
+    if (isReadingFilter) params.reading_status = filterStatus.value
     if (filterSource.value) params.source = filterSource.value
     if (filterSort.value) params.sort = filterSort.value
     if (filterMinScore.value > 0) params.filter = `score_gte:${filterMinScore.value}`
@@ -124,16 +112,8 @@ async function loadPapers() {
       })
     }
 
-    // 客户端 reading_status 过滤
-    if (isReadingFilter) {
-      result = result.filter(p => (p.reading_status || 'unread') === filterStatus.value)
-      totalPapers.value = result.length
-      const start = (currentPage.value - 1) * pageSize
-      papers.value = result.slice(start, start + pageSize)
-    } else {
-      papers.value = result
-      totalPapers.value = filterTopic.value ? result.length : resp.total
-    }
+    papers.value = result
+    totalPapers.value = filterTopic.value ? result.length : resp.total
   } catch (e) {
     console.error('Failed to load papers', e)
   }
@@ -147,35 +127,12 @@ async function loadAll() {
   loading.value = true
   error.value = null
   try {
-    await Promise.all([loadPapers(), loadStats(), loadRecs()])
+    await Promise.all([loadPapers(), loadStats()])
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Failed to load data'
   } finally {
     loading.value = false
   }
-}
-
-async function loadRecs() {
-  try {
-    const resp = await getRecommendations(6)
-    recs.value = resp.papers
-    recsMethod.value = resp.method
-  } catch (e) {
-    console.error('Failed to load recommendations:', e)
-  }
-}
-
-function getRecLevel(p: RecommendedPaper): string {
-  const s = p.recommendation_score ?? (p.score ?? 0) / 10
-  if (s >= 0.75) return 'must_read'
-  if (s >= 0.5) return 'recommended'
-  return 'optional'
-}
-
-function getRecLabel(level: string): string {
-  if (level === 'must_read') return 'MUST READ'
-  if (level === 'recommended') return 'RECOMMENDED'
-  return 'OPTIONAL'
 }
 
 // Onboarding
@@ -195,7 +152,7 @@ async function submitOnboardingAnswers() {
     const answers = Object.entries(onboardingAnswers.value).map(([paper_id, interested]) => ({ paper_id, interested }))
     if (answers.length) await submitOnboarding(answers)
     showOnboarding.value = false
-    await Promise.all([loadPapers(), loadRecs()])
+    await loadPapers()
   } catch (e) {
     console.error('Onboarding submit failed', e)
   } finally {
@@ -205,7 +162,6 @@ async function submitOnboardingAnswers() {
 
 // Actions
 function openPaper(paperId: string) {
-  recordInteraction(paperId, 'view').catch(() => {})
   router.push({ name: 'paperAnalysis', params: { paperId } })
 }
 
@@ -255,7 +211,7 @@ async function onProfileSelected(profile: AgentProfile) {
       selectAll.value = false
       crawlToast.value = { message: '批量分析完成', type: 'success' }
     }
-    await Promise.all([loadPapers(), loadRecs(), loadStats()])
+    await Promise.all([loadPapers(), loadStats()])
   } catch (e: any) {
     console.error('Analyze failed', e)
     crawlToast.value = { message: e.message || '分析失败', type: 'info' }
@@ -266,29 +222,15 @@ async function onProfileSelected(profile: AgentProfile) {
 
 async function handleFavorite(paperId: string) {
   try {
-    await recordInteraction(paperId, 'favorite')
-    recsRefreshTimer()
+    await toggleFavorite(paperId)
+    await Promise.all([loadPapers(), loadStats()])
   } catch (e) { console.warn('Failed to record favorite', e) }
 }
 
 async function handleSetStatus(paperId: string, status: ReadingStatus) {
   try {
     await updateReadingStatus(paperId, status)
-    // 更新本地状态
-    const paper = papers.value.find(p => p.id === paperId)
-    if (paper) paper.reading_status = status
-    // 记录偏好交互（影响推荐算法）
-    const interactionMap: Partial<Record<ReadingStatus, string>> = {
-      favorite: 'favorite',
-      read: 'read',
-      'read-later': 'bookmark',
-    }
-    const interaction = interactionMap[status]
-    if (interaction) {
-      recordInteraction(paperId, interaction).catch(() => {})
-      // 偏好变化 → 延迟刷新推荐
-      recsRefreshTimer()
-    }
+    await Promise.all([loadPapers(), loadStats()])
   } catch (e) {
     console.error('Failed to update reading status', e)
   }
@@ -298,7 +240,6 @@ async function handleDismiss(paperId: string) {
   try {
     await recordInteraction(paperId, 'dismiss')
     papers.value = papers.value.filter(p => p.id !== paperId)
-    recsRefreshTimer()
   } catch (e) { console.warn('Failed to dismiss paper', e) }
 }
 
@@ -389,7 +330,7 @@ async function handleManualCrawl() {
         } catch { /* skip parse errors */ }
       }
     }
-    await Promise.all([loadPapers(), loadRecs(), loadStats()])
+    await Promise.all([loadPapers(), loadStats()])
   } catch (e) {
     crawlToast.value = { message: '爬取失败，请稍后重试', type: 'info' }
   } finally {
@@ -423,18 +364,20 @@ watch(searchQuery, () => {
 watch(currentPage, () => { loadPapers() })
 
 onMounted(async () => {
-  await loadAll()
   await loadSources()
   checkOnboarding()
+})
+
+onActivated(() => {
+  void loadAll()
   pollTimer = setInterval(() => {
-    if (!document.hidden) loadPapers()
+    if (!document.hidden) void loadPapers()
   }, 30000)
 })
 
-onUnmounted(() => {
+onDeactivated(() => {
   if (pollTimer) clearInterval(pollTimer)
   if (_searchDebounce) clearTimeout(_searchDebounce)
-  if (_recsDebounce) clearTimeout(_recsDebounce)
 })
 </script>
 
@@ -490,49 +433,6 @@ onUnmounted(() => {
       <div class="stat">
         <span class="stat-value">{{ (stats.avg_score || 0).toFixed(1) }}</span>
         <span class="stat-label">AVG SCORE</span>
-      </div>
-    </div>
-
-    <!-- For You Recommendations -->
-    <div v-if="recs.length > 0" class="recs-section rounded-card">
-      <div class="recs-header">
-        <div class="recs-title">
-          <span class="material-symbols-outlined text-cyan">auto_awesome</span>
-          <h3>FOR YOU</h3>
-          <span class="recs-badge">{{ recs.length }}</span>
-        </div>
-        <span class="text-muted recs-method">{{ recsMethod === '3-signal' ? 'AI + Preference + Semantic' : 'Score-based' }}</span>
-      </div>
-      <p v-if="recsMethod === 'score-only'" class="recs-hint">
-        <span class="material-symbols-outlined">tips_and_updates</span>
-        Mark papers as <strong>Favorite</strong> or <strong>Read</strong> to unlock personalized recommendations
-      </p>
-      <div class="recs-grid">
-        <div
-          v-for="paper in recs"
-          :key="paper.id"
-          class="rec-card"
-          :class="getRecLevel(paper)"
-          @click="openPaper(paper.id)"
-        >
-          <div class="rec-level-row">
-            <span class="rec-level-badge" :class="getRecLevel(paper)">{{ getRecLabel(getRecLevel(paper)) }}</span>
-            <span class="rec-composite">{{ ((paper.recommendation_score ?? 0) * 100).toFixed(0) }}</span>
-          </div>
-          <h4 class="rec-title">{{ paper.title }}</h4>
-          <p class="rec-authors text-muted">
-            {{ (Array.isArray(paper.authors) ? paper.authors : [paper.authors]).slice(0, 2).join(', ') }}{{ (Array.isArray(paper.authors) ? paper.authors.length : 1) > 2 ? ' et al.' : '' }}
-          </p>
-          <div v-if="paper.recommendation_signals" class="rec-signals">
-            <div class="signal-row"><span class="signal-label">Score</span><div class="signal-bar-bg"><div class="signal-bar-fill analysis-fill" :style="{ width: (paper.recommendation_signals.analysis * 100) + '%' }"></div></div></div>
-            <div class="signal-row"><span class="signal-label">Pref</span><div class="signal-bar-bg"><div class="signal-bar-fill pref-fill" :style="{ width: (paper.recommendation_signals.preference * 100) + '%' }"></div></div></div>
-            <div class="signal-row"><span class="signal-label">Sim</span><div class="signal-bar-bg"><div class="signal-bar-fill specter-fill" :style="{ width: (paper.recommendation_signals.specter * 100) + '%' }"></div></div></div>
-          </div>
-          <div v-else-if="paper.score" class="rec-score-only">
-            <span class="rec-score-num">{{ paper.score.toFixed(1) }}</span>
-            <span class="text-muted">/10</span>
-          </div>
-        </div>
       </div>
     </div>
 
@@ -841,65 +741,4 @@ onUnmounted(() => {
 @keyframes spinning { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 .spinning { animation: spinning 1s linear infinite; }
 
-/* ==================== For You Recommendations ==================== */
-.recs-section { padding: 16px 20px; }
-
-.recs-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
-.recs-title { display: flex; align-items: center; gap: 8px; }
-.recs-title h3 { font-size: 1rem; letter-spacing: 2px; margin: 0; }
-.recs-title .material-symbols-outlined { font-size: 20px; }
-.recs-badge {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 20px; height: 20px; border-radius: 50%;
-  background: var(--c-primary-dim); color: var(--c-primary);
-  font-size: 0.7rem; font-weight: 600;
-}
-.recs-method { font-size: 0.72rem; letter-spacing: 0.5px; }
-.recs-hint {
-  display: flex; align-items: center; gap: 6px;
-  font-size: 0.78rem; color: var(--c-text-muted); margin: 0 0 10px;
-  padding: 8px 12px; border-radius: 6px;
-  background: rgba(0, 242, 255, 0.04); border: 1px dashed rgba(0, 242, 255, 0.15);
-}
-.recs-hint .material-symbols-outlined { font-size: 16px; color: var(--c-primary); }
-.recs-hint strong { color: var(--c-primary); font-weight: 600; }
-.recs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
-
-.rec-card {
-  padding: 12px; background: var(--bg-card); border: 1px solid var(--c-border);
-  border-radius: 8px; cursor: pointer; transition: all 0.2s;
-  display: flex; flex-direction: column; gap: 6px;
-}
-.rec-card:hover { border-color: var(--c-primary); box-shadow: 0 0 12px rgba(0, 200, 255, 0.06); transform: translateY(-1px); }
-.rec-card.must_read { border-left: 3px solid var(--c-secondary); }
-.rec-card.recommended { border-left: 3px solid var(--c-primary); }
-
-.rec-level-row { display: flex; justify-content: space-between; align-items: center; }
-.rec-level-badge {
-  padding: 1px 6px; font-size: 0.58rem; font-weight: 700;
-  letter-spacing: 0.5px; text-transform: uppercase; border-radius: 3px;
-}
-.rec-level-badge.must_read { background: var(--c-secondary); color: #000; }
-.rec-level-badge.recommended { background: var(--c-primary); color: var(--bg-main); }
-.rec-level-badge.optional { background: var(--c-primary-dim); color: var(--c-text-muted); }
-.rec-composite { font-size: 0.68rem; font-weight: 700; color: var(--c-primary); font-family: var(--font-mono, monospace); }
-
-.rec-title {
-  font-family: var(--font-serif, 'Merriweather', serif); font-size: 0.85rem; font-weight: 400;
-  line-height: 1.3; text-transform: none; letter-spacing: 0; margin: 0;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-}
-.rec-authors { font-size: 0.72rem; margin: 0; }
-
-.rec-signals { display: flex; flex-direction: column; gap: 3px; margin-top: auto; }
-.signal-row { display: flex; align-items: center; gap: 5px; }
-.signal-label { font-size: 0.58rem; color: var(--c-text-muted); width: 30px; text-transform: uppercase; letter-spacing: 0.3px; }
-.signal-bar-bg { flex: 1; height: 3px; background: var(--c-primary-dim); border-radius: 1.5px; overflow: hidden; }
-.signal-bar-fill { height: 100%; border-radius: 1.5px; transition: width 0.4s ease; }
-.analysis-fill { background: var(--c-primary); }
-.pref-fill { background: var(--c-secondary); }
-.specter-fill { background: #a78bfa; }
-
-.rec-score-only { margin-top: auto; display: flex; align-items: baseline; gap: 2px; }
-.rec-score-num { font-size: 1.1rem; font-weight: 700; color: var(--c-primary); font-family: var(--font-mono, monospace); }
 </style>

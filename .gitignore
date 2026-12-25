@@ -32,6 +32,7 @@ build/
 *.egg-info/
 
 # Testing
+.scratch/
 .pytest_cache/
 .coverage
 htmlcov/

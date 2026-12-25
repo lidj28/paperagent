@@ -39,8 +39,8 @@ jinja2>=3.1.0
 # Scheduling
 apscheduler>=3.10.0
 
-# MCP (Model Context Protocol)
-mcp>=1.0.0
+# The MCP client uses the v1 streamablehttp_client transport.
+mcp>=1.26,<2
 
 # CLI & Utils
 python-dotenv>=1.0.0
@@ -50,6 +50,10 @@ pyyaml>=6.0.0
 
 # Windows Notifications (Windows only)
 winotify>=1.1.0; sys_platform == 'win32'
+
+# Knowledge Base Hybrid Retrieval (BM25 keyword channel + Chinese tokenizer)
+rank-bm25>=0.2.2
+jieba>=0.42.1
 
 # Vector Database (optional)
 qdrant-client>=1.9.0
