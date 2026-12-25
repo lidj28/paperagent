@@ -1,0 +1,70 @@
+# Getting started with PaperAgent
+
+[Back to PaperAgent](../README.md)
+
+PaperAgent runs on your computer and opens in a browser. You can start with a PDF you already have. The interface currently uses both English and Chinese labels. The links below open the relevant screens once PaperAgent is running.
+
+## Run PaperAgent locally
+
+You’ll need Git, Python 3.11 or newer, Node.js, and npm. Python 3.12 and Node.js 22 are a good starting point.
+
+```sh
+git clone https://github.com/lidj28/paperagent.git
+cd paperagent
+```
+
+### Windows PowerShell
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+npm.cmd ci --prefix frontend
+npm.cmd run build --prefix frontend
+.\.venv\Scripts\python.exe -m src.main web --host 127.0.0.1 --port 8200
+```
+
+### macOS and Linux
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+npm ci --prefix frontend
+npm run build --prefix frontend
+.venv/bin/python -m src.main web --host 127.0.0.1 --port 8200
+```
+
+Keep the terminal open and visit [your library](http://127.0.0.1:8200/papers). Press **Ctrl+C** to stop PaperAgent. To start it again, run only the last command for your platform from the project folder.
+
+## Read your first paper
+
+Open the [PDF reader](http://127.0.0.1:8200/pdf-reader) and choose **Upload PDF**. Select a passage worth keeping and use the bookmark icon to save it to a project. You can create a project as you save your first excerpt. Add a note about what you want to verify.
+
+Open [your projects](http://127.0.0.1:8200/papers?tab=research&view=projects) to return to that passage, or use [reading history](http://127.0.0.1:8200/papers?tab=research&view=history) to resume where you left off.
+
+## Ask a question about a result
+
+To use AI features, add your model provider in [Settings](http://127.0.0.1:8200/settings). Enter the model name, endpoint, and any credentials your provider requires. Review the provider’s data policy before sharing unpublished material.
+
+In the reader, select text or a figure and include it in your question. Naming the method and what it measures gives PaperAgent a better clue about your interest. For the example on the [homepage](../README.md), try asking *“Does probing hidden states show the model uses syntax at layer 8?”*
+
+You can also open [analysis settings](http://127.0.0.1:8200/papers?tab=profiles) to choose how papers are reviewed. Try one paper before selecting a batch in the library. Model calls may incur charges.
+
+## Find related work
+
+Recommendations draw from your library. If you have only one PDF, add papers on a topic you want to explore. In [subscriptions](http://127.0.0.1:8200/papers?tab=scheduler), create a subscription for a source such as arXiv and enter a phrase such as `representation probing`. Start with a manual run. Scheduled collection needs an internet connection and a running PaperAgent service.
+
+Visit [research interests](http://127.0.0.1:8200/papers?tab=research&view=automatic) to see which readings, questions, and notes contributed to a topic. Open [recommendations](http://127.0.0.1:8200/papers?tab=recommended) to see related papers and the reasons for each match. A method match is a lead to investigate. Check the full paper before relying on its conclusions.
+
+If recommendations are empty, check for unread papers in your library and clear any topic or project filter. Papers you’ve started, finished, favorited, or dismissed are excluded from the list.
+
+## Keep your library safe
+
+Back up the `data/` folder and your original PDFs before upgrading. If you configured a custom `DATA_DIR`, back up that folder instead. Stop the service before copying the database.
+
+If the library won’t open, check [service health](http://127.0.0.1:8200/health). If the service is running but the web page is missing, rerun the frontend build command for your platform and restart PaperAgent. If port 8200 is busy, choose a different port in the launch command and use that port in your browser.
+
+## More resources
+
+The detailed guides are currently in Chinese.
+
+[Paper discovery and research projects](PAPER_DISCOVERY.md) · [PDF layout recognition](PDF_REGIONS.md) · [How method matching was evaluated](METHOD_FOCUS_EVAL.md)
