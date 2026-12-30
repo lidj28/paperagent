@@ -10,7 +10,7 @@
  * - Multiple syntax themes
  */
 import { computed, ref, watch } from 'vue'
-import hljs from 'highlight.js'
+import hljs from '@/utils/hljs'
 import type { CodeBlock } from '@/types/message'
 import HtmlArtifactsCard from './HtmlArtifactsCard.vue'
 import HtmlArtifactsPopup from './HtmlArtifactsPopup.vue'

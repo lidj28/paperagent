@@ -43,6 +43,12 @@ const copiedMarkdown = ref(false)
 const showDeleteConfirm = ref(false)
 const showExportMenu = ref(false)
 const deleteContainerRef = ref<HTMLElement | null>(null)
+const exportBtnRef = ref<HTMLElement | null>(null)
+const exportMenuRef = ref<HTMLElement | null>(null)
+/** 导出菜单用 Teleport + fixed 定位，避免被消息列表滚动容器裁切/挤出视口 */
+const exportMenuPos = ref({ top: 0, left: 0 })
+const EXPORT_MENU_W = 180
+const EXPORT_MENU_H = 168
 
 // Computed
 const isAssistant = computed(() => props.message.role === 'assistant')
@@ -57,19 +63,34 @@ const showRetry = computed(() =>
 
 // Click outside handler for delete confirmation
 function handleClickOutside(event: MouseEvent) {
+  const target = event.target as Node
   if (showDeleteConfirm.value && deleteContainerRef.value) {
-    if (!deleteContainerRef.value.contains(event.target as Node)) {
+    if (!deleteContainerRef.value.contains(target)) {
       showDeleteConfirm.value = false
     }
   }
+  if (showExportMenu.value) {
+    const inBtn = exportBtnRef.value?.contains(target)
+    const inMenu = exportMenuRef.value?.contains(target)
+    if (!inBtn && !inMenu) showExportMenu.value = false
+  }
+}
+
+/** 滚动/缩放时关闭，避免 fixed 菜单与按钮脱节 */
+function closeExportOnViewportChange() {
+  if (showExportMenu.value) showExportMenu.value = false
 }
 
 onMounted(() => {
   document.addEventListener('click', handleClickOutside)
+  window.addEventListener('scroll', closeExportOnViewportChange, true)
+  window.addEventListener('resize', closeExportOnViewportChange)
 })
 
 onUnmounted(() => {
   document.removeEventListener('click', handleClickOutside)
+  window.removeEventListener('scroll', closeExportOnViewportChange, true)
+  window.removeEventListener('resize', closeExportOnViewportChange)
 })
 
 // Actions
@@ -125,11 +146,27 @@ function handleRetry() {
 }
 
 function toggleExportMenu() {
-  showExportMenu.value = !showExportMenu.value
-}
-
-function closeExportMenu() {
-  showExportMenu.value = false
+  if (showExportMenu.value) {
+    showExportMenu.value = false
+    return
+  }
+  const rect = exportBtnRef.value?.getBoundingClientRect()
+  if (rect) {
+    const margin = 8
+    // 右对齐按钮，但夹在视口内
+    let left = rect.right - EXPORT_MENU_W
+    left = Math.min(left, window.innerWidth - EXPORT_MENU_W - margin)
+    left = Math.max(left, margin)
+    // 下方放不下就向上翻，最后统一夹进视口
+    let top = rect.bottom + 4
+    if (top + EXPORT_MENU_H > window.innerHeight - margin) {
+      top = rect.top - 4 - EXPORT_MENU_H
+    }
+    top = Math.min(top, window.innerHeight - EXPORT_MENU_H - margin)
+    top = Math.max(top, margin)
+    exportMenuPos.value = { top, left }
+  }
+  showExportMenu.value = true
 }
 
 function handleExport(format: 'markdown' | 'markdown_reason' | 'html' | 'json') {
@@ -141,7 +178,7 @@ function handleExport(format: 'markdown' | 'markdown_reason' | 'html' | 'json') 
 </script>
 
 <template>
-  <div class="message-actions" @mouseleave="closeExportMenu">
+  <div class="message-actions">
     <!-- Copy (plain text) -->
     <button
       class="action-btn"
@@ -200,6 +237,7 @@ function handleExport(format: 'markdown' | 'markdown_reason' | 'html' | 'json') 
     <!-- Export Menu -->
     <div class="export-menu-container">
       <button
+        ref="exportBtnRef"
         class="action-btn"
         :class="{ active: showExportMenu }"
         title="Export"
@@ -208,26 +246,33 @@ function handleExport(format: 'markdown' | 'markdown_reason' | 'html' | 'json') 
         <span class="material-symbols-outlined">download</span>
       </button>
 
-      <Transition name="menu">
-        <div v-if="showExportMenu" class="export-menu">
-          <button class="menu-item" @click="handleExport('markdown')">
-            <span class="material-symbols-outlined">description</span>
-            <span>Markdown</span>
-          </button>
-          <button class="menu-item" @click="handleExport('markdown_reason')">
-            <span class="material-symbols-outlined">psychology</span>
-            <span>Markdown (含思考)</span>
-          </button>
-          <button class="menu-item" @click="handleExport('html')">
-            <span class="material-symbols-outlined">code</span>
-            <span>HTML</span>
-          </button>
-          <button class="menu-item" @click="handleExport('json')">
-            <span class="material-symbols-outlined">data_object</span>
-            <span>JSON</span>
-          </button>
-        </div>
-      </Transition>
+      <Teleport to="body">
+        <Transition name="menu">
+          <div
+            v-if="showExportMenu"
+            ref="exportMenuRef"
+            class="export-menu"
+            :style="{ top: `${exportMenuPos.top}px`, left: `${exportMenuPos.left}px` }"
+          >
+            <button class="menu-item" @click="handleExport('markdown')">
+              <span class="material-symbols-outlined">description</span>
+              <span>Markdown</span>
+            </button>
+            <button class="menu-item" @click="handleExport('markdown_reason')">
+              <span class="material-symbols-outlined">psychology</span>
+              <span>Markdown (含思考)</span>
+            </button>
+            <button class="menu-item" @click="handleExport('html')">
+              <span class="material-symbols-outlined">code</span>
+              <span>HTML</span>
+            </button>
+            <button class="menu-item" @click="handleExport('json')">
+              <span class="material-symbols-outlined">data_object</span>
+              <span>JSON</span>
+            </button>
+          </div>
+        </Transition>
+      </Teleport>
     </div>
 
     <!-- Delete -->
@@ -309,17 +354,14 @@ function handleExport(format: 'markdown' | 'markdown_reason' | 'html' | 'json') 
 }
 
 .export-menu {
-  position: absolute;
-  top: 100%;
-  right: 0;
-  margin-top: 4px;
+  position: fixed;
   min-width: 180px;
   padding: 6px;
   background: var(--bg-card);
   border: 1px solid var(--c-border);
   border-radius: 8px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
-  z-index: 100;
+  z-index: 3000;
 }
 
 .menu-item {

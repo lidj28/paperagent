@@ -215,35 +215,18 @@ class PDFStructureService:
             if resolved in ("pix2text", "mineru"):
                 self._unload_models()
 
-    @staticmethod
-    def _detect_p2t_device() -> str:
-        """An installed ONNX provider alone does not imply a usable CUDA device."""
-        try:
-            import onnxruntime as ort
-
-            if "CUDAExecutionProvider" in ort.get_available_providers():
-                import torch
-
-                if torch.cuda.is_available():
-                    return "cuda"
-        except (ImportError, OSError, RuntimeError) as exc:
-            logger.info("[PDFStructure] 无法启用 CUDA，使用 CPU: %s", exc)
-        return "cpu"
-
     def ensure_p2t_model(self):
         """预加载 Pix2Text 模型（供流式逐页解析使用，调用方负责卸载）"""
         import os
         if not os.environ.get("HF_ENDPOINT"):
             os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 
-        from pix2text import Pix2Text
-
         self._ensure_gpu_for("pix2text")
 
         if self._p2t_instance is None:
             device = self._detect_p2t_device()
             logger.info(f"[PDFStructure] 流式模式: 预加载 Pix2Text 模型，设备: {device}")
-            self._p2t_instance = Pix2Text.from_config(device=device)
+            self._p2t_instance = self._create_p2t_instance(device)
 
     def extract_p2t_single_page(
         self,
@@ -359,6 +342,69 @@ class PDFStructureService:
             import importlib.util
             self._pix2text_available = importlib.util.find_spec("pix2text") is not None
         return self._pix2text_available
+
+    # ── Pix2Text 实例管理 ───────────────────────────────────────
+    @staticmethod
+    def _detect_p2t_device() -> str:
+        """An installed ONNX provider alone does not imply a usable CUDA device."""
+        try:
+            import onnxruntime as ort
+
+            if "CUDAExecutionProvider" in ort.get_available_providers():
+                import torch
+
+                if torch.cuda.is_available():
+                    return "cuda"
+        except (ImportError, OSError, RuntimeError) as exc:
+            logger.info("[PDFStructure] 无法启用 CUDA，使用 CPU: %s", exc)
+        return "cpu"
+
+    def _create_p2t_instance(self, device: str):
+        """创建 Pix2Text 实例。
+
+        先清理不完整的模型缓存目录（只有元数据没有权重，多为下载中断残留），
+        让 pix2text 自动重新下载；表格识别模型仍初始化失败时降级为无表格模式，
+        保证标准模式可用（表格区域会按图片处理）。
+        """
+        self._cleanup_incomplete_p2t_cache()
+        from pix2text import Pix2Text
+        try:
+            return Pix2Text.from_config(
+                enable_formula=True, enable_table=True, device=device
+            )
+        except Exception as e:
+            logger.warning(
+                f"[PDFStructure] Pix2Text 完整初始化失败（{e}），"
+                f"降级为无表格识别模式重试"
+            )
+            return Pix2Text.from_config(
+                enable_formula=True, enable_table=False, device=device
+            )
+
+    @staticmethod
+    def _cleanup_incomplete_p2t_cache():
+        """清理只有元数据没有实际权重文件的 pix2text 模型目录（下载中断残留会导致初始化失败）"""
+        import os
+        try:
+            import glob as glob_mod
+            import shutil
+            p2t_cache = os.path.join(os.environ.get("APPDATA", ""), "pix2text", "1.1")
+            if not os.path.isdir(p2t_cache):
+                return
+            model_exts = ("*.onnx", "*.bin", "*.safetensors", "*.pt", "*.pth", "*.ckpt")
+            for model_dir_name in os.listdir(p2t_cache):
+                model_dir = os.path.join(p2t_cache, model_dir_name)
+                if not os.path.isdir(model_dir):
+                    continue
+                has_model = any(
+                    glob_mod.glob(os.path.join(model_dir, "**/" + ext), recursive=True)
+                    for ext in model_exts
+                )
+                if not has_model:
+                    logger.warning(f"[PDFStructure] 删除不完整的模型目录: {model_dir}")
+                    shutil.rmtree(model_dir, ignore_errors=True)
+        except Exception as e:
+            logger.debug(f"[PDFStructure] 模型目录清理检查失败: {e}")
 
     # ── 页级解析方法（用于渐进式解析）────────────────────────────
     def _extract_native(
@@ -516,8 +562,20 @@ class PDFStructureService:
         pages: list[int],
     ) -> StructureResult:
         """Pix2Text 页级解析"""
+        import os
+
+        if not os.environ.get("HF_ENDPOINT"):
+            os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+
+        try:
+            from pix2text import Pix2Text  # noqa: F401
+        except ImportError:
+            raise ImportError("Pix2Text 未安装")
+
         if self._p2t_instance is None:
-            self.ensure_p2t_model()
+            device = self._detect_p2t_device()
+            logger.info(f"[PDFStructure] 加载 Pix2Text 模型，设备: {device}")
+            self._p2t_instance = self._create_p2t_instance(device)
 
         import fitz
         doc = fitz.open(str(pdf_path))
@@ -786,10 +844,31 @@ class PDFStructureService:
         pdf_path: Path,
         session_id: str,
     ) -> StructureResult:
-        """使用用户选择的 Pix2Text 模型进行整篇解析。"""
+        """使用 Pix2Text 进行精确结构化检测（小模型，~200-400MB）"""
+        import os
         import tempfile
 
-        self.ensure_p2t_model()
+        # 设置 HuggingFace 镜像（解决国内下载 ONNX 模型失败）
+        if not os.environ.get("HF_ENDPOINT"):
+            os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+            logger.info("[PDFStructure] 已设置 HF_ENDPOINT=https://hf-mirror.com")
+
+        try:
+            from pix2text import Pix2Text
+            from pix2text.layout_parser import ElementType
+        except ImportError:
+            raise ImportError(
+                "Pix2Text 未安装。请运行: pip install pix2text"
+            )
+
+        logger.info(f"[PDFStructure] Pix2Text 开始分析: {pdf_path.name}")
+
+        # 使用模型实例（按需加载，解析后由 extract_structure 的 finally 卸载）
+        if self._p2t_instance is None:
+            device = self._detect_p2t_device()
+            logger.info(f"[PDFStructure] Pix2Text 初始化模型，设备: {device}")
+            self._p2t_instance = self._create_p2t_instance(device)
+
         p2t = self._p2t_instance
 
         # 解析 PDF
@@ -1059,6 +1138,10 @@ class PDFStructureService:
         """使用 MinerU v2.x pipeline 提取结构"""
         import os
         import tempfile
+
+        # MinerU 拉取/校验模型走 HuggingFace Hub，国内直连会 SSL 失败，需走镜像
+        if not os.environ.get("HF_ENDPOINT"):
+            os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 
         try:
             from mineru.backend.pipeline.pipeline_analyze import doc_analyze as pipeline_doc_analyze
@@ -1413,6 +1496,17 @@ class PDFStructureService:
         }
 
     @staticmethod
+    def _clean_surrogates(text: str) -> str:
+        """去除未配对代理字符（MinerU/OCR 输出偶见），否则 sqlite 入库与 UTF-8 编码会抛 UnicodeEncodeError"""
+        if not text:
+            return text
+        try:
+            text.encode("utf-8")
+            return text
+        except UnicodeEncodeError:
+            return text.encode("utf-8", errors="ignore").decode("utf-8")
+
+    @staticmethod
     def _make_id(
         session_id: str,
         page: int,
@@ -1422,7 +1516,8 @@ class PDFStructureService:
     ) -> str:
         """生成稳定的元素 ID（FIX: 加入 bbox w/h 提高唯一性，避免同位置同内容前缀的元素碰撞）"""
         raw = f"{session_id}:{page}:{elem_type}:{bbox.get('x',0):.4f}:{bbox.get('y',0):.4f}:{bbox.get('w',0):.4f}:{bbox.get('h',0):.4f}:{content[:80]}"
-        return hashlib.sha1(raw.encode()).hexdigest()[:12]
+        # OCR 输出可能含未配对代理字符（surrogates），encode 需容错
+        return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:12]
 
     @staticmethod
     def _associate_captions(elements: list[StructuredElement]) -> list[StructuredElement]:

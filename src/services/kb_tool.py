@@ -5,6 +5,7 @@ and an execution function that runs the search and formats results.
 """
 
 import logging
+import re
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -124,6 +125,41 @@ async def execute_kb_search(
 def is_kb_tool(name: str) -> bool:
     """Check if a tool name is the knowledge base search tool."""
     return name == KB_TOOL_NAME
+
+
+# 解析 execute_kb_search 的文本结果：
+#   [1] Source: xxx (KB: yyy, Page 3)
+#   Score: 0.812
+#   <正文...>
+_CITATION_RE = re.compile(
+    r"\[(\d+)\]\s*Source:\s*(?P<source>.*?)\s*\(KB:\s*(?P<kb>[^),]*?)(?:,\s*Page\s*(?P<page>\d+))?\)\s*\n"
+    r"Score:\s*(?P<score>[\d.]+)\s*\n"
+    r"(?P<content>.*?)(?=\n\n---\n\n\[\d+\]\s*Source:|\Z)",
+    re.S,
+)
+
+
+def parse_kb_citations(formatted: str, max_snippet: int = 400) -> list[dict]:
+    """把 execute_kb_search / inject_kb_context 的文本结果还原为引用列表。
+
+    供前端"参考来源"面板渲染（source / page / score / snippet）。
+    """
+    if not formatted:
+        return []
+    citations: list[dict] = []
+    for m in _CITATION_RE.finditer(formatted):
+        try:
+            score = float(m.group('score'))
+        except ValueError:
+            score = 0.0
+        citations.append({
+            "source": (m.group('source') or '').strip() or '未知来源',
+            "kb_name": (m.group('kb') or '').strip(),
+            "page": int(m.group('page')) if m.group('page') else None,
+            "score": score,
+            "snippet": (m.group('content') or '').strip()[:max_snippet],
+        })
+    return citations
 
 
 # ==================== Prompt Injection Mode ====================

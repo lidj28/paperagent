@@ -8,7 +8,6 @@ Hub Server 提供两个元工具：
 """
 
 from .types import (
-    MCPMode,
     HubTool,
     SearchResult,
     ExecOutput,
@@ -21,7 +20,6 @@ from .prompts import HUB_SYSTEM_PROMPT_BASE, get_hub_system_prompt
 
 __all__ = [
     # 类型
-    "MCPMode",
     "HubTool",
     "SearchResult",
     "ExecOutput",

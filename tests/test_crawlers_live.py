@@ -145,53 +145,6 @@ class TestHuggingFaceAdapterLive:
             print(f"- {paper.title[:60]}...")
 
 
-# ==================== Papers With Code Adapter Tests ====================
-
-class TestPapersWithCodeAdapterLive:
-    """Papers With Code 适配器实时测试"""
-
-    @pytest.fixture
-    def adapter(self):
-        from src.agents.crawlers.papers_with_code import PapersWithCodeAdapter
-        return PapersWithCodeAdapter()
-
-    @pytest.mark.asyncio
-    async def test_fetch_latest(self, adapter):
-        """测试获取最新论文"""
-        papers = await adapter.fetch_latest(max_results=5)
-
-        print(f"\n=== Papers With Code fetch_latest ===")
-        print(f"获取论文数: {len(papers)}")
-
-        assert len(papers) > 0, "应该获取到论文"
-
-        for i, paper in enumerate(papers[:3]):
-            print(f"\n--- Paper {i+1} ---")
-            print(f"ID: {paper.id}")
-            print(f"Title: {paper.title[:80]}...")
-            print(f"Authors: {paper.authors[:3]}")
-            print(f"Abstract: {paper.abstract[:100]}..." if paper.abstract else "Abstract: None")
-            print(f"PDF URL: {paper.pdf_url}")
-            print(f"Code URL: {paper.code_url}")
-            print(f"Published: {paper.published_date}")
-
-            assert paper.id.startswith("pwc:"), f"ID应以pwc:开头: {paper.id}"
-            assert paper.title, "标题不能为空"
-
-    @pytest.mark.asyncio
-    async def test_search(self, adapter):
-        """测试搜索功能"""
-        papers = await adapter.search("image classification", max_results=5)
-
-        print(f"\n=== Papers With Code search 'image classification' ===")
-        print(f"搜索结果数: {len(papers)}")
-
-        assert len(papers) > 0, "搜索应该返回结果"
-
-        for paper in papers[:2]:
-            print(f"- {paper.title[:60]}...")
-
-
 # ==================== DBLP Adapter Tests ====================
 
 class TestDBLPAdapterLive:

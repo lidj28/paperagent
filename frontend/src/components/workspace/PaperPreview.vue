@@ -9,14 +9,18 @@ const props = defineProps<{
   paper: RecommendedPaper
   compact: boolean
   working: boolean
+  blocked: boolean
 }>()
 const emit = defineEmits<{
   close: []
   details: []
+  run: []
   pdf: []
   status: [value: ReadingStatus | 'unfavorite']
   recorded: []
   dismiss: []
+  triage: []
+  topic: [value: string]
 }>()
 const extra = ref<Paper>()
 const router = useRouter()
@@ -118,11 +122,18 @@ watch(
       <h2>{{ paper.title }}</h2>
       <p v-if="asList(paper.authors).length" class="authors">{{ asList(paper.authors).join(', ') }}</p>
       <div class="preview-topics">
-        <span v-for="tag in asList(paper.topics)" :key="tag">{{ tag }}</span>
+        <button
+          v-for="tag in asList(paper.topics)"
+          :key="tag"
+          :title="'按主题筛选 ' + tag"
+          @click="emit('topic', tag)"
+        >
+          {{ tag }}
+        </button>
       </div>
       <div class="pw-inline actions">
         <button class="pw-btn" aria-label="记录到课题" title="记录到课题" @click="recording = true">
-          <span class="material-symbols-outlined">note_add</span>记到课题
+          <span class="material-symbols-outlined">note_add</span>记笔记
         </button>
         <button
           class="pw-btn"
@@ -198,6 +209,9 @@ watch(
           ><i><b :style="{ width: Math.max(0, Math.min(score * 10, 100)) + '%' }" /></i
           >{{ score.toFixed(1) }}
         </div>
+        <button class="pw-link" @click="emit('run')">
+          查看运行或重新分析<span class="material-symbols-outlined">chevron_right</span>
+        </button>
       </section>
       <section v-else-if="paper.triage && !paper.triage.failed" class="triage">
         <h3 class="pw-between">
@@ -209,7 +223,17 @@ watch(
         <small v-if="paper.triage.model">{{ paper.triage.model }} · 仅依据标题和摘要</small>
       </section>
       <section class="abstract">
-        <h3>摘要</h3>
+        <h3 class="pw-between">
+          摘要
+          <button
+            v-if="!paper.is_analyzed && !paper.triage"
+            class="pw-link"
+            :disabled="blocked"
+            @click="emit('triage')"
+          >
+            <span class="material-symbols-outlined">filter_alt</span>快筛这篇
+          </button>
+        </h3>
         <p>{{ paper.abstract || extra?.abstract || (loading ? '正在读取摘要…' : '来源未提供摘要') }}</p>
       </section>
     </article>
@@ -224,9 +248,9 @@ watch(
           working ? '处理中…' : canRead(paper) || (extra && canRead(extra)) ? '打开 PDF' : '暂无 PDF'
         }}
       </button>
-      <button class="pw-btn primary" @click="emit('details')">
+      <button class="pw-btn primary" @click="paper.is_analyzed ? emit('details') : emit('run')">
         <span class="material-symbols-outlined">{{ paper.is_analyzed ? 'summarize' : 'biotech' }}</span
-        >{{ paper.is_analyzed ? '查看报告' : '详情与笔记' }}
+        >{{ paper.is_analyzed ? '查看报告' : '深度分析' }}
       </button>
     </footer>
   </aside>
@@ -290,7 +314,7 @@ footer {
 .preview-topics {
   gap: 6px;
 }
-.preview-topics span {
+.preview-topics button {
   border: none;
   color: var(--muted);
   background: var(--surface-alt);
@@ -299,6 +323,9 @@ footer {
   padding: 4px 7px;
   overflow-wrap: anywhere;
   max-width: 100%;
+}
+.preview-topics button:hover {
+  color: var(--accent);
 }
 .actions {
   padding: 18px 0 0;

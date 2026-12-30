@@ -6,7 +6,7 @@
 from datetime import datetime
 from typing import Optional
 
-from src.models.assistant import PromptTemplate, generate_template_id
+from src.models.assistant import generate_template_id
 from src.services.database import get_database
 
 

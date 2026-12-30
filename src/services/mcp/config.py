@@ -1,14 +1,14 @@
-"""MCP 配置模型和加载
-
-支持项目级配置 (.mcp.json) 和用户级配置 (~/.paperagent/mcp.json)
-"""
+"""MCP 配置和偏好默认保存在应用数据目录。"""
 
 import json
 import logging
 import os
+from tempfile import NamedTemporaryFile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+from src.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -121,18 +121,11 @@ class MCPConfig:
 
     @classmethod
     def load(cls, config_path: Optional[Path] = None) -> "MCPConfig":
-        """加载配置
-        
-        配置存储位置: {project}/data/mcp.json
-        注意: 项目根目录的 .mcp.json 是给 Claude Code 用的，不是给 PaperAgent 用的
-        """
+        """读取应用数据目录中的 mcp.json 或指定文件。"""
         config = cls()
 
-        # 配置文件位置 - 使用项目 data 目录
         if config_path is None:
-            # 从代码位置推断项目根目录
-            project_root = Path(__file__).parent.parent.parent.parent  # src/services/mcp -> project root
-            config_path = project_root / "data" / "mcp.json"
+            config_path = get_settings().data_dir / "mcp.json"
 
         if config_path.exists():
             try:
@@ -165,12 +158,7 @@ class MCPConfig:
     def save(self, path: Optional[Path] = None) -> None:
         """保存配置到文件"""
         if path is None:
-            if self._config_path:
-                path = self._config_path
-            else:
-                # 默认保存到项目 data 目录
-                project_root = Path(__file__).parent.parent.parent.parent
-                path = project_root / "data" / "mcp.json"
+            path = self._config_path or get_settings().data_dir / "mcp.json"
             
         data = {
             "mcpServers": {
@@ -205,10 +193,6 @@ class MCPConfig:
         """列出所有 Server 配置"""
         return list(self.servers.values())
 
-    def list_enabled_servers(self) -> list[MCPServerConfig]:
-        """列出所有启用的 Server 配置"""
-        return [s for s in self.servers.values() if s.enabled]
-
     def list_auto_start_servers(self) -> list[MCPServerConfig]:
         """列出所有自动启动的 Server 配置"""
         return [s for s in self.servers.values() if s.enabled and s.auto_start]
@@ -221,42 +205,18 @@ class MCPSettings:
     与前端 McpSettings.vue 对应的设置项
     """
 
-    # Connection settings
-    default_timeout: int = 30  # 秒
-    max_retries: int = 3
-    retry_delay: int = 1000  # 毫秒
-
-    # Trust settings
-    trust_mode: str = "prompt"  # "always" | "prompt" | "never"
-    trusted_servers: list[str] = field(default_factory=list)
-
-    # Logging settings
-    log_level: str = "info"  # "debug" | "info" | "warn" | "error"
-    max_log_entries: int = 1000
-    persist_logs: bool = False
-
-    # Performance settings
-    max_concurrent_calls: int = 5
-    cache_tool_results: bool = True
-    cache_ttl: int = 300  # 秒
-
-    # Auto-start settings
+    trust_mode: str = "prompt"
     auto_start_enabled: bool = True
-    auto_start_servers: list[str] = field(default_factory=list)
 
     _settings_path: Optional[Path] = field(default=None, repr=False)
 
     @classmethod
     def load(cls, settings_path: Optional[Path] = None) -> "MCPSettings":
-        """加载设置
-
-        设置存储位置: {project}/data/mcp_settings.json
-        """
+        """读取应用数据目录中的 mcp_settings.json 或指定文件。"""
         settings = cls()
 
         if settings_path is None:
-            project_root = Path(__file__).parent.parent.parent.parent
-            settings_path = project_root / "data" / "mcp_settings.json"
+            settings_path = get_settings().data_dir / "mcp_settings.json"
 
         if settings_path.exists():
             try:
@@ -277,52 +237,32 @@ class MCPSettings:
     def from_dict(cls, data: dict) -> "MCPSettings":
         """从字典创建设置"""
         return cls(
-            default_timeout=data.get("defaultTimeout", 30),
-            max_retries=data.get("maxRetries", 3),
-            retry_delay=data.get("retryDelay", 1000),
             trust_mode=data.get("trustMode", "prompt"),
-            trusted_servers=data.get("trustedServers", []),
-            log_level=data.get("logLevel", "info"),
-            max_log_entries=data.get("maxLogEntries", 1000),
-            persist_logs=data.get("persistLogs", False),
-            max_concurrent_calls=data.get("maxConcurrentCalls", 5),
-            cache_tool_results=data.get("cacheToolResults", True),
-            cache_ttl=data.get("cacheTTL", 300),
             auto_start_enabled=data.get("autoStartEnabled", True),
-            auto_start_servers=data.get("autoStartServers", []),
         )
 
     def to_dict(self) -> dict:
-        """转换为字典（前端格式）"""
         return {
-            "defaultTimeout": self.default_timeout,
-            "maxRetries": self.max_retries,
-            "retryDelay": self.retry_delay,
             "trustMode": self.trust_mode,
-            "trustedServers": self.trusted_servers,
-            "logLevel": self.log_level,
-            "maxLogEntries": self.max_log_entries,
-            "persistLogs": self.persist_logs,
-            "maxConcurrentCalls": self.max_concurrent_calls,
-            "cacheToolResults": self.cache_tool_results,
-            "cacheTTL": self.cache_ttl,
             "autoStartEnabled": self.auto_start_enabled,
-            "autoStartServers": self.auto_start_servers,
         }
 
     def save(self, path: Optional[Path] = None) -> None:
         """保存设置到文件"""
         if path is None:
-            if self._settings_path:
-                path = self._settings_path
-            else:
-                project_root = Path(__file__).parent.parent.parent.parent
-                path = project_root / "data" / "mcp_settings.json"
+            path = self._settings_path or get_settings().data_dir / "mcp_settings.json"
 
         path.parent.mkdir(parents=True, exist_ok=True)
 
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
+        # 先写同一目录下的临时文件，写入失败时保留上一份有效设置。
+        tmp = NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+        tmp_path = Path(tmp.name)
+        try:
+            with tmp:
+                json.dump(self.to_dict(), tmp, indent=2, ensure_ascii=False)
+            tmp_path.replace(path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
         logger.info(f"Saved MCP settings to {path}")
 
@@ -337,106 +277,3 @@ def get_mcp_settings() -> MCPSettings:
     if _mcp_settings is None:
         _mcp_settings = MCPSettings.load()
     return _mcp_settings
-
-
-def reload_mcp_settings() -> MCPSettings:
-    """重新加载设置"""
-    global _mcp_settings
-    _mcp_settings = MCPSettings.load()
-    return _mcp_settings
-
-
-# =============================================================================
-# Tool Call Configuration (Cherry Studio Alignment)
-# =============================================================================
-
-
-@dataclass
-class ToolCallConfig:
-    """Unified tool call configuration
-
-    Centralizes all tool-related settings into a single config object,
-    aligned with Cherry Studio's plugin-style configuration.
-
-    Usage:
-        config = ToolCallConfig(mode='auto', debug_show_raw_output=True)
-        pipeline = create_pipeline(
-            mcp_manager,
-            max_depth=config.max_recursion_depth,
-            concurrent_limit=config.concurrent_limit,
-        )
-    """
-
-    # MCP mode: off, auto, manual
-    mode: str = "off"  # "off" | "auto" | "manual"
-
-    # Selected servers for manual mode
-    selected_servers: list[str] = field(default_factory=list)
-
-    # Tool execution limits
-    max_recursion_depth: int = 20
-    concurrent_limit: int = 5
-
-    # Debug settings
-    debug_show_raw_output: bool = False
-
-    # Stream parsing settings (Cherry alignment)
-    suppress_post_tool_text: bool = True
-
-    # Custom system prompt override (optional)
-    custom_system_prompt: Optional[str] = None
-
-    # Whether to include tool usage examples in system prompt
-    include_tool_examples: bool = True
-
-    @classmethod
-    def from_request(cls, **kwargs) -> "ToolCallConfig":
-        """Create config from API request parameters
-
-        Args:
-            **kwargs: Configuration parameters from API request
-
-        Returns:
-            New ToolCallConfig instance with provided overrides
-        """
-        valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
-        filtered = {k: v for k, v in kwargs.items() if k in valid_fields and v is not None}
-        return cls(**filtered)
-
-    @classmethod
-    def default(cls) -> "ToolCallConfig":
-        """Create default configuration"""
-        return cls()
-
-    @classmethod
-    def auto_mode(cls, **overrides) -> "ToolCallConfig":
-        """Create configuration for auto mode"""
-        return cls(mode="auto", **overrides)
-
-    @classmethod
-    def manual_mode(cls, servers: list[str], **overrides) -> "ToolCallConfig":
-        """Create configuration for manual mode"""
-        return cls(mode="manual", selected_servers=servers, **overrides)
-
-    def to_dict(self) -> dict:
-        """Convert to dictionary for serialization"""
-        return {
-            "mode": self.mode,
-            "selectedServers": self.selected_servers,
-            "maxRecursionDepth": self.max_recursion_depth,
-            "concurrentLimit": self.concurrent_limit,
-            "debugShowRawOutput": self.debug_show_raw_output,
-            "suppressPostToolText": self.suppress_post_tool_text,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "ToolCallConfig":
-        """Create from dictionary"""
-        return cls(
-            mode=data.get("mode", "off"),
-            selected_servers=data.get("selectedServers", []),
-            max_recursion_depth=data.get("maxRecursionDepth", 20),
-            concurrent_limit=data.get("concurrentLimit", 5),
-            debug_show_raw_output=data.get("debugShowRawOutput", False),
-            suppress_post_tool_text=data.get("suppressPostToolText", True),
-        )

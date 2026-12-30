@@ -9,7 +9,6 @@
 import { ref, computed, onMounted, onUnmounted, inject } from 'vue'
 import type { Ref } from 'vue'
 import { useMcpStore } from '@/stores/mcp'
-import { useToolsStore } from '@/stores/tools'
 
 export type McpMode = 'off' | 'auto' | 'manual'
 const MENU_ID = 'mcp'
@@ -26,7 +25,6 @@ const emit = defineEmits<{
 }>()
 
 const mcpStore = useMcpStore()
-const toolsStore = useToolsStore()
 
 // Server section collapsed by default
 const showServers = ref(false)
@@ -43,7 +41,6 @@ function onDocumentClick(e: MouseEvent) {
 onMounted(async () => {
   document.addEventListener('click', onDocumentClick, true)
   await mcpStore.initialize()
-  toolsStore.setMCPExecutor(mcpStore.mcpToolExecutor)
 })
 
 onUnmounted(() => {
@@ -79,6 +76,8 @@ const availableServers = computed(() => mcpStore.runningServers)
 const hasRunningServers = computed(() =>
   availableServers.value.length > 0
 )
+// 助手可继承手动或自动模式。即使还没有运行中的服务，也应允许用户先关闭。
+const canOpen = computed(() => !props.disabled && (hasRunningServers.value || currentMode.value !== 'off'))
 
 // Total available tools from all running servers (for menu header)
 const totalAvailableTools = computed(() => mcpStore.toolCount)
@@ -114,7 +113,7 @@ function deselectAllServers() {
 }
 
 function toggleMenu() {
-  if (!props.disabled && hasRunningServers.value) {
+  if (canOpen.value) {
     showMenu.value = !showMenu.value
   }
 }
@@ -129,8 +128,8 @@ function toggleMenu() {
         auto: currentMode === 'auto',
         manual: currentMode === 'manual'
       }"
-      :disabled="disabled || !hasRunningServers"
-      :title="hasRunningServers
+      :disabled="!canOpen"
+      :title="hasRunningServers || currentMode !== 'off'
         ? `MCP: ${currentModeInfo.label}`
         : 'MCP 服务器未运行'"
       @click="toggleMenu"
@@ -152,6 +151,7 @@ function toggleMenu() {
           v-for="m in modes"
           :key="m.value"
           class="mode-option"
+          :disabled="m.value !== 'off' && !hasRunningServers"
           :class="{ active: currentMode === m.value }"
           @click="selectMode(m.value)"
         >
@@ -231,9 +231,16 @@ function toggleMenu() {
   position: relative;
 }
 
-.tool-btn:hover:not(:disabled) {
+/* 排除状态类：否则 hover 样式会盖住 active/auto/manual 高亮（点击后不即时变色） */
+.tool-btn:hover:not(:disabled):not(.active):not(.auto):not(.manual) {
   background: var(--bg-hover);
   color: var(--c-text);
+}
+
+.tool-btn.active:hover:not(:disabled),
+.tool-btn.auto:hover:not(:disabled),
+.tool-btn.manual:hover:not(:disabled) {
+  filter: brightness(1.15);
 }
 
 .tool-btn:disabled {
@@ -316,7 +323,12 @@ function toggleMenu() {
   text-align: left;
 }
 
-.mode-option:hover {
+.mode-option:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.mode-option:hover:not(:disabled) {
   background: var(--bg-hover, rgba(0,0,0,0.05));
 }
 

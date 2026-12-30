@@ -3,11 +3,14 @@
 This module provides API endpoints for managing LLM provider configurations
 stored in the database, enabling cross-browser/client sync.
 """
+import sqlite3
+
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from typing import Optional, Any
 
 from src.services.database import get_database
+from src.services.model_runtime import ModelLimits
 
 router = APIRouter(prefix="/api/llm-providers", tags=["llm-providers"])
 
@@ -39,6 +42,25 @@ class ProviderUpsertRequest(BaseModel):
     createdAt: Optional[str] = None
     updatedAt: Optional[str] = None
 
+    @field_validator("models")
+    @classmethod
+    def validate_models(cls, models):
+        for model in models:
+            ModelLimits.from_model(model)
+            endpoint = model.get("endpointType")
+            if endpoint and endpoint not in ("openai", "openai-response", "openai-responses",
+                                             "anthropic", "gemini", "ollama"):
+                raise ValueError("不支持的模型端点类型")
+            caps = model.get("capabilities")
+            if caps is None:
+                continue
+            if not isinstance(caps, dict) or any(
+                key in caps and not isinstance(caps[key], bool)
+                for key in ("functionCall", "vision", "reasoning", "embedding")
+            ):
+                raise ValueError("模型能力开关必须为布尔值")
+        return models
+
 
 class ActiveModelRequest(BaseModel):
     """Request model for setting active model."""
@@ -48,8 +70,18 @@ class ActiveModelRequest(BaseModel):
 
 class BulkSyncRequest(BaseModel):
     """Request model for bulk sync of providers."""
-    providers: list[dict[str, Any]]
+    providers: list[ProviderUpsertRequest]
+    removedIds: list[str] = []
     activeModel: Optional[ActiveModelRequest] = None
+
+
+def _save_changes(db, providers=(), removed=(), **options):
+    try:
+        db.sync_llm_providers(providers, removed, **options)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=500, detail="模型配置保存失败，已保留原配置") from exc
 
 
 # ==================== Routes ====================
@@ -107,9 +139,7 @@ async def set_active_model(request: ActiveModelRequest):
     if not provider:
         raise HTTPException(status_code=404, detail="Provider not found")
 
-    success = db.set_active_model(request.providerId, request.modelId)
-    if not success:
-        raise HTTPException(status_code=500, detail="Failed to set active model")
+    _save_changes(db, active=request.model_dump(), set_active=True)
 
     return {"success": True, "activeModel": {"providerId": request.providerId, "modelId": request.modelId}}
 
@@ -129,9 +159,7 @@ async def clear_active_model():
 async def upsert_provider(request: ProviderUpsertRequest):
     """Create or update an LLM provider."""
     db = get_database()
-    success = db.upsert_llm_provider(request.model_dump())
-    if not success:
-        raise HTTPException(status_code=500, detail="Failed to upsert provider")
+    _save_changes(db, [request.model_dump()])
 
     provider = db.get_llm_provider(request.id)
     return {"success": True, "provider": provider}
@@ -139,34 +167,12 @@ async def upsert_provider(request: ProviderUpsertRequest):
 
 @router.post("/sync")
 async def bulk_sync(request: BulkSyncRequest):
-    """Bulk sync providers from frontend.
-
-    This replaces all existing providers with the provided list.
-    Useful for initial sync from localStorage to database.
-    """
+    """Apply provider edits atomically. Omitted IDs are untouched unless listed in removedIds."""
     db = get_database()
+    _save_changes(db, [p.model_dump() for p in request.providers], request.removedIds,
+                  active=request.activeModel.model_dump() if request.activeModel else None,
+                  set_active="activeModel" in request.model_fields_set)
 
-    # Get existing provider IDs
-    existing_providers = db.get_llm_providers()
-    existing_ids = {p['id'] for p in existing_providers}
-
-    # Upsert all providers from request
-    new_ids = set()
-    for provider_data in request.providers:
-        if 'id' not in provider_data:
-            continue
-        new_ids.add(provider_data['id'])
-        db.upsert_llm_provider(provider_data)
-
-    # Delete providers not in the new list
-    for old_id in existing_ids - new_ids:
-        db.delete_llm_provider(old_id)
-
-    # Set active model if provided
-    if request.activeModel:
-        db.set_active_model(request.activeModel.providerId, request.activeModel.modelId)
-
-    # Return updated state
     providers = db.get_llm_providers()
     active_model = db.get_active_model()
 
@@ -198,9 +204,9 @@ async def update_provider(provider_id: str, request: ProviderUpsertRequest):
     if not existing:
         raise HTTPException(status_code=404, detail="Provider not found")
 
-    success = db.update_llm_provider(provider_id, request.model_dump())
-    if not success:
-        raise HTTPException(status_code=500, detail="Failed to update provider")
+    if request.id != provider_id:
+        raise HTTPException(status_code=422, detail="提供商标识不匹配")
+    _save_changes(db, [{**existing, **request.model_dump(exclude_unset=True)}])
 
     provider = db.get_llm_provider(provider_id)
     return {"success": True, "provider": provider}
@@ -215,13 +221,6 @@ async def delete_provider(provider_id: str):
     if not existing:
         raise HTTPException(status_code=404, detail="Provider not found")
 
-    # Check if it's the active model's provider
-    active_model = db.get_active_model()
-    if active_model and active_model.get('providerId') == provider_id:
-        db.clear_active_model()
-
-    success = db.delete_llm_provider(provider_id)
-    if not success:
-        raise HTTPException(status_code=500, detail="Failed to delete provider")
+    _save_changes(db, removed=[provider_id])
 
     return {"success": True}

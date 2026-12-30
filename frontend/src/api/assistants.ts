@@ -52,11 +52,6 @@ export async function getAssistants(): Promise<AssistantsListResponse> {
   return response.data
 }
 
-export async function getAssistant(id: string): Promise<AssistantResponse> {
-  const response = await api.get(`/assistants/${id}`)
-  return response.data
-}
-
 export async function createAssistant(data: AssistantCreateRequest): Promise<AssistantResponse> {
   const response = await api.post('/assistants', data)
   return response.data
@@ -89,11 +84,6 @@ export async function createTopic(assistantId: string, data?: TopicCreateRequest
   return response.data
 }
 
-export async function getTopic(topicId: string): Promise<TopicResponse> {
-  const response = await api.get(`/topics/${topicId}`)
-  return response.data
-}
-
 export async function updateTopic(topicId: string, data: TopicUpdateRequest): Promise<TopicResponse> {
   const response = await api.put(`/topics/${topicId}`, data)
   return response.data
@@ -111,17 +101,45 @@ export async function getTopicMessages(topicId: string, limit = 50, offset = 0):
   return response.data
 }
 
-export async function clearTopicMessages(topicId: string): Promise<SuccessResponse> {
-  const response = await api.delete(`/topics/${topicId}/messages`)
-  return response.data
-}
-
 export async function insertContextClear(topicId: string): Promise<SuccessResponse> {
   const response = await api.post(`/topics/${topicId}/context-clear`)
   return response.data
 }
 
+interface CompactResponse {
+  success: boolean
+  summary: string
+  message: TopicMessage
+}
+
+/** 压缩上下文：把当前有效历史总结为摘要并插入 __COMPACT__ 边界消息。
+ *  LLM 摘要生成较慢，放宽超时；非幂等请求禁止自动重试。 */
+export async function compactTopic(
+  topicId: string,
+  overrides?: { providerId?: string; modelId?: string },
+): Promise<CompactResponse> {
+  const response = await api.post(
+    `/topics/${topicId}/compact`,
+    {
+      provider_id: overrides?.providerId,
+      model_id: overrides?.modelId,
+    },
+    { timeout: 180000, _noRetry: true } as Record<string, unknown>,
+  )
+  return response.data
+}
+
 export async function deleteMessagesFrom(topicId: string, messageId: string): Promise<SuccessResponse> {
   const response = await api.delete(`/topics/${topicId}/messages/from/${messageId}`)
+  return response.data
+}
+
+/** 切换某条回复展示的版本（重新生成产生的多版本） */
+export async function setMessageVersion(
+  topicId: string,
+  messageId: string,
+  index: number,
+): Promise<{ success: boolean; message: TopicMessage }> {
+  const response = await api.put(`/topics/${topicId}/messages/${messageId}/version`, { index })
   return response.data
 }

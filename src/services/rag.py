@@ -376,7 +376,8 @@ class OpenAIEmbeddingService(EmbeddingService):
         import logging
         logger = logging.getLogger(__name__)
 
-        url = f"{self._base_url}/v1/embeddings"
+        api_root = self._base_url.removesuffix("/v1")
+        url = f"{api_root}/v1/embeddings"
         headers = {"Content-Type": "application/json"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"

@@ -11,9 +11,20 @@
 这个模块负责归一化用户输入的 URL 到正确格式。
 """
 
-import re
 from typing import Optional
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse
+
+
+def is_openai_host(api_host: str | None) -> bool:
+    """Use the default endpoint when no override is set. Ignore URL paths."""
+    if not api_host:
+        return True
+    host = api_host.strip()
+    try:
+        name = urlparse(host if "://" in host else f"https://{host}").hostname or ""
+    except ValueError:
+        return False
+    return name == "openai.com" or name.endswith(".openai.com")
 
 
 # Provider URL 配置
@@ -43,6 +54,16 @@ PROVIDER_URL_CONFIG = {
         "default_url": "https://open.bigmodel.cn/api/paas/v4",
         "requires_v1": False,  # 智谱使用 /v4
         "path_suffix": None,
+    },
+    "dashscope": {
+        "default_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
+    },
+    "qwen": {
+        "default_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "requires_v1": True,
+        "path_suffix": "/v1",
     },
     "yi": {
         "default_url": "https://api.lingyiwanwu.com/v1",
@@ -312,15 +333,6 @@ def get_default_url(provider_type: str) -> Optional[str]:
     return None
 
 
-def get_provider_config(provider_type: str) -> dict:
-    """获取 Provider 的 URL 配置"""
-    return PROVIDER_URL_CONFIG.get(provider_type.lower(), {
-        "default_url": None,
-        "requires_v1": True,
-        "path_suffix": "/v1",
-    })
-
-
 # 常用 Provider 检测函数
 def is_openai_compatible(provider_type: str) -> bool:
     """检查是否是 OpenAI 兼容的 Provider"""
@@ -345,54 +357,9 @@ def is_google_provider(provider_type: str) -> bool:
     return provider_type.lower() in {"gemini", "google"}
 
 
-def is_azure_provider(provider_type: str) -> bool:
-    """检查是否是 Azure Provider"""
-    return provider_type.lower() in {"azure", "azure-openai"}
-
-
-# Azure URL 特殊处理
-def format_azure_url(
-    resource_name: str,
-    deployment_id: str,
-    api_version: str = "2024-02-15-preview"
-) -> str:
-    """格式化 Azure OpenAI URL
-
-    Azure OpenAI URL 格式：
-    https://{resource-name}.openai.azure.com/openai/deployments/{deployment-id}
-
-    Args:
-        resource_name: Azure 资源名称
-        deployment_id: 部署 ID
-        api_version: API 版本
-
-    Returns:
-        格式化的 Azure URL
-    """
-    base = f"https://{resource_name}.openai.azure.com"
-    return f"{base}/openai/deployments/{deployment_id}"
-
-
-def parse_azure_url(url: str) -> dict:
-    """解析 Azure OpenAI URL
-
-    Returns:
-        包含 resource_name, deployment_id 的字典
-    """
-    pattern = r"https://([^.]+)\.openai\.azure\.com/openai/deployments/([^/]+)"
-    match = re.match(pattern, url)
-    if match:
-        return {
-            "resource_name": match.group(1),
-            "deployment_id": match.group(2),
-        }
-    return {}
-
-
 __all__ = [
     "format_provider_url",
     "get_default_url",
-    "get_provider_config",
     "normalize_url",
     "ensure_v1_suffix",
     "remove_v1_suffix",
@@ -400,8 +367,5 @@ __all__ = [
     "is_openai_compatible",
     "is_anthropic_provider",
     "is_google_provider",
-    "is_azure_provider",
-    "format_azure_url",
-    "parse_azure_url",
     "PROVIDER_URL_CONFIG",
 ]

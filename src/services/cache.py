@@ -278,11 +278,3 @@ class CrawlerCache:
 
 # 全局缓存实例
 _cache: CrawlerCache | None = None
-
-
-def get_crawler_cache() -> CrawlerCache:
-    """获取全局缓存实例"""
-    global _cache
-    if _cache is None:
-        _cache = CrawlerCache()
-    return _cache

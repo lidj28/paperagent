@@ -45,7 +45,10 @@ api.interceptors.response.use(
 
     config._retryCount = config._retryCount || 0
 
-    if (!config._noRetry && isRetryable(error) && config._retryCount < MAX_RETRIES) {
+    // Only retry reads. An earlier save or paid task may already have been
+    // applied, and replaying stale settings can undo a more recent edit.
+    const readOnly = ['get', 'head', 'options'].includes(config.method?.toLowerCase() || 'get')
+    if (readOnly && !config._noRetry && isRetryable(error) && config._retryCount < MAX_RETRIES) {
       config._retryCount++
       const delay = RETRY_DELAY_BASE * Math.pow(2, config._retryCount - 1)
       console.warn(`[API] Retry ${config._retryCount}/${MAX_RETRIES} after ${delay}ms: ${config.url}`)

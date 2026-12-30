@@ -13,7 +13,6 @@ v2.0增强:
 - 术语表与可复现清单
 - 集成RAG知识库检索相关论文
 - 集成记忆系统学习历史经验
-- 进度追踪和回调
 """
 import json
 import re
@@ -21,7 +20,7 @@ import uuid
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional, Callable
+from typing import Any, Optional
 
 from src.agents.base import Agent, AgentConfig, AgentRole
 from src.models.message import Task
@@ -45,9 +44,6 @@ from src.prompts.lecture_prompts import (
 )
 
 logger = logging.getLogger(__name__)
-
-# 进度回调类型
-ProgressCallback = Callable[[int, str, Optional[str]], None]
 
 
 LECTURE_SYSTEM_PROMPT = """你是一位资深的论文精讲专家，擅长将复杂的学术论文转化为易于理解的深度讲解。
@@ -84,7 +80,6 @@ class LectureAgent(Agent):
     - 术语表与可复现清单
     - 集成RAG知识库检索相关论文
     - 集成记忆系统学习历史精讲经验
-    - 支持进度回调，实时推送生成状态
     """
 
     # Quick模式章节模板（摘要 + 贡献点 + 关键图表）
@@ -113,7 +108,6 @@ class LectureAgent(Agent):
             config=config,
         )
         self.llm = get_llm_service()
-        self._progress_callback: Optional[ProgressCallback] = None
 
     @property
     def system_prompt(self) -> str:
@@ -131,14 +125,6 @@ class LectureAgent(Agent):
             return await self._answer_question(task)
 
         return {"error": f"Unknown action: {action}"}
-
-    def _emit_progress(self, progress: int, message: str, section: Optional[str] = None):
-        """发送进度更新"""
-        if self._progress_callback:
-            try:
-                self._progress_callback(progress, message, section)
-            except Exception as e:
-                logger.warning(f"Progress callback failed: {e}")
 
     async def _get_rag_context(self, title: str, abstract: str) -> str:
         """从RAG知识库获取相关论文上下文"""
@@ -206,7 +192,6 @@ class LectureAgent(Agent):
         document_elements: Optional[list[dict]] = None,
         mode: LectureMode = LectureMode.QUICK,
         math_detail_enabled: bool = False,
-        progress_callback: Optional[ProgressCallback] = None,
     ) -> LectureReport:
         """生成完整的论文精讲报告
 
@@ -219,12 +204,10 @@ class LectureAgent(Agent):
             document_elements: 文档元素列表（用于生成citations）
             mode: 精读模式 (quick/deep)
             math_detail_enabled: 数学推导详细模式
-            progress_callback: 进度回调函数 (progress, message, section)
 
         Returns:
             LectureReport: 完整的精讲报告
         """
-        self._progress_callback = progress_callback
         lecture_id = f"lecture_{uuid.uuid4().hex[:8]}"
         start_time = datetime.now()
 
@@ -235,7 +218,6 @@ class LectureAgent(Agent):
         )
 
         logger.info(f"Starting {mode.value} lecture generation for paper: {paper_id}")
-        self._emit_progress(0, f"开始生成{mode.value}精讲", None)
 
         # 创建初始报告
         report = LectureReport(
@@ -248,8 +230,7 @@ class LectureAgent(Agent):
             status="generating",
         )
 
-        # Step 1: 分析论文 (5%)
-        self._emit_progress(5, "分析论文内容", None)
+        # Step 1: 分析论文
         analysis = await self._analyze_paper_for_lecture(title, abstract, pdf_content)
 
         report.difficulty_level = analysis.get("difficulty", "intermediate")
@@ -257,17 +238,14 @@ class LectureAgent(Agent):
         report.estimated_reading_time = analysis.get("reading_time", 30)
         paper_type = analysis.get("paper_type", "method")
 
-        # Step 2: 生成概览 (10%)
-        self._emit_progress(10, "生成论文概览", None)
+        # Step 2: 生成概览
         overview = await self._generate_overview(title, abstract, pdf_content, analysis)
         report.overview = overview
 
-        # Step 3: 获取RAG上下文 (15%)
-        self._emit_progress(15, "检索相关论文", None)
+        # Step 3: 获取RAG上下文
         rag_context = await self._get_rag_context(title, abstract)
 
-        # Step 4: 获取记忆上下文 (20%)
-        self._emit_progress(20, "加载历史经验", None)
+        # Step 4: 获取记忆上下文
         memory_context, best_practices = await self._get_memory_context(title, paper_type)
 
         # 合并增强上下文
@@ -277,15 +255,10 @@ class LectureAgent(Agent):
         if memory_context:
             enhanced_context += f"\n{memory_context}"
 
-        # Step 5: 逐章节生成精讲内容 (25% - 80%)
+        # Step 5: 逐章节生成精讲内容
         sections = []
-        total_sections = len(section_templates)
 
         for i, (section_id, section_title, section_desc) in enumerate(section_templates):
-            # 计算进度: 25% + (i/total) * 55%
-            progress = 25 + int((i / total_sections) * 55)
-            self._emit_progress(progress, f"生成章节: {section_title}", section_title)
-
             section = await self._generate_single_section(
                 section_id=section_id,
                 section_title=section_title,
@@ -304,25 +277,21 @@ class LectureAgent(Agent):
 
         report.sections = sections
 
-        # Step 6: 提取关键图表 (85%)
-        self._emit_progress(85, "提取关键图表", None)
+        # Step 6: 提取关键图表
         if document_elements:
             key_tables, key_figures = self._extract_key_elements(document_elements, sections)
             report.key_tables = key_tables
             report.key_figures = key_figures
 
-        # Step 7: 生成术语表 (88%)
-        self._emit_progress(88, "生成术语表", None)
+        # Step 7: 生成术语表
         glossary = await self._generate_glossary(title, sections, document_elements)
         report.glossary = glossary
 
-        # Step 8: 生成可复现清单 (91%)
-        self._emit_progress(91, "生成可复现清单", None)
+        # Step 8: 生成可复现清单
         repro_checklist = await self._generate_repro_checklist(title, sections, pdf_content)
         report.repro_checklist = repro_checklist
 
-        # Step 9: 生成总结 (95%)
-        self._emit_progress(95, "生成总结", None)
+        # Step 9: 生成总结
         report.summary = await self._generate_summary(title, sections)
         report.status = "completed"
         report.created_at = datetime.now()
@@ -330,7 +299,6 @@ class LectureAgent(Agent):
         # Step 10: 记录到记忆系统学习
         await self._record_to_memory(paper_id, title, paper_type, sections, start_time)
 
-        self._emit_progress(100, "精讲生成完成", None)
         logger.info(f"Lecture generation completed: {lecture_id}")
 
         return report

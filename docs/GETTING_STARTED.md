@@ -2,14 +2,26 @@
 
 [Back to PaperAgent](../README.md)
 
-PaperAgent runs on your computer and opens in a browser. You can start with a PDF you already have. The interface currently uses both English and Chinese labels. The links below open the relevant screens once PaperAgent is running.
+PaperAgent runs on your computer. You can start with a PDF you already have. The interface currently uses both English and Chinese labels.
 
-## Run PaperAgent locally
+## Install on Windows x64
+
+Download `PaperAgent-Setup-1.0.0-x64.exe` from the [v1.0.0 release](https://github.com/lidj28/paperagent/releases/tag/v1.0.0). The installer includes the desktop app, Python runtimes and a local embedding model. You can compare the output of the following command with `SHA256SUMS.txt` on the release page.
+
+```powershell
+Get-FileHash .\PaperAgent-Setup-1.0.0-x64.exe -Algorithm SHA256
+```
+
+Run the installer and start **PaperAgent** from the Start menu. The desktop app chooses a local port automatically. Use its sidebar to open the library, PDF reader and settings. The localhost links below are for the source installation on port 8200.
+
+The installed app uses `%APPDATA%\PaperAgent\data` by default. The source installation uses a separate `data/` folder in the project. Close the app before backing up the folder. It can contain provider credentials in plain text. Keep backups private.
+
+## Run from source
 
 You’ll need Git, Python 3.11 or newer, Node.js, and npm. Python 3.12 and Node.js 22 are a good starting point.
 
 ```sh
-git clone https://github.com/lidj28/paperagent.git
+git clone --branch v1.0.0 --single-branch https://github.com/lidj28/paperagent.git
 cd paperagent
 ```
 
@@ -47,7 +59,7 @@ To use AI features, add your model provider in [Settings](http://127.0.0.1:8200/
 
 In the reader, select text or a figure and include it in your question. Naming the method and what it measures gives PaperAgent a better clue about your interest. For the example on the [homepage](../README.md), try asking *“Does probing hidden states show the model uses syntax at layer 8?”*
 
-You can also open [analysis settings](http://127.0.0.1:8200/papers?tab=profiles) to choose how papers are reviewed. Try one paper before selecting a batch in the library. Model calls may incur charges.
+Open a paper and start a deep read to choose a saved profile or adjust the budget and tools for that run. Try one paper before selecting a batch in the library. Model calls may incur charges.
 
 ## Find related work
 

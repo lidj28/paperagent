@@ -33,7 +33,6 @@ const processingCount = computed(() => knowledgeStore.activeJobs.length)
 // Select a knowledge base
 function selectBase(baseId: string) {
   selectedBaseId.value = baseId
-  knowledgeStore.setActiveBase(baseId)
 }
 
 // Create new knowledge base
@@ -82,7 +81,6 @@ onMounted(() => {
 watch(knowledgeBases, (bases) => {
   if (bases.length > 0 && !selectedBaseId.value) {
     selectedBaseId.value = bases[0].id
-    knowledgeStore.setActiveBase(bases[0].id)
   }
 }, { immediate: true })
 </script>

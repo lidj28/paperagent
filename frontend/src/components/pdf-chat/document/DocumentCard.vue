@@ -17,6 +17,8 @@ defineProps<{
   isDeleting?: boolean
   renameValue?: string
   tags?: string[]
+  /** 所属文件夹名（时间视图下显示归属 chip） */
+  folderName?: string
 }>()
 
 const emit = defineEmits<{
@@ -27,6 +29,8 @@ const emit = defineEmits<{
   'update:renameValue': [value: string]
   finishRename: []
   cancelRename: []
+  dragstart: [event: DragEvent]
+  dragend: []
 }>()
 
 function formatDate(dateStr: string): string {
@@ -54,15 +58,23 @@ function handleDelete(e: MouseEvent) {
   e.stopPropagation()
   emit('delete')
 }
+
+function handleDragStart(e: DragEvent) {
+  // 重命名中不拖，否则输入框选词会被拖拽劫持
+  emit('dragstart', e)
+}
 </script>
 
 <template>
   <div
     class="document-card"
     :class="{ active: isActive, pinned: isPinned, archived: isArchived, deleting: isDeleting }"
+    :draggable="!isRenaming"
     @click="emit('click')"
     @dblclick.stop="emit('dblclick')"
     @contextmenu="emit('contextmenu', $event)"
+    @dragstart="handleDragStart"
+    @dragend="emit('dragend')"
   >
     <!-- PDF 图标 -->
     <div class="card-icon">
@@ -103,10 +115,14 @@ function handleDelete(e: MouseEvent) {
         </span>
       </div>
 
-      <!-- 标签 -->
-      <div v-if="tags && tags.length > 0" class="card-tags">
-        <span v-for="tag in tags.slice(0, 3)" :key="tag" class="tag-chip">{{ tag }}</span>
-        <span v-if="tags.length > 3" class="tag-more">+{{ tags.length - 3 }}</span>
+      <!-- 标签 / 所属文件夹 -->
+      <div v-if="folderName || (tags && tags.length > 0)" class="card-tags">
+        <span v-if="folderName" class="folder-chip" :title="`所属文件夹：${folderName}`">
+          <span class="material-symbols-outlined">folder</span>
+          {{ folderName }}
+        </span>
+        <span v-for="tag in (tags || []).slice(0, 3)" :key="tag" class="tag-chip">{{ tag }}</span>
+        <span v-if="tags && tags.length > 3" class="tag-more">+{{ tags.length - 3 }}</span>
       </div>
     </div>
 
@@ -291,6 +307,26 @@ function handleDelete(e: MouseEvent) {
   padding: 2px 6px;
   font-size: 0.65rem;
   color: var(--c-text-muted, #6b7280);
+}
+
+/* 所属文件夹 */
+.folder-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 10px;
+  font-size: 0.65rem;
+  color: var(--c-text-muted, #6b7280);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-chip .material-symbols-outlined {
+  font-size: 11px;
 }
 
 /* 归档状态 */

@@ -381,66 +381,6 @@ class LLMAuditService:
                 "avg_duration_ms": 0,
             }
 
-    def get_recent_calls(self, limit: int = 20) -> list[dict]:
-        """获取最近的调用记录"""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT * FROM llm_calls
-                ORDER BY started_at DESC
-                LIMIT ?
-            """, (limit,))
-
-            calls = []
-            for row in cursor.fetchall():
-                d = dict(row)
-                if d.get("input_element_ids"):
-                    d["input_element_ids"] = json.loads(d["input_element_ids"])
-                if d.get("tool_calls"):
-                    d["tool_calls"] = json.loads(d["tool_calls"])
-                d["success"] = bool(d.get("success"))
-                calls.append(d)
-
-            return calls
-
-    def export_diagnostic_bundle(self, output_path: Path) -> dict[str, Any]:
-        """导出诊断包（脱敏）"""
-        stats = self.get_stats(days=self.RETENTION_DAYS)
-        recent_calls = self.get_recent_calls(limit=50)
-
-        # 脱敏处理
-        sanitized_calls = []
-        for call in recent_calls:
-            sanitized_calls.append({
-                "request_id": call["request_id"],
-                "provider": call["provider"],
-                "model": call["model"],
-                "tier": call["tier"],
-                "capability": call["capability"],
-                "started_at": call["started_at"],
-                "duration_ms": call["duration_ms"],
-                "prompt_tokens": call["prompt_tokens"],
-                "output_tokens": call["output_tokens"],
-                "image_count": call["image_count"],
-                "tool_call_count": call.get("tool_call_count", 0),
-                "success": call["success"],
-                "error": call.get("error"),
-                # 不包含实际内容，只包含 element_id 数量
-                "input_element_count": len(call.get("input_element_ids", [])),
-            })
-
-        bundle = {
-            "generated_at": datetime.now().isoformat(),
-            "retention_days": self.RETENTION_DAYS,
-            "stats": stats,
-            "recent_calls": sanitized_calls,
-        }
-
-        output_path.write_text(json.dumps(bundle, indent=2, ensure_ascii=False))
-        return bundle
-
-
 # =============================================================================
 # 全局实例
 # =============================================================================

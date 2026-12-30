@@ -27,11 +27,6 @@ export async function getPromptTemplates(category?: string): Promise<TemplatesLi
   return response.data
 }
 
-export async function searchPromptTemplates(q: string): Promise<TemplatesListResponse> {
-  const response = await api.get('/prompt-templates/search', { params: { q } })
-  return response.data
-}
-
 export async function createPromptTemplate(data: PromptTemplateCreateRequest): Promise<TemplateResponse> {
   const response = await api.post('/prompt-templates', data)
   return response.data

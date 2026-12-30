@@ -5,50 +5,59 @@
 import asyncio
 import json
 import logging
-import uuid
-from typing import Optional
+from pathlib import Path
+from datetime import date
+from typing import Literal, Optional
 
-logger = logging.getLogger(__name__)
-
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Query
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.services.paper_service import get_paper_service
-from src.services.database import get_database
+from src.services.database import PaperScope, get_database
+from src.services.analysis.archives import dimension_scores
+from src.services.discovery import Category, CollectionPlan, Phrase, collect_source
+from src.services.paper_jobs import JobConflictError, JobRequest
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/subscriptions", tags=["subscriptions"])
 
 
 # ==================== Request Models ====================
 
+CrawlFrequency = Literal["manual", "hourly", "twice_daily", "daily", "weekly"]
+
+
 class CreateSubscriptionRequest(BaseModel):
-    name: str
+    model_config = ConfigDict(populate_by_name=True)
+    name: Phrase
     description: str = ""
-    keywords: list[str] = Field(default_factory=list)
-    sources: list[str] = Field(default_factory=list)
-    arxiv_categories: list[str] = Field(default_factory=list)
-    crawl_frequency: str = "daily"
-    max_results_per_source: int = 20
+    keywords: list[Phrase] = Field(default_factory=list, max_length=10)
+    exclude: list[Phrase] = Field(default_factory=list, max_length=10)
+    pdf_only: bool = Field(False, alias="pdfOnly")
+    sources: list[Phrase] = Field(default_factory=lambda: ["arxiv"], min_length=1, max_length=10)
+    arxiv_categories: list[Category] = Field(default_factory=list, alias="arxivCategories", max_length=30)
+    crawl_frequency: CrawlFrequency = Field("daily", alias="crawlFrequency")
+    max_results_per_source: int = Field(20, ge=1, le=100, alias="maxResultsPerSource")
     enabled: bool = True
 
 
 class UpdateSubscriptionRequest(BaseModel):
-    name: Optional[str] = None
+    model_config = ConfigDict(populate_by_name=True)
+    name: Optional[Phrase] = None
     description: Optional[str] = None
-    keywords: Optional[list[str]] = None
-    sources: Optional[list[str]] = None
-    arxiv_categories: Optional[list[str]] = None
-    crawl_frequency: Optional[str] = None
-    max_results_per_source: Optional[int] = None
+    keywords: Optional[list[Phrase]] = Field(None, max_length=10)
+    exclude: Optional[list[Phrase]] = Field(None, max_length=10)
+    pdf_only: Optional[bool] = Field(None, alias="pdfOnly")
+    sources: Optional[list[Phrase]] = Field(None, min_length=1, max_length=10)
+    arxiv_categories: Optional[list[Category]] = Field(None, alias="arxivCategories", max_length=30)
+    crawl_frequency: Optional[CrawlFrequency] = Field(None, alias="crawlFrequency")
+    max_results_per_source: Optional[int] = Field(None, ge=1, le=100, alias="maxResultsPerSource")
     enabled: Optional[bool] = None
 
 
-class ManualCrawlRequest(BaseModel):
-    sources: list[str] = Field(default_factory=lambda: ["arxiv"])
-    maxResults: int = 20
-    auto_analyze: bool = False
-    profile_id: Optional[str] = None
+class ManualCrawlRequest(CollectionPlan):
+    auto_triage: bool = False
 
 
 # ==================== Routes ====================
@@ -60,6 +69,8 @@ def _sub_to_camel(sub: dict) -> dict:
         "name": sub.get("name", ""),
         "description": sub.get("description", ""),
         "keywords": sub.get("keywords", []),
+        "exclude": sub.get("exclude", []),
+        "pdfOnly": sub.get("pdf_only", False),
         "sources": sub.get("sources", []),
         "arxivCategories": sub.get("arxiv_categories", []),
         "crawlFrequency": sub.get("crawl_frequency", "daily"),
@@ -140,7 +151,7 @@ async def crawl_subscription(sub_id: str):
 
     result = await service.crawl_subscription(sub_id)
     return {
-        "success": True,
+        "success": bool(result.sources_used or result.papers_stored),
         "result": result.model_dump(),
     }
 
@@ -150,15 +161,58 @@ async def crawl_subscription(sub_id: str):
 papers_router = APIRouter(prefix="/api", tags=["papers"])
 
 
+def _job_action(method, *args):
+    try:
+        return method(*args)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=exc.args[0]) from exc
+    except JobConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@papers_router.get("/discovery/jobs")
+async def discovery_jobs(limit: int = Query(12, ge=1, le=50)):
+    return {"jobs": get_paper_service().jobs.recent(limit)}
+
+
+@papers_router.post("/discovery/jobs", status_code=202)
+async def create_discovery_job(req: JobRequest):
+    return _job_action(get_paper_service().jobs.start, req)
+
+
+@papers_router.get("/discovery/jobs/{job_id}")
+async def discovery_job(job_id: str):
+    return _job_action(get_paper_service().jobs.get, job_id)
+
+
+@papers_router.post("/discovery/jobs/{job_id}/stop")
+async def stop_discovery_job(job_id: str):
+    return _job_action(get_paper_service().jobs.stop, job_id)
+
+
+@papers_router.post("/discovery/jobs/{job_id}/retry", status_code=202)
+async def retry_discovery_job(job_id: str, part: Literal["sources", "items"] | None = None):
+    return _job_action(get_paper_service().jobs.retry, job_id, part)
+
+
 @papers_router.get("/papers")
 async def list_papers(
-    limit: int = 20,
-    offset: int = 0,
+    limit: int = Query(20, ge=1),
+    offset: int = Query(0, ge=0),
     filter: str = "all",
     sort: str = "date",
     source: Optional[str] = None,
     search: Optional[str] = None,
-    reading_status: str = "",
+    topic: str | None = None,
+    reading_status: str | None = None,
+    triage: Literal["pending", "worth", "skip"] | None = None,
+    published_from: date | None = None,
+    published_to: date | None = None,
+    has_pdf: bool = False,
+    job_id: str | None = None,
+    subscription_id: str | None = None,
 ):
     """获取论文列表
 
@@ -167,10 +221,8 @@ async def list_papers(
     - 复合格式: "score_gte:7,analyzed:true" (逗号分隔)
 
     sort: "newest" | "score_desc" | "score_asc" | "citations"
-    search: 搜索标题和作者（模糊匹配）
+    search: 按字面搜索标题、作者和摘要
     """
-    if reading_status and reading_status not in VALID_READING_STATUSES:
-        raise HTTPException(status_code=422, detail="Invalid reading status")
     service = get_paper_service()
 
     # 解析复合 filter 格式
@@ -197,47 +249,31 @@ async def list_papers(
     if sort == "newest":
         sort_key = "date"
 
-    papers, total = service.get_papers(
+    if reading_status and reading_status not in VALID_READING_STATUSES:
+        raise HTTPException(status_code=400, detail="无效的阅读状态")
+    if published_from and published_to and published_from > published_to:
+        raise HTTPException(status_code=422, detail="起始日期不能晚于结束日期")
+    papers, total = await asyncio.to_thread(
+        service.get_papers,
         limit=limit, offset=offset, filter_type=filter_type,
-        sort=sort_key, search=search or "", reading_status=reading_status,
+        sort=sort_key, search=search or "", source=source, min_score=min_score,
+        topic=topic, reading_status=reading_status,
+        scope=PaperScope(triage, published_from, published_to, has_pdf, job_id, subscription_id),
     )
 
-    # 应用分数过滤（后置过滤）
-    if min_score > 0:
-        papers = [p for p in papers if (p.get("score") or 0) >= min_score]
-
-    # 源过滤
-    if source and source != "all":
-        papers = [p for p in papers if p.get("source") == source]
+    # 快筛结论一次批量取：卡片上「值不值得深读」那枚 chip 读的是这个，
+    # 逐篇查会把列表接口打成 N+1
+    triage_map = await asyncio.to_thread(
+        service.db.get_paper_triage_batch, [p["id"] for p in papers]
+    ) if papers else {}
 
     # Extract dimension scores from analysis, then strip heavy fields
     for p in papers:
+        p["triage"] = triage_map.get(p["id"])
         analysis = p.get("analysis")
-        if analysis and isinstance(analysis, dict):
-            dim_scores = {}
-            # New pipeline: evaluation.aggregated_scores.{dim}.final_score
-            agg = analysis.get("evaluation", {})
-            if isinstance(agg, dict):
-                agg_scores = agg.get("aggregated_scores", {})
-                if isinstance(agg_scores, dict):
-                    for dim in ("innovation", "rigor", "clarity", "impact", "practicality"):
-                        s = agg_scores.get(dim)
-                        if isinstance(s, dict) and "final_score" in s:
-                            dim_scores[dim] = s["final_score"]
-            # Fallback: old flat format — evaluation.innovation_score etc.
-            if not dim_scores:
-                eval_data = analysis.get("evaluation", {})
-                if isinstance(eval_data, dict):
-                    for dim in ("innovation", "rigor", "clarity", "impact", "practicality"):
-                        val = eval_data.get(f"{dim}_score")
-                        if val is not None:
-                            try:
-                                dim_scores[dim] = float(val)
-                            except (ValueError, TypeError):
-                                pass
-            p["dimension_scores"] = dim_scores if dim_scores else None
-        else:
-            p["dimension_scores"] = None
+        p["dimension_scores"] = dimension_scores(analysis) or None
+        evidence = analysis.get("substance") if isinstance(analysis, dict) else None
+        p["evidence_short"] = isinstance(evidence, dict) and evidence.get("sufficient") is False
         # Strip heavy fields to reduce payload (~80KB → ~5KB per paper)
         p.pop("analysis", None)
         p.pop("full_text", None)
@@ -260,6 +296,9 @@ async def get_paper(paper_id: str):
     paper = service.get_paper(paper_id)
     if not paper:
         raise HTTPException(status_code=404, detail="Paper not found")
+    paper.pop("full_text", None)
+    paper["dimension_scores"] = dimension_scores(paper.get("analysis")) or None
+    paper["triage"] = service.db.get_paper_triage(paper_id)
     return paper
 
 
@@ -267,7 +306,7 @@ async def get_paper(paper_id: str):
 async def get_stats():
     """获取统计数据"""
     service = get_paper_service()
-    stats = service.get_stats()
+    stats = await asyncio.to_thread(service.get_stats)
     # 补充前端需要的字段（兼容两种命名）
     stats.setdefault('total_papers', stats.get('total_papers', 0))
     stats.setdefault('analyzed_papers', stats.get('analyzed_papers', 0))
@@ -309,80 +348,16 @@ async def get_recent_activity(limit: int = 10):
     return {"activities": activities}
 
 
-@papers_router.post("/paper/{paper_id}/analyze")
-async def analyze_paper(paper_id: str):
-    """触发单篇论文分析 — 重定向到新管道"""
-    from src.services.pipeline import get_pipeline
-    from src.utils.converters import paper_from_db as _paper_from_db
-
-    service = get_paper_service()
-    paper_row = service.get_paper(paper_id)
-    if not paper_row:
-        raise HTTPException(status_code=404, detail="Paper not found")
-
-    pipeline = get_pipeline(db=service.db)
-    paper = _paper_from_db(paper_row)
-    pdf_content = (paper_row.get("full_text") or "").strip() or None
-    pdf_path = paper_row.get("pdf_local_path") or None
-    if not pdf_content and not pdf_path:
-        raise HTTPException(status_code=409, detail="Full text required. Download PDF before analysis.")
-
-    result = await pipeline.execute(paper=paper, pdf_content=pdf_content, pdf_path=pdf_path)
-    if result.success:
-        eval_data = result.value
-        return {
-            "status": "completed",
-            "paper_id": paper_id,
-            "score": eval_data.final_score,
-            "recommendation": eval_data.recommendation.value,
-        }
-    else:
-        return {"status": "failed", "paper_id": paper_id, "error": str(result.error)}
-
-
-@papers_router.post("/analyze/batch")
-async def analyze_batch(limit: int = 10):
-    """批量分析未分析的论文 — 重定向到新管道"""
-    from src.services.pipeline import get_pipeline
-    from src.utils.converters import paper_from_db as _paper_from_db
-
-    service = get_paper_service()
-    papers = service.db.get_papers(limit=limit, filter_type="all", only_unanalyzed=True)
-
-    if not papers:
-        return {"total": 0, "success": 0, "failed": 0}
-
-    pipeline = get_pipeline(db=service.db)
-    paper_objs = [_paper_from_db(p) for p in papers]
-
-    pdf_contents: dict[str, str] = {}
-    pdf_paths: dict[str, str] = {}
-    for p in papers:
-        full_text = (p.get("full_text") or "").strip()
-        if full_text:
-            pdf_contents[p["id"]] = full_text
-        pdf_path = p.get("pdf_local_path") or None
-        if pdf_path:
-            pdf_paths[p["id"]] = pdf_path
-
-    results = await pipeline.execute_batch(
-        papers=paper_objs,
-        pdf_contents=pdf_contents,
-        pdf_paths=pdf_paths,
-    )
-
-    success = sum(1 for r in results if r.success)
-    return {"total": len(papers), "success": success, "failed": len(papers) - success}
-
-
 @papers_router.get("/sources")
 async def get_sources():
     """获取可用数据源列表"""
     service = get_paper_service()
     sources = service.get_available_sources()
+    available = {s["name"] for s in sources if s["isAvailable"]}
     return {
         "sources": sources,
-        "defaultSources": ["arxiv", "semantic_scholar", "huggingface"],
+        "defaultSources": [s for s in ("arxiv", "semantic_scholar", "huggingface") if s in available],
+        "autoTriage": service.db.general_settings().get("auto_analyze", False),
     }
 
 
@@ -397,6 +372,8 @@ async def get_sources_health():
         else:
             h = adapter.get_stats()
             h['is_available'] = getattr(adapter, 'is_available', True)
+        if not service.source_enabled(name):
+            h = {**h, "is_available": False}
         health.append(h)
     return {"sources": health}
 
@@ -405,11 +382,14 @@ async def get_sources_health():
 async def manual_crawl(req: ManualCrawlRequest):
     """手动触发爬取 — SSE 流式返回每个源的进度，可选自动分析"""
     service = get_paper_service()
+    if req.sources and not any(source in service._adapters for source in req.sources):
+        raise HTTPException(status_code=400, detail="没有可用的采集来源")
 
     async def event_stream():
         import time
         start = time.time()
-        sources = req.sources or list(service._adapters.keys())[:3]
+        sources = req.sources
+        total_filtered = 0
         total_fetched = 0
         total_stored = 0
         total_dup = 0
@@ -420,73 +400,33 @@ async def manual_crawl(req: ManualCrawlRequest):
             # 发送"正在爬取"事件
             yield f"data: {json.dumps({'type': 'progress', 'source': source_name, 'index': i, 'total_sources': len(sources)})}\n\n"
 
-            adapter = service._adapters.get(source_name)
-            if not adapter:
-                errors.append(f"Adapter not found: {source_name}")
-                yield f"data: {json.dumps({'type': 'source_done', 'source': source_name, 'fetched': 0, 'stored': 0, 'duplicated': 0, 'error': f'Adapter not found: {source_name}'})}\n\n"
-                continue
-
-            try:
-                papers = await adapter.fetch_latest(max_results=req.maxResults)
-                stored, dup, stored_ids = service._store_papers(papers)
-                total_fetched += len(papers)
-                total_stored += stored
-                total_dup += dup
-                all_stored_ids.extend(stored_ids)
-
-                download_stats = {"downloaded": 0, "skipped": 0, "failed": 0, "errors": []}
-                if stored_ids:
-                    download_stats = await service.download_pdfs_for_papers(stored_ids)
-                    if download_stats.get("failed"):
-                        errors.extend(download_stats.get("errors", [])[:5])
-
-                yield f"data: {json.dumps({'type': 'source_done', 'source': source_name, 'fetched': len(papers), 'stored': stored, 'duplicated': dup, 'pdf_downloaded': download_stats.get('downloaded', 0), 'pdf_failed': download_stats.get('failed', 0)})}\n\n"
-            except Exception as e:
-                errors.append(f"{source_name}: {e}")
-                yield f"data: {json.dumps({'type': 'source_done', 'source': source_name, 'fetched': 0, 'stored': 0, 'duplicated': 0, 'error': str(e)})}\n\n"
+            result = await collect_source(service, source_name, req)
+            total_fetched += result["fetched"]
+            total_stored += result["stored"]
+            total_dup += result["duplicated"]
+            total_filtered += result["filtered"]
+            all_stored_ids.extend(result["paper_ids"])
+            if result["error"]:
+                errors.append(f"{source_name} · {result['error']}")
+            yield f"data: {json.dumps(dict(type='source_done', pdf_downloaded=0, pdf_failed=0, **result))}\n\n"
 
         duration = round(time.time() - start, 2)
-        yield f"data: {json.dumps({'type': 'done', 'papers_fetched': total_fetched, 'papers_stored': total_stored, 'papers_duplicated': total_dup, 'errors': errors, 'duration_seconds': duration})}\n\n"
+        yield f"data: {json.dumps({'type': 'done', 'papers_fetched': total_fetched, 'papers_stored': total_stored, 'papers_duplicated': total_dup, 'papers_filtered': total_filtered, 'paper_ids': all_stored_ids, 'errors': errors, 'duration_seconds': duration})}\n\n"
 
-        # ---- 自动分析 ----
-        if req.auto_analyze and all_stored_ids:
-            from src.services.pipeline import get_pipeline
-            from src.utils.converters import paper_from_db as _paper_from_db
+        # ---- 采集后快筛 ----
+        # 旧行为是把每篇都送进五 agent 深度管线，几十篇要跑几十分钟且结论没有证据锚点。
+        # 现在只快筛：一篇一次便宜调用，标出「值不值得深读」，深读交给用户点。
+        if req.auto_triage and all_stored_ids:
+            from src.services.analysis.triage import get_triage_service
 
-            pipeline = get_pipeline(db=service.db)
-
-            yield f"data: {json.dumps({'type': 'analyze_started', 'total': len(all_stored_ids)})}\n\n"
-
-            completed = 0
-            failed = 0
-            for idx, pid in enumerate(all_stored_ids):
-                yield f"data: {json.dumps({'type': 'analyze_progress', 'paper_id': pid, 'index': idx, 'total': len(all_stored_ids)})}\n\n"
-                try:
-                    paper_row = service.db.get_paper(pid)
-                    if not paper_row:
-                        raise ValueError(f"Paper {pid} not found")
-                    paper = _paper_from_db(paper_row)
-                    pdf_content = (paper_row.get("full_text") or "").strip() or None
-                    pdf_path = paper_row.get("pdf_local_path") or None
-                    result = await pipeline.execute(
-                        paper=paper,
-                        pdf_content=pdf_content,
-                        pdf_path=pdf_path,
-                    )
-                    if result.success:
-                        status = "completed"
-                        score = result.value.final_score if result.value else None
-                        completed += 1
-                    else:
-                        status = "failed"
-                        score = None
-                        failed += 1
-                    yield f"data: {json.dumps({'type': 'analyze_paper_done', 'paper_id': pid, 'status': status, 'score': score, 'index': idx, 'total': len(all_stored_ids)}, default=str)}\n\n"
-                except Exception as e:
-                    failed += 1
-                    yield f"data: {json.dumps({'type': 'analyze_paper_done', 'paper_id': pid, 'status': 'failed', 'error': str(e), 'index': idx, 'total': len(all_stored_ids)})}\n\n"
-
-            yield f"data: {json.dumps({'type': 'analyze_done', 'completed': completed, 'failed': failed, 'total': len(all_stored_ids)})}\n\n"
+            yield f"data: {json.dumps({'type': 'triage_started', 'total': len(all_stored_ids)})}\n\n"
+            try:
+                verdicts = await get_triage_service().triage_papers(all_stored_ids)
+                worth = sum(1 for v in verdicts if v.worth_reading and not v.failed)
+                failed = sum(1 for v in verdicts if v.failed)
+                yield f"data: {json.dumps({'type': 'triage_done', 'triaged': len(verdicts) - failed, 'worth_reading': worth, 'failed': failed, 'total': len(all_stored_ids)})}\n\n"
+            except Exception as e:
+                yield f"data: {json.dumps({'type': 'triage_done', 'triaged': 0, 'worth_reading': 0, 'failed': len(all_stored_ids), 'error': str(e)})}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
@@ -508,54 +448,6 @@ async def toggle_favorite(paper_id: str):
     return {"success": True, "isFavorite": favorite}
 
 
-# ==================== Analysis Pipeline Config Routes ====================
-
-class UpdateStageConfigRequest(BaseModel):
-    stage_name: Optional[str] = None
-    description: Optional[str] = None
-    provider_id: Optional[str] = None
-    model_id: Optional[str] = None
-    enabled: Optional[bool] = None
-    max_tokens: Optional[int] = None
-    temperature: Optional[float] = None
-    system_prompt: Optional[str] = None
-    user_prompt_template: Optional[str] = None
-
-
-class UpdateStageModelRequest(BaseModel):
-    provider_id: Optional[str] = None
-    model_id: Optional[str] = None
-
-
-@papers_router.get("/analysis/pipeline")
-async def get_pipeline_config():
-    """获取分析管线配置"""
-    service = get_paper_service()
-    stages = service.get_pipeline_config()
-    return {"stages": stages}
-
-
-@papers_router.put("/analysis/pipeline/{stage_key}")
-async def update_stage_config(stage_key: str, req: UpdateStageConfigRequest):
-    """更新单个阶段配置"""
-    service = get_paper_service()
-    data = {k: v for k, v in req.model_dump().items() if v is not None}
-    data['stage_key'] = stage_key
-    result = service.update_stage_config(stage_key, data)
-    if not result:
-        raise HTTPException(status_code=404, detail="Stage not found")
-    return {"stage": result}
-
-
-@papers_router.put("/analysis/pipeline/{stage_key}/model")
-async def update_stage_model(stage_key: str, req: UpdateStageModelRequest):
-    """快捷更新阶段的 LLM 模型"""
-    service = get_paper_service()
-    if not service.update_stage_model(stage_key, req.provider_id, req.model_id):
-        raise HTTPException(status_code=404, detail="Stage not found")
-    return {"success": True}
-
-
 @papers_router.get("/analysis/logs/{paper_id}")
 async def get_analysis_logs(paper_id: str):
     """获取论文的分析阶段透明日志"""
@@ -565,25 +457,8 @@ async def get_analysis_logs(paper_id: str):
 
 
 # =========================================================================
-# 新增端点：管道追踪、相似论文、引用图谱、导入PDF
+# 新增端点：相似论文、引用图谱、导入PDF
 # =========================================================================
-
-@papers_router.get("/paper/{paper_id}/traces")
-async def get_paper_traces(paper_id: str):
-    """获取论文的管道阶段追踪"""
-    from src.services.pipeline import get_runs, get_run
-    service = get_paper_service()
-    runs = get_runs(service.db, paper_id=paper_id, limit=10)
-
-    # 获取最新运行的详细追踪
-    traces = []
-    if runs:
-        latest = get_run(service.db, runs[0]["id"])
-        if latest:
-            traces = latest.get("traces", [])
-
-    return {"paper_id": paper_id, "runs": runs, "latest_traces": traces}
-
 
 @papers_router.get("/paper/{paper_id}/similar")
 async def get_similar_papers(paper_id: str, limit: int = 10):
@@ -632,65 +507,45 @@ async def get_citation_graph(paper_id: str, limit: int = 20):
 
 @papers_router.post("/paper/{paper_id}/import-to-pdf")
 async def import_to_pdf_reader(paper_id: str):
-    """一键导入到 PDF Reader"""
-    import httpx
+    """一键导入到 PDF Reader（已导入过就复用原会话）
+
+    分析页的每个证据锚点点击都会走这里。每次重新下载 + 新建会话的话，一篇论文
+    会攒出一堆重复会话，用户在旧会话里的高亮和问答也就找不回来了 —— 所以先查
+    有没有导过。
+    """
+    from src.services.analysis.grounding import GroundingError
+    from src.services.paper_pdf import ensure_pdf, paper_lock
     from src.services.pdf_chat import get_pdf_chat_service
 
-    service = get_paper_service()
-    paper = service.get_paper(paper_id)
-    if not paper:
-        raise HTTPException(status_code=404, detail="Paper not found")
-
-    from pathlib import Path
-
-    # Reopen the same PDF so bookmarks and cited selections stay attached.
-    existing = service.db.get_pdf_chat_session_by_paper(paper_id)
-    if existing and existing.get("pdf_path") and Path(existing["pdf_path"]).is_file():
-        sid = existing["id"]
-        return {"success": True, "session_id": sid, "redirect": f"/pdf-reader/{sid}"}
-
-    # A downloaded paper should remain readable without access to its source.
-    pdf_content = None
-    local_path = paper.get("pdf_local_path")
-    if local_path and paper.get("pdf_downloaded"):
-        path = Path(local_path)
-        if path.suffix.lower() == ".pdf" and path.is_file():
+    db = get_database()
+    async with paper_lock(db, paper_id, "reader"):
+        paper = db.get_paper(paper_id)
+        if not paper:
+            raise HTTPException(status_code=404, detail="论文不存在")
+        existing = db.get_pdf_chat_session_by_paper(paper_id)
+        reused = bool(existing and existing.get("pdf_path") and Path(existing["pdf_path"]).is_file())
+        if reused:
+            session_id = existing["id"]
+        else:
             try:
-                cached = await asyncio.to_thread(path.read_bytes)
-                if b"%PDF-" in cached[:1024]:
-                    pdf_content = cached
-            except OSError:
-                logger.warning("Cached PDF unavailable for paper %s", paper_id)
-
-    if pdf_content is None:
-        pdf_url = paper.get("pdf_url") or paper.get("url", "")
-        if not pdf_url:
-            raise HTTPException(status_code=400, detail="No PDF URL available")
-        try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=60) as client:
-                resp = await client.get(pdf_url)
-                resp.raise_for_status()
-                pdf_content = resp.content
-        except Exception as e:
-            raise HTTPException(status_code=502, detail=f"Failed to download PDF: {e}")
-
-    # 通过 pdf_chat_service 创建会话（处理文本提取、索引等）
-    title = paper.get("title", "Imported Paper")
-    filename = f"{paper_id}.pdf"
-    try:
-        pdf_service = get_pdf_chat_service()
-        session = await pdf_service.create_session(pdf_content, filename, title)
-        # 关联 paper_id 到 PDF session
-        db = get_database()
-        if not db.update_pdf_chat_session(session.id, {"paper_id": paper_id}):
-            raise RuntimeError("无法将阅读会话关联到论文")
+                path = await ensure_pdf(db, paper_id)
+                content = await asyncio.to_thread(path.read_bytes)
+                session = await get_pdf_chat_service().create_session(content, f"{paper_id}.pdf", paper["title"])
+            except GroundingError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except Exception as exc:
+                logger.exception("Could not import paper %s", paper_id)
+                raise HTTPException(status_code=500, detail="无法建立阅读会话") from exc
+            session_id = session.id
+            if not db.update_pdf_chat_session(session_id, {"paper_id": paper_id}):
+                raise HTTPException(status_code=500, detail="阅读会话关联失败")
+        state = db.get_paper_user_state(paper_id) or {}
+        if state.get("reading_status", "unread") in {"unread", "read-later"}:
+            db.update_paper_user_state(paper_id, {"reading_status": "reading"})
         return {
-            "success": True,
-            "session_id": session.id,
-            "redirect": f"/pdf-reader/{session.id}",
+            "success": True, "session_id": session_id, "reused": reused,
+            "redirect": f"/pdf-reader/{session_id}",
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to create PDF session: {e}")
 
 
 # =========================================================================

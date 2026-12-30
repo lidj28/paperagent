@@ -97,19 +97,3 @@ export function getIframeDocumentSize(doc: Document): { width: number; height: n
     )
   }
 }
-
-/**
- * 检查尺寸是否超过限制
- *
- * @param width 宽度
- * @param height 高度
- * @param maxDimension 最大尺寸
- * @returns 是否超过限制
- */
-export function isDimensionExceeded(
-  width: number,
-  height: number,
-  maxDimension: number = MAX_CANVAS_DIMENSION
-): boolean {
-  return width > maxDimension || height > maxDimension
-}

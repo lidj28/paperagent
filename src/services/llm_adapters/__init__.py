@@ -6,8 +6,6 @@
 - Anthropic Messages API (Claude 系列)
 - Google Gemini API
 - OpenAI 兼容服务 (DeepSeek, Moonshot, SiliconFlow 等)
-- OpenAI Images API (DALL-E)
-- Jina Rerank API
 
 使用示例:
     from src.services.llm_adapters import (
@@ -18,8 +16,6 @@
         create_message,
         create_adapter,
         create_adapter_for_provider,
-        ImageGenerator,
-        RerankService,
     )
 
     # 方式1: 直接创建适配器
@@ -57,14 +53,6 @@
 
     # 使用完毕后关闭
     await adapter.close()
-
-    # OpenAI Images
-    gen = ImageGenerator(api_key="sk-...")
-    result = await gen.generate(prompt="A cat", size="1024x1024")
-
-    # Jina Rerank
-    rerank = RerankService(api_key="jina_...")
-    result = await rerank.rerank(query="search query", documents=["doc1", "doc2"])
 """
 
 from .base import (
@@ -110,13 +98,6 @@ from .url_utils import (
     PROVIDER_URL_CONFIG,
 )
 
-# Special capabilities
-from .llm_images import ImageGenerator, ImageGenerateRequest, ImageGenerateResponse
-from .llm_rerank import RerankService, RerankRequest, RerankResponse
-
-# Retry utilities
-from .retry_utils import is_retryable_error, retry_adapter_call
-
 import logging
 
 _logger = logging.getLogger(__name__)
@@ -143,6 +124,8 @@ PROVIDER_TYPE_TO_ADAPTER: dict[str, AdapterType] = {
     "moonshot": AdapterType.OPENAI_CHAT,
     "yi": AdapterType.OPENAI_CHAT,
     "zhipu": AdapterType.OPENAI_CHAT,
+    "dashscope": AdapterType.OPENAI_CHAT,
+    "qwen": AdapterType.OPENAI_CHAT,
     "siliconflow": AdapterType.OPENAI_CHAT,
     "groq": AdapterType.OPENAI_CHAT,
     "together": AdapterType.OPENAI_CHAT,
@@ -331,13 +314,6 @@ __all__ = [
     "OpenAIResponsesAdapter",
     "AnthropicAdapter",
     "GeminiAdapter",
-    # Special capabilities
-    "ImageGenerator",
-    "ImageGenerateRequest",
-    "ImageGenerateResponse",
-    "RerankService",
-    "RerankRequest",
-    "RerankResponse",
     # 工厂函数
     "create_adapter",
     "create_adapter_for_provider",
@@ -349,9 +325,6 @@ __all__ = [
     "is_anthropic_provider",
     "is_google_provider",
     "PROVIDER_TYPE_TO_ADAPTER",
-    # 重试工具
-    "is_retryable_error",
-    "retry_adapter_call",
     # 辅助函数
     "create_message",
     "create_tool_definition",

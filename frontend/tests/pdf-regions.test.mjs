@@ -6,6 +6,65 @@ import { createSSRApp, ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { usePdfRegions } from '../src/composables/usePdfRegions.ts'
 
+test('removed PDF panels reopen as the document library without losing session and split', async () => {
+  const { createPinia, setActivePinia } = await import('pinia')
+  const { useLayoutStore } = await import('../src/stores/pdfChatLayout.ts')
+  const previous = globalThis.localStorage
+  try {
+    for (const sidePanel of ['search', 'knowledge', 'tools', 'analysis', 'prompts', null]) {
+      globalThis.localStorage = {
+        getItem: () => JSON.stringify({ sidePanel, lastSessionId: 'pdf-1', splitSize: 63 }),
+        setItem() {},
+      }
+      setActivePinia(createPinia())
+      const store = useLayoutStore()
+      assert.equal(store.sidePanel, ['search', 'knowledge', 'tools'].includes(sidePanel) ? 'documents' : sidePanel)
+      assert.equal(store.lastSessionId, 'pdf-1')
+      assert.equal(store.splitSize, 63)
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = previous
+  }
+})
+
+test('heavy parsing remembers opt-in separately for each method', async t => {
+  const map = new Map()
+  const storage = {
+    getItem: k => map.get(k) ?? null, setItem: (k, v) => map.set(k, v),
+  }
+  let reader
+  await renderToString(createSSRApp({
+    setup() {
+      reader = usePdfRegions(() => 'paper', ref(1), storage)
+      return () => null
+    },
+  }))
+  const posts = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.endsWith('/structure')) return Response.json({regions: []})
+    if (url.endsWith('/parse-methods')) return Response.json({methods: [
+      {id: 'pix2text', available: true}, {id: 'mineru', available: true},
+    ]})
+    posts.push(JSON.parse(init.body))
+    return new Response('data: {"type":"done"}\n\n', {headers: {'content-type': 'text/event-stream'}})
+  })
+  await reader.checkParseMethods()
+  reader.requestReparse('pix2text')
+  assert.equal(reader.pendingParseMethod.value, 'pix2text')
+  assert.equal(posts.length, 0)
+  reader.confirmDurationWarning(true)
+  await setImmediate()
+  reader.requestReparse('pix2text')
+  await setImmediate()
+  assert.equal(posts.length, 2)
+  reader.requestReparse('mineru')
+  assert.equal(reader.pendingParseMethod.value, 'mineru')
+  assert.equal(map.get('paperagent-pdf-warning-hidden:pix2text'), '1')
+  assert.equal(map.has('paperagent-pdf-warning-hidden:mineru'), false)
+  assert.equal(posts.length, 2)
+})
+
 test('native cache is reused until the reader explicitly requests a refresh', async t => {
   let reader
   const app = createSSRApp({

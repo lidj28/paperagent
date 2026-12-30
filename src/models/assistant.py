@@ -4,9 +4,8 @@
 对齐 Cherry Studio 的 Assistant / Topic 概念。
 """
 
-from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 import uuid
 
 
@@ -34,88 +33,88 @@ def generate_topic_message_id() -> str:
 
 
 class AssistantSettings(BaseModel):
-    """助手级别设置"""
-    context_count: int = Field(5, description="包含的历史消息轮数 (Cherry Studio 默认 5)")
-    max_tokens: int = Field(4096, description="最大响应 token 数")
+    """助手级别设置
+
+    字段名用 camelCase（与 API/前端及 settings_json 存储保持一致）；
+    validation_alias 兼容历史 snake_case 存量数据。
+    """
+    model_config = {"populate_by_name": True}
+
+    contextCount: int = Field(
+        5, validation_alias=AliasChoices("contextCount", "context_count"),
+        description="包含的历史消息轮数 (Cherry Studio 默认 5)")
+    maxTokens: int = Field(
+        4096, validation_alias=AliasChoices("maxTokens", "max_tokens"),
+        description="最大响应 token 数")
     temperature: float = Field(0.7, description="温度参数")
-    stream_output: bool = Field(True, description="是否流式输出")
-    reasoning_effort: Optional[str] = Field(None, description="思考强度: off/low/medium/high")
-
-
-class Assistant(BaseModel):
-    """完整角色配置"""
-    id: str = Field(default_factory=generate_assistant_id, description="助手ID")
-    name: str = Field(..., description="助手名称")
-    emoji: str = Field("🤖", description="助手图标 emoji")
-    description: str = Field("", description="助手描述")
-    skill_id: Optional[str] = Field(None, description="关联的 Skill ID（配置来源）")
-    system_prompt: str = Field("", description="系统提示词（覆盖 Skill 的 prompt）")
-    model_provider_id: Optional[str] = Field(None, description="覆盖的 LLM 提供商 ID")
-    model_id: Optional[str] = Field(None, description="覆盖的模型 ID")
-    settings: AssistantSettings = Field(default_factory=AssistantSettings, description="助手设置")
-    mcp_mode: str = Field("off", description="MCP 工具模式: off/auto/manual")
-    mcp_servers: list[str] = Field(default_factory=list, description="MCP 服务器列表 (manual 模式)")
-    tags: list[str] = Field(default_factory=list, description="标签列表")
-    is_built_in: bool = Field(False, description="是否为内置助手")
-    is_default: bool = Field(False, description="是否为默认助手")
-    sort_order: int = Field(0, description="排序序号")
-    memory_enabled: bool = Field(False, description="是否启用跨会话记忆")
-    created_at: datetime = Field(default_factory=datetime.now)
-    updated_at: Optional[datetime] = None
-
-    class Config:
-        json_encoders = {datetime: lambda v: v.isoformat()}
+    streamOutput: bool = Field(
+        True, validation_alias=AliasChoices("streamOutput", "stream_output"),
+        description="是否流式输出")
+    reasoningEffort: Optional[str] = Field(
+        None, validation_alias=AliasChoices("reasoningEffort", "reasoning_effort"),
+        description="思考强度: off/low/medium/high")
+    webSearchEnabled: bool = Field(
+        False, validation_alias=AliasChoices("webSearchEnabled", "web_search_enabled"),
+        description="是否启用联网搜索")
+    knowledgeBaseIds: list[str] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("knowledgeBaseIds", "knowledge_base_ids"),
+        description="关联知识库 ID 列表")
 
 
 class AssistantCreateRequest(BaseModel):
-    """创建助手请求"""
+    """创建助手请求
+
+    字段名 camelCase（与 service 层/前端一致）；validation_alias 兼容 snake_case。
+    """
+    model_config = {"populate_by_name": True}
+
     name: str = Field(..., min_length=1, description="助手名称")
     emoji: str = Field("🤖", description="助手图标")
     description: str = Field("", description="描述")
-    skill_id: Optional[str] = None
-    system_prompt: str = Field("", description="系统提示词")
-    model_provider_id: Optional[str] = None
-    model_id: Optional[str] = None
+    systemPrompt: str = Field(
+        "", validation_alias=AliasChoices("systemPrompt", "system_prompt"),
+        description="系统提示词")
+    modelProviderId: Optional[str] = Field(
+        None, validation_alias=AliasChoices("modelProviderId", "model_provider_id"))
+    modelId: Optional[str] = Field(
+        None, validation_alias=AliasChoices("modelId", "model_id"))
     settings: Optional[AssistantSettings] = None
-    mcp_mode: str = Field("off")
-    mcp_servers: list[str] = Field(default_factory=list)
+    mcpMode: str = Field(
+        "off", validation_alias=AliasChoices("mcpMode", "mcp_mode"))
+    mcpServers: list[str] = Field(
+        default_factory=list, validation_alias=AliasChoices("mcpServers", "mcp_servers"))
     tags: list[str] = Field(default_factory=list)
-    memory_enabled: bool = False
+    memoryEnabled: bool = Field(
+        False, validation_alias=AliasChoices("memoryEnabled", "memory_enabled"))
 
 
 class AssistantUpdateRequest(BaseModel):
-    """更新助手请求"""
+    """更新助手请求（字段名 camelCase，validation_alias 兼容 snake_case）"""
+    model_config = {"populate_by_name": True}
+
     name: Optional[str] = None
     emoji: Optional[str] = None
     description: Optional[str] = None
-    skill_id: Optional[str] = None
-    system_prompt: Optional[str] = None
-    model_provider_id: Optional[str] = None
-    model_id: Optional[str] = None
+    systemPrompt: Optional[str] = Field(
+        None, validation_alias=AliasChoices("systemPrompt", "system_prompt"))
+    modelProviderId: Optional[str] = Field(
+        None, validation_alias=AliasChoices("modelProviderId", "model_provider_id"))
+    modelId: Optional[str] = Field(
+        None, validation_alias=AliasChoices("modelId", "model_id"))
     settings: Optional[AssistantSettings] = None
-    mcp_mode: Optional[str] = None
-    mcp_servers: Optional[list[str]] = None
+    mcpMode: Optional[str] = Field(
+        None, validation_alias=AliasChoices("mcpMode", "mcp_mode"))
+    mcpServers: Optional[list[str]] = Field(
+        None, validation_alias=AliasChoices("mcpServers", "mcp_servers"))
     tags: Optional[list[str]] = None
-    sort_order: Optional[int] = None
-    memory_enabled: Optional[bool] = None
+    sortOrder: Optional[int] = Field(
+        None, validation_alias=AliasChoices("sortOrder", "sort_order"))
+    memoryEnabled: Optional[bool] = Field(
+        None, validation_alias=AliasChoices("memoryEnabled", "memory_enabled"))
 
 
 # ==================== Topic ====================
-
-
-class Topic(BaseModel):
-    """助手内的对话话题"""
-    id: str = Field(default_factory=generate_topic_id, description="话题ID")
-    assistant_id: str = Field(..., description="所属助手ID")
-    name: str = Field("New Conversation", description="话题名称")
-    prompt_override: Optional[str] = Field(None, description="覆盖助手的系统提示词")
-    pinned: bool = Field(False, description="是否置顶")
-    message_count: int = Field(0, description="消息数量")
-    created_at: datetime = Field(default_factory=datetime.now)
-    updated_at: Optional[datetime] = None
-
-    class Config:
-        json_encoders = {datetime: lambda v: v.isoformat()}
 
 
 class TopicCreateRequest(BaseModel):
@@ -131,39 +130,7 @@ class TopicUpdateRequest(BaseModel):
     pinned: Optional[bool] = None
 
 
-# ==================== Topic Message ====================
-
-
-class TopicMessage(BaseModel):
-    """话题内的消息"""
-    id: str = Field(default_factory=generate_topic_message_id, description="消息ID")
-    topic_id: str = Field(..., description="所属话题ID")
-    role: str = Field(..., description="角色: user/assistant/system")
-    content: str = Field(..., description="消息内容")
-    blocks: list[dict] = Field(default_factory=list, description="工具调用块")
-    timestamp: datetime = Field(default_factory=datetime.now)
-
-    class Config:
-        json_encoders = {datetime: lambda v: v.isoformat()}
-
-
 # ==================== Prompt Template ====================
-
-
-class PromptTemplate(BaseModel):
-    """全局提示词模板"""
-    id: str = Field(default_factory=generate_template_id, description="模板ID")
-    title: str = Field(..., description="模板标题")
-    content: str = Field(..., description="提示词内容")
-    category: str = Field("Custom", description="分类")
-    icon: str = Field("edit_note", description="图标名称")
-    is_built_in: bool = Field(False, description="是否为内置模板")
-    sort_order: int = Field(0, description="排序序号")
-    created_at: datetime = Field(default_factory=datetime.now)
-    updated_at: Optional[datetime] = None
-
-    class Config:
-        json_encoders = {datetime: lambda v: v.isoformat()}
 
 
 class PromptTemplateCreateRequest(BaseModel):
@@ -186,25 +153,11 @@ class PromptTemplateUpdateRequest(BaseModel):
 # ==================== Memory ====================
 
 
-class MemoryFact(BaseModel):
-    """跨会话记忆事实"""
-    id: str = Field(default_factory=generate_memory_id, description="记忆ID")
-    assistant_id: Optional[str] = Field(None, description="所属助手ID (None=全局)")
-    category: str = Field("preference", description="分类: preference/fact/instruction/style")
-    content: str = Field(..., description="记忆内容")
-    source_topic_id: Optional[str] = Field(None, description="来源话题ID")
-    source_message_id: Optional[str] = Field(None, description="来源消息ID")
-    confidence: float = Field(1.0, description="置信度 0-1")
-    created_at: datetime = Field(default_factory=datetime.now)
-    updated_at: Optional[datetime] = None
-
-    class Config:
-        json_encoders = {datetime: lambda v: v.isoformat()}
-
-
 class MemoryFactCreateRequest(BaseModel):
     """创建记忆请求"""
-    assistant_id: Optional[str] = None
+    assistantId: Optional[str] = Field(
+        None, min_length=1, validation_alias=AliasChoices("assistantId", "assistant_id")
+    )
     category: str = Field("preference", description="分类")
     content: str = Field(..., min_length=1, description="内容")
     confidence: float = Field(1.0)

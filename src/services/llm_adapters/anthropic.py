@@ -294,7 +294,7 @@ class AnthropicAdapter(LLMAdapter):
             raise RateLimitError(
                 f"Rate limit exceeded: {error_msg}",
                 status_code=status,
-                retry_after=int(retry_after) if retry_after else None,
+                retry_after=retry_after,
                 adapter_type=self.adapter_type
             )
         elif status == 400:

@@ -34,7 +34,7 @@ async function refresh() {
 }
 function resume(item: HistoryItem) {
   if (item.session_id) void router.push({ name: 'pdfSession', params: { sessionId: item.session_id } })
-  else if (item.paper_id) void router.push({ name: 'paperAnalysis', params: { paperId: item.paper_id } })
+  else if (item.paper_id) void router.push({ name: 'paperDetail', params: { paperId: item.paper_id } })
 }
 watch(state, () => {
   offset.value = 0

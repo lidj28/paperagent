@@ -29,7 +29,7 @@ const { isDark, toggleTheme } = useTheme()
 
     <div class="top-bar-right">
       <!-- Search -->
-      <div class="search-wrapper">
+      <div v-if="!$route.path.startsWith('/papers')" class="search-wrapper">
         <span class="material-symbols-outlined search-icon">search</span>
         <input type="text" class="search-input" placeholder="SEARCH..." />
       </div>

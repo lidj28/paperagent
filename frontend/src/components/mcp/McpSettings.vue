@@ -16,47 +16,40 @@ const settings = ref({
   // Trust settings - 同步到 MCPPermissionManager.default_permission
   trustMode: 'prompt' as 'always' | 'prompt' | 'never',
 
-  // Performance settings - 传给 ToolExecutionPipeline.concurrent_limit
-  maxConcurrentCalls: 5,
-
   // Auto-start settings - 控制 MCPServerManager.initialize() 是否自动启动
   autoStartEnabled: true,
 })
 
-const loading = ref(false)
+const loading = ref(true)
+const loadFailed = ref(false)
 const saving = ref(false)
 const hasChanges = ref(false)
 
 const emit = defineEmits<{
-  save: [settings: typeof settings.value]
   close: []
 }>()
 
 // Trust mode options
 const trustModeOptions = [
-  { value: 'always', label: '始终信任', icon: 'check_circle', description: '自动批准所有工具调用，无需确认' },
-  { value: 'prompt', label: '询问确认', icon: 'help', description: '每次工具调用前询问用户批准' },
+  { value: 'always', label: '始终信任', icon: 'check_circle', description: '自动批准未单独配置权限的 MCP 工具调用' },
+  { value: 'prompt', label: '询问确认', icon: 'help', description: '调用未单独配置权限的 MCP 工具前询问' },
   { value: 'never', label: '从不信任', icon: 'block', description: '拒绝所有未单独授权的工具调用' },
 ]
 
-// Load settings from backend on mount
-onMounted(async () => {
+async function loadSettings() {
   loading.value = true
+  loadFailed.value = false
   try {
-    const loaded = await mcpStore.loadSettings()
-    // Sync to local state (only the fields we care about)
-    if (loaded) {
-      settings.value.trustMode = loaded.trustMode ?? 'prompt'
-      settings.value.maxConcurrentCalls = loaded.maxConcurrentCalls ?? 5
-      settings.value.autoStartEnabled = loaded.autoStartEnabled ?? true
-    }
-  } catch (e) {
-    console.error('Failed to load settings:', e)
-    toast.error('加载设置失败')
+    settings.value = { ...await mcpStore.loadSettings() }
+    hasChanges.value = false
+  } catch {
+    loadFailed.value = true
   } finally {
     loading.value = false
   }
-})
+}
+
+onMounted(loadSettings)
 
 // Mark as changed when settings are modified
 function markChanged() {
@@ -70,7 +63,6 @@ async function handleSave() {
     if (success) {
       hasChanges.value = false
       toast.success('设置已保存')
-      emit('save', settings.value)
     } else {
       toast.error('保存设置失败')
     }
@@ -87,11 +79,7 @@ async function resetToDefaults() {
   try {
     const success = await mcpStore.resetSettingsToDefaults()
     if (success) {
-      // Sync reset settings to local state
-      const s = mcpStore.settings
-      settings.value.trustMode = s.trustMode ?? 'prompt'
-      settings.value.maxConcurrentCalls = s.maxConcurrentCalls ?? 5
-      settings.value.autoStartEnabled = s.autoStartEnabled ?? true
+      settings.value = { ...mcpStore.settings }
       hasChanges.value = false
       toast.success('设置已恢复默认')
     } else {
@@ -117,6 +105,11 @@ async function resetToDefaults() {
     <div v-if="loading" class="loading-state">
       <span class="material-symbols-outlined spinning">sync</span>
       <p>加载设置中...</p>
+    </div>
+
+    <div v-else-if="loadFailed" class="loading-state">
+      <p>加载 MCP 设置失败</p>
+      <button class="btn-ghost" @click="loadSettings">重试</button>
     </div>
 
     <div v-else class="settings-content">
@@ -152,31 +145,6 @@ async function resetToDefaults() {
         </div>
       </section>
 
-      <!-- Performance Settings -->
-      <section class="settings-section">
-        <h3 class="section-title">
-          <span class="material-symbols-outlined">speed</span>
-          执行设置
-        </h3>
-
-        <div class="setting-item">
-          <div class="setting-info">
-            <label>最大并发调用</label>
-            <span class="setting-desc">LLM 批量调用工具时的最大并行数</span>
-          </div>
-          <div class="setting-control">
-            <input
-              v-model.number="settings.maxConcurrentCalls"
-              type="number"
-              min="1"
-              max="20"
-              class="number-input"
-              @input="markChanged"
-            />
-          </div>
-        </div>
-      </section>
-
       <!-- Auto-start Settings -->
       <section class="settings-section">
         <h3 class="section-title">
@@ -187,7 +155,7 @@ async function resetToDefaults() {
         <div class="setting-item">
           <div class="setting-info">
             <label>启用自动启动</label>
-            <span class="setting-desc">后端启动时自动启动标记为「自动启动」的 MCP 服务器</span>
+            <span class="setting-desc">下次初始化时，启动已启用且标记为「自动启动」的 MCP 服务器</span>
           </div>
           <div class="setting-control">
             <label class="toggle-switch">
@@ -201,14 +169,14 @@ async function resetToDefaults() {
 
     <!-- Footer -->
     <div class="settings-footer">
-      <button class="btn-ghost" @click="resetToDefaults" :disabled="saving">
+      <button class="btn-ghost" @click="resetToDefaults" :disabled="loading || loadFailed || saving">
         <span class="material-symbols-outlined">restart_alt</span>
         恢复默认
       </button>
       <div class="footer-actions">
         <span v-if="hasChanges" class="unsaved-indicator">有未保存的更改</span>
         <button class="btn-ghost" @click="emit('close')">取消</button>
-        <button class="btn-primary" @click="handleSave" :disabled="saving || !hasChanges">
+        <button class="btn-primary" @click="handleSave" :disabled="loading || loadFailed || saving || !hasChanges">
           <span v-if="saving" class="material-symbols-outlined spinning">sync</span>
           {{ saving ? '保存中...' : '保存设置' }}
         </button>
@@ -313,23 +281,6 @@ async function resetToDefaults() {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-/* Inputs */
-.number-input {
-  width: 80px;
-  padding: 8px 12px;
-  background: var(--bg-main);
-  border: 1px solid var(--c-border);
-  border-radius: 6px;
-  color: var(--c-text-main);
-  font-size: 0.9rem;
-  text-align: center;
-}
-
-.number-input:focus {
-  outline: none;
-  border-color: var(--c-primary);
 }
 
 /* Toggle Switch */

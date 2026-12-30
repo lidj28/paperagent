@@ -45,9 +45,15 @@ function toggle() {
   transition: all 0.2s ease;
 }
 
-.tool-btn:hover:not(:disabled) {
+/* 排除 active：否则 hover 样式（更高特异性）会盖住开启态高亮，
+   导致点击后必须移开鼠标才看到状态变化 */
+.tool-btn:hover:not(:disabled):not(.active) {
   background: var(--bg-hover);
   color: var(--c-text);
+}
+
+.tool-btn.active:hover:not(:disabled) {
+  filter: brightness(1.15);
 }
 
 .tool-btn:disabled {

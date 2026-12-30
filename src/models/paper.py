@@ -66,13 +66,3 @@ class Paper(BaseModel):
 
     class Config:
         use_enum_values = True
-
-
-class PaperBrief(BaseModel):
-    """Brief paper info for listings"""
-    id: str
-    title: str
-    authors: list[str]
-    source: str
-    published_date: Optional[datetime]
-    relevance_score: float = 0.0

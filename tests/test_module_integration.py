@@ -1,13 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Module A-G Integration Tests
+"""Integration tests for active services
 
 Validates functionality of completed modules:
-- Module A: Unified Data Contracts
 - Module B: LLM Multi-Provider Layer
-- Module C: Collection Pipeline
 - Module D: Paper Lecture/DeepRead
 - Module E: PDF Chat
-- Module F: Observability
 - Module G: Tool Governance
 """
 import asyncio
@@ -16,42 +13,6 @@ import os
 
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from datetime import datetime
-from typing import Optional
-
-
-# ============ Module A: Data Contracts Tests ============
-
-class TestModuleA_DataContracts:
-    """Module A: Unified Data Contracts Tests"""
-
-    def test_paper_type_enum(self):
-        """Test paper type enum"""
-        from src.models.contracts import PaperType
-
-        assert PaperType.METHOD.value == "method"
-        assert PaperType.SURVEY.value == "survey"
-        assert PaperType.EMPIRICAL.value == "empirical"
-        print("[OK] PaperType enum works correctly")
-
-    def test_recommendation_level(self):
-        """Test recommendation level enum"""
-        from src.models.contracts import RecommendationLevel
-
-        assert RecommendationLevel.MUST_READ.value == "must_read"
-        assert RecommendationLevel.RECOMMENDED.value == "recommended"
-        assert RecommendationLevel.SKIP.value == "skip"
-        print("[OK] RecommendationLevel enum works correctly")
-
-    def test_confidence_source(self):
-        """Test confidence source enum"""
-        from src.models.contracts import ConfidenceSource
-
-        assert ConfidenceSource.EXPLICIT.value == "explicit"
-        assert ConfidenceSource.INFERRED.value == "inferred"
-        print("[OK] ConfidenceSource enum works correctly")
-
 
 # ============ Module B: LLM Provider Tests ============
 
@@ -77,76 +38,18 @@ class TestModuleB_LLMProvider:
         print("[OK] ProviderCapability enum works correctly")
 
     def test_budget_config(self):
-        """Test budget config"""
-        from src.services.llm_provider import BudgetConfig
+        """Exercise the limits enforced by the LLM tool loop."""
+        from src.services.llm_provider import BudgetConfig, BudgetManager
 
-        config = BudgetConfig()
-        assert config.context_budget_tokens == 128000
-        assert config.max_images == 10
-        assert config.image_max_width == 1024
-
-        quick = BudgetConfig.quick()
-        assert quick.context_budget_tokens == 32000
-        print("[OK] BudgetConfig works correctly")
-
-
-# ============ Module C: Collection Pipeline Tests ============
-
-class TestModuleC_CollectionPipeline:
-    """Module C: Collection Pipeline Tests"""
-
-    def test_source_priority(self):
-        """Test source priority enum"""
-        from src.services.collection_pipeline import SourcePriority
-
-        assert SourcePriority.PRIMARY.value == "primary"
-        assert SourcePriority.SECONDARY.value == "secondary"
-        assert SourcePriority.EXTENSION.value == "extension"
-        print("[OK] SourcePriority enum works correctly")
-
-    def test_source_config(self):
-        """Test source config"""
-        from src.services.collection_pipeline import (
-            SourceConfig, SourcePriority
-        )
-
-        config = SourceConfig(
-            name="arxiv",
-            priority=SourcePriority.PRIMARY,
-            enabled=True,
-            categories=["cs.CL", "cs.LG", "cs.AI"],
-        )
-
-        assert config.priority == SourcePriority.PRIMARY
-        assert "cs.CL" in config.categories
-        print("[OK] SourceConfig works correctly")
-
-    def test_collection_config(self):
-        """Test collection config"""
-        from src.services.collection_pipeline import CollectionConfig
-
-        config = CollectionConfig()
-
-        assert config.daily_limit == 50
-        assert config.recommend_threshold == 70.0
-        assert config.must_read_threshold == 85.0
-        assert config.top_n == 10
-        print("[OK] CollectionConfig defaults are correct")
-
-    def test_collection_result(self):
-        """Test collection result dataclass"""
-        from src.services.collection_pipeline import CollectionResult
-
-        result = CollectionResult(
-            total_fetched=100,
-            total_after_dedup=80,
-            total_scored=80,
-            total_recommended=15,
-        )
-
-        assert result.total_fetched == 100
-        assert result.total_recommended == 15
-        print("[OK] CollectionResult works correctly")
+        config = BudgetConfig.quick()
+        budget = BudgetManager(config)
+        budget.record_input_tokens(config.context_budget_tokens - 1)
+        assert budget.check_context_budget(1)
+        assert not budget.check_context_budget(2)
+        assert budget.check_tool_budget(config.max_tool_rounds, config.max_total_tool_time)
+        assert not budget.check_tool_budget(config.max_tool_rounds + 1, 0)
+        assert not budget.check_tool_budget(1, config.max_total_tool_time + 1)
+        assert "max_images" not in budget.to_dict()["config"]
 
 
 # ============ Module D: Lecture Tests ============
@@ -272,56 +175,6 @@ class TestModuleE_PDFChat:
 
         assert event.type == "chunk"
         print("[OK] SSEEvent model works correctly")
-
-
-# ============ Module F: Observability Tests ============
-
-class TestModuleF_Observability:
-    """Module F: Observability Tests"""
-
-    def test_log_level(self):
-        """Test log level enum"""
-        from src.services.observability import LogLevel
-
-        assert LogLevel.DEBUG.value == "debug"
-        assert LogLevel.ERROR.value == "error"
-        print("[OK] LogLevel enum works correctly")
-
-    def test_event_type(self):
-        """Test event type enum"""
-        from src.services.observability import EventType
-
-        assert EventType.AGENT_STARTED.value == "agent_started"
-        assert EventType.TASK_COMPLETED.value == "task_completed"
-        print("[OK] EventType enum works correctly")
-
-    def test_log_entry(self):
-        """Test log entry model"""
-        from src.services.observability import LogEntry, LogLevel, EventType
-
-        entry = LogEntry(
-            level=LogLevel.INFO,
-            event_type=EventType.AGENT_STARTED,
-            source="reader",
-            message="Agent started",
-        )
-
-        assert entry.level == LogLevel.INFO
-        assert entry.source == "reader"
-        print("[OK] LogEntry model works correctly")
-
-    def test_stage_metrics(self):
-        """Test stage metrics"""
-        from src.services.observability import ObservabilityService
-
-        obs = ObservabilityService()
-        metrics = obs.get_stage_metrics()
-
-        # Verify all stages exist
-        expected_stages = ["crawl", "parse", "index", "retrieve", "generate", "tool_call"]
-        for stage in expected_stages:
-            assert stage in metrics
-        print("[OK] Stage metrics structure is correct")
 
 
 # ============ Module G: Tool Governance Tests ============
@@ -508,12 +361,9 @@ def run_all_tests():
     print()
 
     test_classes = [
-        ("Module A: Data Contracts", TestModuleA_DataContracts),
         ("Module B: LLM Provider", TestModuleB_LLMProvider),
-        ("Module C: Collection Pipeline", TestModuleC_CollectionPipeline),
         ("Module D: Lecture", TestModuleD_Lecture),
         ("Module E: PDF Chat", TestModuleE_PDFChat),
-        ("Module F: Observability", TestModuleF_Observability),
         ("Module G: Tool Governance", TestModuleG_ToolGovernance),
         ("End-to-End Integration", TestEndToEndIntegration),
     ]

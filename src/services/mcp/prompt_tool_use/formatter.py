@@ -61,7 +61,13 @@ DEFAULT_SYSTEM_PROMPT = (
     "Never include tool_use/tool_use_result tags or raw tool outputs (e.g., JSON/code) in your final response unless "
     "the user explicitly asks for them. Use tool results internally and answer concisely in natural language.\n\n"
     "# User Instructions\n"
-    "{{ USER_SYSTEM_PROMPT }}\n"
+    "{{ USER_SYSTEM_PROMPT }}\n\n"
+    "## Final Reminder\n"
+    # 必须放在整个 prompt 的最末尾：部分模型（如 grok-4.5）会只宣布"我来搜索"
+    # 而不输出 <tool_use> 块直接结束回合；提醒放中部规则区无效，放末尾有效
+    "If you decide to use a tool, you MUST emit the <tool_use> block in THIS very response. "
+    "Never merely announce that you are going to search or call a tool without emitting the <tool_use> block. "
+    "如需使用工具，必须在本条回复中直接输出 <tool_use> 块，不要只是宣布要去搜索/调用工具。\n"
 )
 
 DEFAULT_TOOL_USE_EXAMPLES = """
@@ -251,27 +257,6 @@ def _build_available_tools(tools: list[dict]) -> str:
     return "<tools>\n" + "\n".join(available) + "\n</tools>"
 
 
-def format_multi_tool_results(results: list[tuple[str, Any, Optional[str]]]) -> str:
-    """Format multiple tool results
-
-    Args:
-        results: List of (name, result, error) tuples.
-                 If error is not None, formats as error.
-
-    Returns:
-        Combined XML results
-    """
-    formatted = []
-
-    for name, result, error in results:
-        if error:
-            formatted.append(format_tool_error(name, error))
-        else:
-            formatted.append(format_tool_result(name, result))
-
-    return "\n\n".join(formatted)
-
-
 def _escape_xml(text: str) -> str:
     """Escape XML special characters
 
@@ -288,23 +273,4 @@ def _escape_xml(text: str) -> str:
         .replace(">", "&gt;")
         .replace('"', "&quot;")
         .replace("'", "&apos;")
-    )
-
-
-def _unescape_xml(text: str) -> str:
-    """Unescape XML special characters
-
-    Args:
-        text: XML-escaped text
-
-    Returns:
-        Original text
-    """
-    return (
-        text
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", '"')
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
     )

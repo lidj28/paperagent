@@ -17,49 +17,17 @@ class TaskPriority(int, Enum):
 
 
 class TaskComplexity(str, Enum):
-    """任务复杂度级别 (v2.0新增)
+    """深读档位
 
-    QUICK: 仅摘要分析，跳过Critic/Evaluator
-    STANDARD: 标准流程，Critic按需触发
-    DEEP: 完整流程 + 强制Critic评审
-    RESEARCH: 多论文 + 协作讨论
+    原本描述的是五阶段管线跑几步（Critic 要不要上、Evaluator 跳不跳）。
+    新 harness 没有阶段，这四档现在只对应**轮次预算**的起点，
+    换算表在 src/services/agent_profile.py 的 _COMPLEXITY_BUDGET。
+    agent_profiles.complexity_level 存的就是这几个字符串。
     """
     QUICK = "quick"
     STANDARD = "standard"
     DEEP = "deep"
     RESEARCH = "research"
-
-
-# 不同复杂度对应的处理管道 (v2.0新增)
-TASK_PIPELINES = {
-    TaskComplexity.QUICK: [
-        ("Reader", "quick_read"),
-        ("Analyst", "analyze"),
-        ("Reporter", "quick_report"),
-    ],
-    TaskComplexity.STANDARD: [
-        ("Reader", "read_paper"),
-        ("Analyst", "analyze_technical"),
-        ("Evaluator", "score_paper"),
-        ("Reporter", "generate_report"),
-    ],
-    TaskComplexity.DEEP: [
-        ("Reader", "deep_read"),
-        ("Analyst", "analyze_technical"),
-        ("Critic", "review_analysis"),
-        ("Evaluator", "score_paper"),
-        ("Reporter", "generate_report"),
-    ],
-    TaskComplexity.RESEARCH: [
-        ("Reader", "batch_read"),
-        ("Analyst", "comparative_analysis"),
-        ("Critic", "review_analysis"),
-        ("Synthesizer", "cross_paper_synthesis"),
-        ("Coordinator", "discussion_mode"),
-        ("Evaluator", "final_evaluation"),
-        ("Reporter", "research_report"),
-    ],
-}
 
 
 class WorkflowStep:
@@ -79,12 +47,3 @@ class WorkflowStep:
         self.parallel = parallel
         self.status = "pending"
         self.result: Optional[dict] = None
-
-
-# 复杂度判断阈值
-COMPLEXITY_THRESHOLDS = {
-    "paper_length_quick": 5000,      # 字符数
-    "paper_length_deep": 20000,
-    "multi_paper_threshold": 3,       # 多论文研究阈值
-    "importance_deep_threshold": 0.8, # 高重要性触发深度分析
-}

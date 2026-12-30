@@ -2,6 +2,9 @@ import { computed, onUnmounted, ref, watch, type Ref } from 'vue'
 import type { ParseMethod, StructuredRegion } from '@/api/pdfChat'
 
 type Mode = 'native' | 'pymupdf' | 'pix2text' | 'mineru'
+type WarningStorage = Pick<Storage, 'getItem' | 'setItem'>
+const warningKey = (mode: Mode) => 'paperagent-pdf-warning-hidden:' + mode
+
 export type Region = StructuredRegion & {
   metadata?: { parts?: { bbox: StructuredRegion['bbox']; content: string }[] }
 }
@@ -59,7 +62,7 @@ async function readEvents(response: Response, receive: (data: ParseEvent) => voi
   }
 }
 
-export function usePdfRegions(sessionId: () => string, currentPage: Ref<number>) {
+export function usePdfRegions(sessionId: () => string, currentPage: Ref<number>, storage?: WarningStorage) {
   const showStructured = ref(false)
   const structuredRegions = ref<Region[]>([])
   const structuredFilter = ref(new Set<string>())
@@ -273,16 +276,24 @@ export function usePdfRegions(sessionId: () => string, currentPage: Ref<number>)
     if (active || !available(mode)) return
     showParseMenu.value = false
     if (mode === 'pix2text' || mode === 'mineru') {
-      pendingParseMethod.value = mode
-    } else {
-      void openRegions(mode)
+      let dismissed = false
+      try { dismissed = (storage ?? localStorage).getItem(warningKey(mode)) === '1' } catch { /* warn by default */ }
+      if (!dismissed) {
+        pendingParseMethod.value = mode
+        return
+      }
     }
+    void openRegions(mode)
   }
 
-  function confirmDurationWarning() {
+  function confirmDurationWarning(remember = false) {
     const mode = pendingParseMethod.value
     pendingParseMethod.value = null
-    if (mode && available(mode)) void openRegions(mode)
+    if (!mode || !available(mode)) return
+    if (remember) {
+      try { (storage ?? localStorage).setItem(warningKey(mode), '1') } catch { /* this run only */ }
+    }
+    void openRegions(mode)
   }
 
   return {

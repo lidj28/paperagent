@@ -11,6 +11,18 @@ from src.agents.coordinator import Coordinator, TaskPriority, WorkflowStep
 from src.agents.base import AgentRole
 
 
+def test_registered_agents_are_routed_by_role():
+    from src.agents.crawler import Crawler
+
+    coordinator = Coordinator()
+    crawler = Crawler()
+    coordinator.register_agent(crawler)
+    assert coordinator.get_agents_by_role(crawler.role) == [crawler]
+    assert coordinator.get_agents_by_role(AgentRole.ANALYST) == []
+    coordinator.unregister_agent(crawler.id)
+    assert coordinator.get_agents_by_role(crawler.role) == []
+
+
 class TestCoordinatorApproval:
     """测试报告审批功能（原 Director 功能）"""
 
@@ -236,8 +248,9 @@ class TestCoordinatorWorkflows:
     def test_predefined_workflows(self):
         """应该有预定义的工作流"""
         workflows = self.coordinator.get_workflow_names()
-        assert "paper_analysis" in workflows
-        assert "deep_analysis" in workflows
+        # 深度分析已迁到 analysis.harness，不应再注册旧工作流。
+        assert "paper_analysis" not in workflows
+        assert "deep_analysis" not in workflows
         assert "report_generation" in workflows
         assert "daily_digest" in workflows
 

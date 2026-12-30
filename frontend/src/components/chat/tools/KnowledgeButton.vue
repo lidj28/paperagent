@@ -173,9 +173,14 @@ function isSelected(baseId: string): boolean {
   position: relative;
 }
 
-.tool-btn:hover:not(:disabled) {
+/* 排除 active：否则 hover 样式会盖住开启态高亮（点击后不即时变色） */
+.tool-btn:hover:not(:disabled):not(.active) {
   background: var(--bg-hover);
   color: var(--c-text);
+}
+
+.tool-btn.active:hover:not(:disabled) {
+  filter: brightness(1.15);
 }
 
 .tool-btn:disabled {

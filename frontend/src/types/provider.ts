@@ -6,17 +6,29 @@
 // ==================== Provider Types ====================
 
 /**
- * Built-in provider types - simplified to 8 core providers
- * Other providers can be added via 'custom' type or NewAPI
+ * Built-in provider types — 对齐国内外主流厂商
+ * 其余服务可通过 'custom' 或 NewAPI 中转接入
  */
 export type BuiltInProviderType =
+  // 国际主流
   | 'openai'       // OpenAI
   | 'anthropic'    // Anthropic Claude
   | 'google'       // Google Gemini
+  | 'xai'          // xAI Grok
+  | 'mistral'      // Mistral AI
+  | 'openrouter'   // OpenRouter (聚合多模型)
+  // 国内主流
   | 'deepseek'     // DeepSeek
+  | 'moonshot'     // Kimi (月之暗面)
+  | 'zhipu'        // 智谱 GLM
+  | 'dashscope'    // 通义千问 (阿里云百炼)
+  | 'doubao'       // 豆包 (火山方舟)
+  | 'hunyuan'      // 腾讯混元
+  | 'minimax'      // MiniMax
+  | 'spark'        // 讯飞星火
+  | 'siliconflow'  // 硅基流动 (聚合)
+  // 本地 / 中转
   | 'ollama'       // Ollama (Local)
-  | 'siliconflow'  // 硅基流动
-  | 'openrouter'   // OpenRouter (支持多模型)
   | 'newapi'       // NewAPI/OneAPI (自定义中转)
 
 export type ProviderType = BuiltInProviderType | 'custom'
@@ -75,22 +87,6 @@ export type EndpointType =
   | 'anthropic'         // Anthropic Claude API
   | 'gemini'            // Google Gemini API
   | 'ollama'            // Ollama local (OpenAI-compatible with special handling)
-
-/**
- * API configuration for custom providers
- */
-export interface ApiConfig {
-  /** Base URL for API */
-  host: string
-  /** API key */
-  key: string
-  /** Custom headers */
-  headers?: Record<string, string>
-  /** Timeout in ms */
-  timeout?: number
-  /** Proxy URL */
-  proxy?: string
-}
 
 // ==================== Provider API Options ====================
 
@@ -254,44 +250,6 @@ export interface TestConnectionResult {
   latency?: number
 }
 
-// ==================== Provider Groups ====================
-
-export type ProviderGroup = 'international' | 'china' | 'local' | 'custom'
-
-export interface ProviderGroupConfig {
-  id: ProviderGroup
-  name: string
-  description: string
-  providers: BuiltInProviderType[]
-}
-
-export const PROVIDER_GROUPS: ProviderGroupConfig[] = [
-  {
-    id: 'international',
-    name: '国际服务',
-    description: '需要科学上网',
-    providers: ['openai', 'anthropic', 'google', 'openrouter'],
-  },
-  {
-    id: 'china',
-    name: '国内服务',
-    description: '国内可直连',
-    providers: ['deepseek', 'siliconflow'],
-  },
-  {
-    id: 'local',
-    name: '本地部署',
-    description: '本地运行',
-    providers: ['ollama'],
-  },
-  {
-    id: 'custom',
-    name: '自定义',
-    description: '兼容 OpenAI API',
-    providers: ['newapi'],
-  },
-]
-
 // ==================== Default Capabilities ====================
 
 export const DEFAULT_PROVIDER_CAPABILITIES: ProviderCapabilities = {
@@ -302,31 +260,4 @@ export const DEFAULT_PROVIDER_CAPABILITIES: ProviderCapabilities = {
   audio: false,
   reasoningEffort: false,
   webSearch: false,
-}
-
-export const DEFAULT_MODEL_CAPABILITIES: ModelCapabilities = {
-  text: true,
-  stream: true,
-  vision: false,
-  functionCall: false,
-  embedding: false,
-  reasoning: false,
-}
-
-// ==================== Type Guards ====================
-
-export function isEmbeddingModel(model: Model): boolean {
-  return model.capabilities.embedding || /embed|bge-|e5-|gte-|jina/i.test(model.id)
-}
-
-export function isVisionModel(model: Model): boolean {
-  return model.capabilities.vision || /vision|4o|gemini-pro-vision/i.test(model.id)
-}
-
-export function isReasoningModel(model: Model): boolean {
-  return model.capabilities.reasoning || /^o1|^o3/i.test(model.id)
-}
-
-export function isFunctionCallModel(model: Model): boolean {
-  return model.capabilities.functionCall
 }

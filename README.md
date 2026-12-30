@@ -4,7 +4,7 @@
 
 PaperAgent is a local research library with an AI assistant built into the PDF reader. Ask about a figure or equation as you read, collect evidence across papers, and discover related work through the questions you ask.
 
-[Get started with PaperAgent](docs/GETTING_STARTED.md)
+[Download PaperAgent 1.0.0 for Windows x64](https://github.com/lidj28/paperagent/releases/tag/v1.0.0) · [Get started with PaperAgent](docs/GETTING_STARTED.md)
 
 ![A highlighted result on page 4 beside a discussion of what a syntax probe can establish.](docs/images/paperagent-reader.png)
 
@@ -20,7 +20,7 @@ That same question can lead you to another paper. In our demo library, asking ab
 
 ## A reading list shaped by your research
 
-Follow topics across arXiv, Semantic Scholar, OpenReview, and ACL Anthology. As papers arrive, skim their abstracts or ask your model to analyze several at once for contributions, methods, and limitations.
+Follow topics on arXiv, Hugging Face and OpenReview. Semantic Scholar and DBLP are also available when their public endpoints accept requests. The collection history shows errors for each source. As papers arrive, skim their abstracts or ask your model to analyze several at once for contributions, methods, and limitations.
 
 PaperAgent learns which methods interest you from your reading, questions, and notes. You can inspect the sources behind each interest, exclude an irrelevant source, or focus your reading list on a single project.
 

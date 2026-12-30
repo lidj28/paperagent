@@ -2,14 +2,6 @@
 
 from dataclasses import dataclass, field
 from typing import Any, Optional
-from enum import Enum
-
-
-class MCPMode(Enum):
-    """MCP 工具模式"""
-    AUTO = "auto"      # 仅注入 Hub 工具 + 专用系统提示
-    MANUAL = "manual"  # 注入用户选择的 server 工具
-    OFF = "off"        # 不注入任何工具
 
 
 @dataclass
@@ -114,7 +106,6 @@ class WorkerErrorMessage:
 
 
 __all__ = [
-    "MCPMode",
     "HubTool",
     "SearchResult",
     "ExecOutput",

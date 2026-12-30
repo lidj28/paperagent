@@ -5,9 +5,14 @@ Robust Adapter Base Class (v2.1)
 所有数据源适配器应继承此类以获得鲁棒的网络请求能力。
 """
 import asyncio
+import json
 import logging
+import math
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from contextvars import ContextVar
+from email.utils import parsedate_to_datetime
 from enum import Enum
 from typing import Any
 
@@ -17,6 +22,39 @@ from src.config import get_settings
 from src.models.paper import Paper
 
 logger = logging.getLogger(__name__)
+
+# Preserve the adapters' existing empty-list contract while allowing a collection
+# to distinguish "no matches" from a failed request. Isolated per async task.
+_issues: ContextVar[list[str] | None] = ContextVar("crawler_issues", default=None)
+
+
+@contextmanager
+def capture_source_issues():
+    issues: list[str] = []
+    token = _issues.set(issues)
+    try:
+        yield issues
+    finally:
+        _issues.reset(token)
+
+
+def source_issue(message: str) -> None:
+    issues = _issues.get()
+    if issues is not None and message not in issues:
+        issues.append(message)
+
+
+def _retry_seconds(raw: str | None) -> int:
+    """Accept both forms of Retry-After and fall back to a one-minute pause."""
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            try:
+                return max(1, math.ceil(parsedate_to_datetime(raw).timestamp() - time.time()))
+            except (ValueError, TypeError, OverflowError):
+                pass
+    return 60
 
 
 class CircuitState(str, Enum):
@@ -50,6 +88,7 @@ class RobustAdapter(ABC):
         self._last_request_time: float = 0
         self._request_count: int = 0
         self._error_count: int = 0
+        self._retry_until = 0.0
 
         # 熔断器状态
         self._circuit_state: CircuitState = CircuitState.CLOSED
@@ -190,6 +229,8 @@ class RobustAdapter(ABC):
             CircuitOpenError: 熔断器开启时
             Exception: 所有重试失败后抛出
         """
+        if time.monotonic() < self._retry_until:
+            return 429, None
         self._check_circuit()
         await self._wait_for_rate_limit()
 
@@ -229,11 +270,14 @@ class RobustAdapter(ABC):
                             return resp.status, await resp.text()
 
                     elif resp.status == 429:
-                        # Rate limited - 等待后重试
-                        retry_after = int(resp.headers.get("Retry-After", 60))
+                        retry_after = _retry_seconds(resp.headers.get("Retry-After"))
                         last_error = f"Rate limited (429), waiting {retry_after}s"
                         self._record_failure()
-                        await asyncio.sleep(min(retry_after, 120))
+                        # Let a discovery batch continue with the other sources.
+                        if _issues.get() is not None or attempt + 1 == self.max_retries or retry_after > 120:
+                            self._retry_until = time.monotonic() + retry_after
+                            return resp.status, None
+                        await asyncio.sleep(retry_after)
                         continue
 
                     elif resp.status in (403, 451):
@@ -278,6 +322,33 @@ class RobustAdapter(ABC):
 
         raise Exception(f"Request failed after {self.max_retries} retries: {last_error}")
 
+    async def _read_response(self, url: str, params: dict | None):
+        try:
+            status, data = await self._request_with_retry(url, params)
+            if status == 200 and data is not None:
+                return data
+            if status == 429:
+                seconds = max(1, math.ceil(self._retry_until - time.monotonic()))
+                source_issue(f"HTTP 429 · 来源限流，约 {seconds} 秒后可重试")
+            elif status == 202 and self.source_name == "dblp":
+                source_issue("HTTP 202 · DBLP 暂未返回论文，可能需要浏览器验证")
+            elif status == 403:
+                source_issue("HTTP 403 · 来源拒绝访问或要求验证")
+            else:
+                source_issue(f"HTTP {status}" if status != 200 else "来源返回空响应")
+        except CircuitOpenError:
+            source_issue("来源暂时熔断，请稍后重试")
+        except Exception as exc:
+            # Do not pass raw URLs or headers to logs shown in the workspace.
+            message = str(exc)
+            if "429" in message:
+                source_issue("HTTP 429，请求受到限流")
+            elif "timeout" in message.lower():
+                source_issue("访问来源超时")
+            else:
+                source_issue(f"来源请求失败（{type(exc).__name__}）")
+        return None
+
     async def _request_json(
         self,
         url: str,
@@ -289,14 +360,17 @@ class RobustAdapter(ABC):
         Returns:
             解析后的 JSON 数据，失败返回 None
         """
-        try:
-            status, data = await self._request_with_retry(url, params)
-            if status == 200 and data is not None:
-                return data
-        except CircuitOpenError:
-            logger.debug(f"[{self.source_name}] Skipped request (circuit open)")
-        except Exception:
-            pass
+        data = await self._read_response(url, params)
+        if data is None or isinstance(data, (dict, list)):
+            return data
+        if isinstance(data, str):
+            try:
+                parsed = json.loads(data)
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+        source_issue("来源未返回有效 JSON 数据")
         return None
 
     async def _request_text(
@@ -310,15 +384,8 @@ class RobustAdapter(ABC):
         Returns:
             响应文本，失败返回 None
         """
-        try:
-            status, data = await self._request_with_retry(url, params)
-            if status == 200 and data is not None:
-                return str(data)
-        except CircuitOpenError:
-            logger.debug(f"[{self.source_name}] Skipped request (circuit open)")
-        except Exception:
-            pass
-        return None
+        data = await self._read_response(url, params)
+        return str(data) if data is not None else None
 
     # ==================== 抽象方法 ====================
 
@@ -355,6 +422,7 @@ class RobustAdapter(ABC):
             "display_name": self.display_name,
             "is_available": self.is_available,
             "circuit_state": self._circuit_state.value,
+            "retry_after_seconds": max(0, math.ceil(self._retry_until - time.monotonic())),
             "consecutive_failures": self._consecutive_failures,
             "request_count": self._request_count,
             "error_count": self._error_count,

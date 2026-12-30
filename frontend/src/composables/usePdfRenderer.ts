@@ -40,6 +40,8 @@ export function usePdfRenderer() {
   const MIN_SCALE = 0.5
   const MAX_SCALE = 3.0
   const SCALE_STEP = 0.2
+  // 渲染分辨率封顶：scale × dpr 超过该值时降低输出像素比，避免高倍缩放下位图内存爆炸
+  const MAX_RENDER_PIXEL_RATIO = 3.0
 
   /**
    * 加载 PDF 文档
@@ -108,8 +110,9 @@ export function usePdfRenderer() {
 
       const viewport = page.getViewport({ scale: scale.value })
 
-      // Setup canvas for HiDPI
-      const dpr = window.devicePixelRatio || 1
+      // Setup canvas for HiDPI — 输出像素比封顶（scale×dpr ≤ MAX_RENDER_PIXEL_RATIO）
+      const rawDpr = window.devicePixelRatio || 1
+      const dpr = Math.min(rawDpr, Math.max(1, MAX_RENDER_PIXEL_RATIO / scale.value))
       canvas.width = Math.floor(viewport.width * dpr)
       canvas.height = Math.floor(viewport.height * dpr)
       // Don't set canvas.style.width/height — CSS stretches canvas to fill page-wrapper
@@ -136,8 +139,7 @@ export function usePdfRenderer() {
       const textContent = await page.getTextContent()
 
       // Use PDF.js text layer rendering
-      const { renderTextLayer } = await import('pdfjs-dist')
-      const textLayerTask = renderTextLayer({
+      const textLayerTask = pdfjsLib.renderTextLayer({
         textContentSource: textContent,
         container: textLayerDiv,
         viewport,
@@ -159,6 +161,26 @@ export function usePdfRenderer() {
     } finally {
       renderingPages.delete(pageNum)
     }
+  }
+
+  /**
+   * 释放视口外页面的位图与文本层，回收内存；下次进入视口时重新渲染
+   */
+  function releasePage(
+    pageNum: number,
+    canvas: HTMLCanvasElement,
+    textLayerDiv: HTMLDivElement,
+  ): void {
+    if (renderingPages.has(pageNum)) return // 渲染中的页面不回收
+    const idx = pages.value.findIndex(p => p.pageNumber === pageNum)
+    if (idx < 0 || !pages.value[idx].rendered) return
+    // 置 0 尺寸释放 canvas 位图
+    canvas.width = 0
+    canvas.height = 0
+    textLayerDiv.innerHTML = ''
+    const newPages = [...pages.value]
+    newPages[idx] = { ...newPages[idx], rendered: false }
+    pages.value = newPages
   }
 
   /**
@@ -275,6 +297,7 @@ export function usePdfRenderer() {
     // Actions
     loadDocument,
     renderPage,
+    releasePage,
     invalidateRenders,
     zoomIn,
     zoomOut,

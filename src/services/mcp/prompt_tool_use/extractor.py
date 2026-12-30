@@ -53,6 +53,10 @@ class StreamingTagExtractor:
     # Completed calls waiting to be retrieved
     completed_calls: list[ToolUseCall] = field(default_factory=list)
 
+    # 解析失败的原始标签：调用方据此把「这次调用没成立」如实告诉模型，
+    # 而不是让它凭空消失（模型会以为自己已经提交过）
+    failed_tags: list[str] = field(default_factory=list)
+
     # Text that's not part of tool_use tags
     clean_text: str = ""
 
@@ -120,7 +124,10 @@ class StreamingTagExtractor:
                         if self.on_tool_detected:
                             self.on_tool_detected(call)
                     else:
-                        logger.warning(f"Failed to parse tool_use tag: {tag_text[:100]}...")
+                        # 解析失败等于这次工具调用凭空消失，模型还以为自己干了活。
+                        # 日志给足原文，便于定位是哪种畸形写法。
+                        logger.warning(f"Failed to parse tool_use tag: {tag_text[:1500]}")
+                        self.failed_tags.append(tag_text)
 
                     # Remove processed tag from buffer
                     self.buffer = self.buffer[end_pos:]
@@ -141,6 +148,12 @@ class StreamingTagExtractor:
         self.completed_calls = []
         return calls
 
+    def get_failed_tags(self) -> list[str]:
+        """取出并清空解析失败的标签"""
+        tags = self.failed_tags
+        self.failed_tags = []
+        return tags
+
     def get_clean_text(self) -> str:
         """Get text that's not part of tool_use tags
 
@@ -160,16 +173,6 @@ class StreamingTagExtractor:
         text = self.clean_text
         self.clean_text = ""
         return text
-
-    def get_pending_text(self) -> str:
-        """Get any pending text that hasn't been processed
-
-        This is useful for getting the final text after stream ends.
-
-        Returns:
-            Remaining buffer content
-        """
-        return self.buffer
 
     def flush(self) -> str:
         """Flush the extractor and return any remaining clean text
@@ -198,6 +201,7 @@ class StreamingTagExtractor:
         self.buffer = ""
         self.state = TagExtractionState.IDLE
         self.completed_calls = []
+        self.failed_tags = []
         self.clean_text = ""
         self._tag_start = -1
         self._tool_detected = False
@@ -216,36 +220,3 @@ class StreamingTagExtractor:
     def has_tool_detected(self) -> bool:
         """Check if any tool call has been detected during this stream"""
         return self._tool_detected
-
-
-def create_streaming_handler(
-    on_text: Callable[[str], None],
-    on_tool_call: Callable[[ToolUseCall], None],
-) -> Callable[[str], None]:
-    """Create a streaming handler that separates text from tool calls
-
-    Args:
-        on_text: Callback for clean text chunks
-        on_tool_call: Callback for detected tool calls
-
-    Returns:
-        Handler function to feed chunks to
-
-    Usage:
-        handler = create_streaming_handler(
-            on_text=lambda t: print(t, end=''),
-            on_tool_call=lambda c: execute_tool(c)
-        )
-
-        for chunk in llm_stream:
-            handler(chunk)
-    """
-    extractor = StreamingTagExtractor(on_tool_detected=on_tool_call)
-
-    def handler(chunk: str) -> None:
-        extractor.feed(chunk)
-        text = extractor.get_clean_text()
-        if text:
-            on_text(text)
-
-    return handler

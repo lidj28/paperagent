@@ -3,7 +3,7 @@
 Phase 2 重构：健康检查和监控相关的 API 端点。
 """
 from datetime import datetime
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 
 router = APIRouter(tags=["health"])
@@ -45,17 +45,23 @@ async def prometheus_metrics():
     安装可观测性依赖: pip install paperagent[observability]
     """
     try:
-        from src.services.observability import get_observability_service
-        obs = get_observability_service()
-        return Response(
-            content=obs.get_prometheus_metrics(),
-            media_type=obs.get_prometheus_content_type(),
-        )
-    except Exception as e:
-        return Response(
-            content=f"# Error: {e}\n".encode(),
-            media_type="text/plain",
-        )
+        from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="Prometheus client is not installed") from exc
+    return Response(content=generate_latest(), headers={"Content-Type": CONTENT_TYPE_LATEST})
+
+
+@router.get("/api/observability/system")
+async def api_observability_system():
+    """只返回健康检查器能测量的运行时长。"""
+    from src.services.health import get_health_checker
+
+    return {"uptime_seconds": get_health_checker().uptime_seconds}
+
+
+@router.get("/api/observability/dashboard")
+async def api_observability_dashboard():
+    return {"system": await api_observability_system(), "timestamp": datetime.now().isoformat()}
 
 
 @router.get("/api/health")

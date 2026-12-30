@@ -4,15 +4,11 @@ OpenReview Adapter
 获取顶会投稿论文（ICLR, NeurIPS, ICML 等）
 API: https://api.openreview.net/
 """
-import asyncio
 from datetime import datetime
 from typing import Any
 
-import aiohttp
-
 from src.agents.crawlers.base_adapter import RobustAdapter
 from src.models.paper import Paper, PaperSource
-from src.config import get_settings
 
 
 class OpenReviewAdapter(RobustAdapter):
@@ -63,7 +59,7 @@ class OpenReviewAdapter(RobustAdapter):
         从配置的会议中获取最新论文。
         """
         all_papers: list[Paper] = []
-        per_venue = max(max_results // len(self.venues), 20)
+        per_venue = max(1, (max_results + len(self.venues) - 1) // len(self.venues))
 
         for venue_key in self.venues:
             venue_id = self._all_venues.get(venue_key)
@@ -93,7 +89,8 @@ class OpenReviewAdapter(RobustAdapter):
             params = {
                 "term": query,
                 "limit": min(max_results, 100),
-                "type": "notes",
+                "type": "terms",
+                "source": "forum",
             }
 
             data = await self._request_json(f"{self.BASE_URL}/notes/search", params)
@@ -136,7 +133,7 @@ class OpenReviewAdapter(RobustAdapter):
         """解析 OpenReview note 为 Paper 对象"""
         try:
             note_id = note.get("id", "")
-            if not note_id:
+            if not note_id or (note.get("forum") and note["forum"] != note_id):
                 return None
 
             content = note.get("content", {})
@@ -171,11 +168,19 @@ class OpenReviewAdapter(RobustAdapter):
             # 构建 URL
             url = f"https://openreview.net/forum?id={note_id}"
 
-            # PDF URL
-            pdf_url = f"https://openreview.net/pdf?id={note_id}"
+            # Indexed proceedings can link to a publisher rather than an attachment.
+            raw_pdf = content.get("pdf")
+            if isinstance(raw_pdf, dict):
+                raw_pdf = raw_pdf.get("value")
+            pdf_url = None
+            if isinstance(raw_pdf, str):
+                if raw_pdf.startswith("/"):
+                    pdf_url = f"https://openreview.net/pdf?id={note_id}"
+                elif raw_pdf.startswith(("https://", "http://")):
+                    pdf_url = raw_pdf.replace("http://arxiv.org/", "https://arxiv.org/", 1)
 
             # 发布日期
-            cdate = note.get("cdate")
+            cdate = note.get("pdate") or note.get("cdate")
             published_date = None
             if cdate:
                 try:
@@ -184,8 +189,10 @@ class OpenReviewAdapter(RobustAdapter):
                     pass
 
             # 解析 venue 名称（从 venue_id 提取友好名称）
-            venue = ""
-            if venue_id:
+            venue = content.get("venue") or ""
+            if isinstance(venue, dict):
+                venue = venue.get("value") or ""
+            if not venue and venue_id:
                 # venue_id 格式如 "ICLR.cc/2025/Conference" -> "ICLR 2025"
                 parts = venue_id.split("/")
                 if len(parts) >= 2:

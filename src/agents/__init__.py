@@ -1,18 +1,11 @@
 """Agent base classes and implementations"""
 
-from src.agents.base import Agent, AgentState, AgentRole, AgentConfig, QualityControlMixin
+from src.agents.base import Agent, AgentState, AgentRole, AgentConfig
 from src.agents.coordinator import Coordinator, TaskPriority, WorkflowStep
-from src.agents.coordinator_types import TaskComplexity, TASK_PIPELINES, COMPLEXITY_THRESHOLDS
-from src.agents.reader import ReaderAgent
-from src.agents.analyst import AnalystAgent
-from src.agents.critic import CriticAgent
+from src.agents.coordinator_types import TaskComplexity
 from src.agents.pdf_specialist import PDFSpecialist
 from src.agents.reporter import ReporterAgent
 from src.agents.publisher import PublisherAgent
-
-# 核心Agent
-from src.agents.evaluator import EvaluatorAgent
-from src.agents.synthesizer import SynthesizerAgent
 
 # v2.0 统一Crawler
 from src.agents.crawler import (
@@ -21,7 +14,6 @@ from src.agents.crawler import (
     CrawlerConfig,
     FetchResult,
     create_default_crawler,
-    BaseCrawlerAdapter,
 )
 
 # 协作模式
@@ -49,29 +41,22 @@ __all__ = [
     "AgentState",
     "AgentRole",
     "AgentConfig",
-    "QualityControlMixin",
     # Coordinator
     "Coordinator",
     "TaskPriority",
     "TaskComplexity",
     "WorkflowStep",
-    "TASK_PIPELINES",
-    "COMPLEXITY_THRESHOLDS",
     # v2.0 Crawler
     "Crawler",
     "SourceAdapter",
     "CrawlerConfig",
     "FetchResult",
     "create_default_crawler",
-    "BaseCrawlerAdapter",
     # Analysis Agents
-    "ReaderAgent",
-    "AnalystAgent",
-    "CriticAgent",
+    # Reader/Analyst/Critic/Evaluator 已删：单篇深读改由
+    # src.services.analysis 的自主 harness 负责，不再拆成四个传结构体的 agent
     "PDFSpecialist",
     # Insight & Output Agents
-    "EvaluatorAgent",
-    "SynthesizerAgent",
     "ReporterAgent",
     "PublisherAgent",
     # Collaboration

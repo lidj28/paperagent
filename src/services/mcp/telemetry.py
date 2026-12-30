@@ -16,7 +16,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from enum import Enum
 from typing import Any, Optional
 
@@ -252,7 +252,6 @@ class MCPTelemetry:
 
     def __init__(self):
         self._spans: dict[str, ToolCallSpan] = {}  # span_id -> span
-        self._trace_spans: dict[str, list[str]] = {}  # trace_id -> [span_ids]
         self._lock = asyncio.Lock()
         self._last_cleanup = time.time()
 
@@ -301,58 +300,10 @@ class MCPTelemetry:
         self._spans[span_id] = span
 
         # 关联到 trace
-        if trace_id not in self._trace_spans:
-            self._trace_spans[trace_id] = []
-        self._trace_spans[trace_id].append(span_id)
 
         logger.debug(f"Started span {span_id} for {server_name}/{tool_name}")
 
         return span
-
-    def finish_span(
-        self,
-        span_id: str,
-        status: SpanStatus,
-        result: Any = None,
-        error: Optional[str] = None,
-    ) -> bool:
-        """完成 Span
-
-        Args:
-            span_id: Span ID
-            status: 最终状态
-            result: 执行结果
-            error: 错误信息
-
-        Returns:
-            True 如果成功完成
-        """
-        span = self._spans.get(span_id)
-        if not span:
-            logger.warning(f"Span not found: {span_id}")
-            return False
-
-        if span.is_finished:
-            logger.warning(f"Span already finished: {span_id}")
-            return False
-
-        span.finish(status, result, error)
-
-        logger.debug(
-            f"Finished span {span_id}: {status.value} "
-            f"({span.duration_ms}ms)"
-        )
-
-        return True
-
-    def get_span(self, span_id: str) -> Optional[ToolCallSpan]:
-        """获取 Span"""
-        return self._spans.get(span_id)
-
-    def get_trace_spans(self, trace_id: str) -> list[ToolCallSpan]:
-        """获取同一 Trace 的所有 Span"""
-        span_ids = self._trace_spans.get(trace_id, [])
-        return [self._spans[sid] for sid in span_ids if sid in self._spans]
 
     def list_spans(
         self,
@@ -643,17 +594,7 @@ class MCPTelemetry:
 
             # 删除过期 span
             for span_id in expired:
-                span = self._spans.pop(span_id, None)
-                if span:
-                    # 从 trace 中移除
-                    if span.trace_id in self._trace_spans:
-                        try:
-                            self._trace_spans[span.trace_id].remove(span_id)
-                        except ValueError:
-                            pass
-                        # 如果 trace 为空，删除 trace
-                        if not self._trace_spans[span.trace_id]:
-                            del self._trace_spans[span.trace_id]
+                self._spans.pop(span_id, None)
 
             # 如果超过最大数量，删除最老的
             if len(self._spans) > self.MAX_SPANS:
@@ -681,7 +622,6 @@ class MCPTelemetry:
     def clear(self) -> None:
         """清空所有数据"""
         self._spans.clear()
-        self._trace_spans.clear()
         logger.info("Telemetry data cleared")
 
 

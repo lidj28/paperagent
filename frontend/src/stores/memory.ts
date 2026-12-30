@@ -5,13 +5,15 @@
  */
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { MemoryFact, MemoryFactCreateRequest, MemoryFactUpdateRequest } from '@/types/assistant'
+import type { MemoryFact, MemoryFactCreateRequest } from '@/types/assistant'
 import * as memoryApi from '@/api/memory'
 
 export const useMemoryStore = defineStore('memory', () => {
   // ==================== State ====================
   const facts = ref<MemoryFact[]>([])
   const isLoading = ref(false)
+  let revision = 0
+  let scope: string | undefined
 
   // ==================== Getters ====================
   const factCount = computed(() => facts.value.length)
@@ -29,14 +31,19 @@ export const useMemoryStore = defineStore('memory', () => {
   // ==================== Actions ====================
 
   async function loadFacts(assistantId?: string) {
+    const request = ++revision
+    scope = assistantId
+    facts.value = []
     isLoading.value = true
     try {
       const result = await memoryApi.getMemoryFacts(assistantId)
-      facts.value = result.facts
+      if (request === revision) facts.value = result.facts
+      return true
     } catch (err) {
       console.error('Failed to load memory facts:', err)
+      return false
     } finally {
-      isLoading.value = false
+      if (request === revision) isLoading.value = false
     }
   }
 
@@ -44,25 +51,11 @@ export const useMemoryStore = defineStore('memory', () => {
     try {
       const result = await memoryApi.addMemoryFact(data)
       if (result.success) {
-        facts.value.unshift(result.fact)
+        if ((result.fact.assistantId || undefined) === scope) facts.value.unshift(result.fact)
         return result.fact
       }
     } catch (err) {
       console.error('Failed to add memory fact:', err)
-    }
-    return null
-  }
-
-  async function updateFact(id: string, data: MemoryFactUpdateRequest): Promise<MemoryFact | null> {
-    try {
-      const result = await memoryApi.updateMemoryFact(id, data)
-      if (result.success) {
-        const idx = facts.value.findIndex(f => f.id === id)
-        if (idx !== -1) facts.value[idx] = result.fact
-        return result.fact
-      }
-    } catch (err) {
-      console.error('Failed to update memory fact:', err)
     }
     return null
   }
@@ -84,35 +77,13 @@ export const useMemoryStore = defineStore('memory', () => {
     try {
       const result = await memoryApi.clearMemoryFacts(assistantId)
       if (result.success) {
-        if (assistantId) {
-          facts.value = facts.value.filter(f => f.assistantId !== assistantId)
-        } else {
-          facts.value = []
-        }
+        if (assistantId === scope) facts.value = []
         return true
       }
     } catch (err) {
       console.error('Failed to clear memory facts:', err)
     }
     return false
-  }
-
-  async function triggerExtraction(
-    messages: Array<{ role: string; content: string }>,
-    assistantId?: string,
-    topicId?: string,
-  ) {
-    try {
-      const result = await memoryApi.extractFacts(messages, assistantId, topicId)
-      if (result.success) {
-        // Reload facts to get the updated list
-        await loadFacts(assistantId)
-        return result.stats
-      }
-    } catch (err) {
-      console.error('Failed to extract facts:', err)
-    }
-    return null
   }
 
   return {
@@ -125,9 +96,7 @@ export const useMemoryStore = defineStore('memory', () => {
     // Actions
     loadFacts,
     addFact,
-    updateFact,
     deleteFact,
     clearFacts,
-    triggerExtraction,
   }
 })

@@ -179,17 +179,6 @@ class HubToolBridge:
             logger.error(f"[Hub Bridge] Tool call failed: {e}")
             raise
 
-    def get_tool_info(self, function_name: str) -> Optional[tuple[str, str]]:
-        """获取工具信息
-
-        Args:
-            function_name: JavaScript 函数名
-
-        Returns:
-            (server_name, tool_name) 或 None
-        """
-        return self._tool_map.get(function_name)
-
     async def _refresh_tool_map(self) -> None:
         """刷新工具映射（用于处理工具变更）"""
         try:

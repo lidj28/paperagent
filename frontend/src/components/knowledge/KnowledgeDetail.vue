@@ -7,7 +7,6 @@ import { ref, computed, watch, onMounted } from 'vue'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import type { KnowledgeBase, KnowledgeItem } from '@/types/knowledge'
 import * as kbApi from '@/api/knowledgeBase'
-// KnowledgeGraph imported on demand
 
 const props = defineProps<{
   base: KnowledgeBase
@@ -19,7 +18,7 @@ const emit = defineEmits<{
 
 const knowledgeStore = useKnowledgeStore()
 
-const activeTab = ref<'documents' | 'search' | 'graph' | 'settings'>('documents')
+const activeTab = ref<'documents' | 'search' | 'settings'>('documents')
 const isEditing = ref(false)
 const editName = ref('')
 const editDescription = ref('')
@@ -45,6 +44,12 @@ const dirResult = ref<{ queued: number; skipped: number } | null>(null)
 const searchQuery = ref('')
 
 // Weight change handlers (linked: semantic + keyword = 1.0)
+function saveSecret(field: 'qdrantApiKey' | 'rerankerApiKey' | 'embeddingApiKey', event: Event) {
+  const input = event.target as HTMLInputElement
+  emit('update', { [field]: input.value })
+  input.value = ''
+}
+
 function onSemanticWeightChange(val: number) {
   const semantic = Math.round(val * 100) / 100
   const keyword = Math.round((1 - semantic) * 100) / 100
@@ -61,6 +66,7 @@ const isSearching = ref(false)
 const searchTime = ref(0)
 const hasSearched = ref(false)
 const searchError = ref('')
+const retrievalNote = ref('')
 
 // Drag & drop
 const isDragOver = ref(false)
@@ -104,6 +110,7 @@ watch(() => props.base.id, (id) => {
     searchResults.value = []
     hasSearched.value = false
     searchError.value = ''
+    retrievalNote.value = ''
   }
 }, { immediate: true })
 
@@ -227,11 +234,21 @@ async function handleSearch() {
   if (!searchQuery.value.trim()) return
   isSearching.value = true
   searchError.value = ''
+  retrievalNote.value = ''
   hasSearched.value = true
   const start = Date.now()
   try {
     const res = await kbApi.search(searchQuery.value.trim(), [props.base.id], props.base.topK, props.base.threshold)
     searchResults.value = res.results || []
+    const engine = res.retrieval?.[props.base.id]
+    if (engine) {
+      retrievalNote.value = {
+        qdrant: '本次检索已使用 Qdrant 向量索引',
+        faiss: '本次检索已使用 FAISS 向量索引',
+        numpy: '本次检索使用本地 NumPy 向量计算，当前环境未加载 FAISS',
+        keyword: '本次检索仅使用关键词。需要向量检索时，请检查向量服务、嵌入配置和已索引文档。',
+      }[engine]
+    }
     searchTime.value = Date.now() - start
   } catch (e: any) {
     console.error('Search failed:', e)
@@ -376,10 +393,6 @@ function formatDate(timestamp: number | string): string {
         <span class="material-symbols-outlined">search</span>
         检索测试
       </button>
-      <button v-if="base.enableGraphRag" class="tab" :class="{ active: activeTab === 'graph' }" @click="activeTab = 'graph'">
-        <span class="material-symbols-outlined">hub</span>
-        知识图谱
-      </button>
       <button class="tab" :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'">
         <span class="material-symbols-outlined">tune</span>
         设置
@@ -401,7 +414,7 @@ function formatDate(timestamp: number | string): string {
           ref="fileInputRef"
           type="file"
           multiple
-          accept=".pdf,.txt,.md,.doc,.docx,.pptx,.xlsx,.csv,.json,.yaml,.yml,.py,.js,.ts,.html,.htm,.epub"
+          accept=".pdf,.txt,.md,.docx,.pptx,.xlsx,.csv,.json,.yaml,.yml,.py,.js,.ts,.html,.htm,.epub"
           style="display: none"
           @change="handleFileSelect"
         />
@@ -588,6 +601,7 @@ function formatDate(timestamp: number | string): string {
           </button>
         </div>
 
+        <p v-if="retrievalNote" class="setting-hint" role="status">{{ retrievalNote }}</p>
         <div v-if="isSearching" class="search-loading">
           <span class="material-symbols-outlined spinning">progress_activity</span>
           <span>正在检索...</span>
@@ -753,7 +767,7 @@ function formatDate(timestamp: number | string): string {
           <div class="setting-item">
             <div class="setting-label">
               <label>向量后端</label>
-              <span class="setting-hint">FAISS 为本地内存索引；Qdrant 支持持久化和大规模数据</span>
+              <span class="setting-hint">本地索引优先使用 FAISS，未安装时使用 NumPy。Qdrant 支持本地持久化或远程服务。</span>
             </div>
             <div class="setting-control">
               <select
@@ -766,11 +780,32 @@ function formatDate(timestamp: number | string): string {
               </select>
             </div>
           </div>
+          <template v-if="base.embeddingModelId && ['openai', 'ollama'].includes(base.embeddingProviderId)">
+            <div class="setting-item">
+              <div class="setting-label">
+                <label for="embedding-host">嵌入服务地址</label>
+                <span class="setting-hint">{{ base.embeddingModelId }} 会把待嵌入的文本发送到此地址。更改后请重新填写密钥。</span>
+              </div>
+              <div class="setting-control">
+                <input id="embedding-host" type="url" class="text-input" :value="base.embeddingBaseUrl"
+                  @change="emit('update', { embeddingBaseUrl: ($event.target as HTMLInputElement).value.trim() })" />
+              </div>
+            </div>
+            <div v-if="base.embeddingProviderId === 'openai'" class="setting-item">
+              <div class="setting-label"><label for="embedding-key">嵌入服务密钥</label></div>
+              <div class="setting-control">
+                <input id="embedding-key" type="password" autocomplete="new-password" class="text-input"
+                  :placeholder="base.embeddingApiKeyConfigured ? '已设置，输入新值替换' : '可选'"
+                  @change="saveSecret('embeddingApiKey', $event)" />
+                <button v-if="base.embeddingApiKeyConfigured" @click="emit('update', { embeddingApiKey: '' })">清除密钥</button>
+              </div>
+            </div>
+          </template>
           <template v-if="(base.vectorBackend || 'faiss') === 'qdrant'">
             <div class="setting-item">
               <div class="setting-label">
                 <label>Qdrant 地址</label>
-                <span class="setting-hint">留空则使用嵌入式模式（本地磁盘，无需 Docker）</span>
+                <span class="setting-hint">留空使用本地磁盘。远程模式将同步向量，变更地址后需重新填写密钥。</span>
               </div>
               <div class="setting-control">
                 <input
@@ -791,10 +826,11 @@ function formatDate(timestamp: number | string): string {
                 <input
                   type="password"
                   class="text-input"
-                  placeholder="可选"
-                  :value="base.qdrantApiKey || ''"
-                  @change="emit('update', { qdrantApiKey: ($event.target as HTMLInputElement).value })"
+                  :placeholder="base.qdrantApiKeyConfigured ? '已设置，输入新值替换' : '可选'"
+                  :value="base.qdrantApiKey"
+                  @change="saveSecret('qdrantApiKey', $event)"
                 />
+                <button v-if="base.qdrantApiKeyConfigured" @click="emit('update', { qdrantApiKey: '' })">清除密钥</button>
               </div>
             </div>
           </template>
@@ -964,10 +1000,11 @@ function formatDate(timestamp: number | string): string {
                 <input
                   type="password"
                   class="text-input"
-                  placeholder="sk-..."
-                  :value="base.rerankerApiKey || ''"
-                  @change="emit('update', { rerankerApiKey: ($event.target as HTMLInputElement).value })"
+                  :placeholder="base.rerankerApiKeyConfigured ? '已设置，输入新值替换' : 'sk-...'"
+                  :value="base.rerankerApiKey"
+                  @change="saveSecret('rerankerApiKey', $event)"
                 />
+                <button v-if="base.rerankerApiKeyConfigured" @click="emit('update', { rerankerApiKey: '' })">清除密钥</button>
               </div>
             </div>
           </template>

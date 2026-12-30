@@ -49,6 +49,7 @@ class MCPServerManager:
         self._initialized = False
         self._lock = asyncio.Lock()
         self._hub_server: Optional["HubServer"] = None
+        self._auto_start_task: Optional[asyncio.Task] = None  # 持强引用防 GC
 
     @property
     def is_initialized(self) -> bool:
@@ -56,38 +57,57 @@ class MCPServerManager:
         return self._initialized
 
     async def initialize(self) -> None:
-        """初始化 - 加载配置并启动 auto_start 的 Server"""
+        """初始化 - 加载配置，auto_start 的 Server 在后台启动
+
+        配置加载后立即置 _initialized，使 list_servers 等只读接口
+        无需等待 npx/uvx 子进程逐个启动（每个可达数十秒）。
+        Server 启动进度通过 SSE server_status 事件推送给前端。
+        """
         if self._initialized:
             logger.warning("MCPServerManager already initialized")
             return
 
         async with self._lock:
+            # double-check：并发调用方可能在等锁期间已被前一个调用初始化
+            if self._initialized:
+                return
+
             # 加载配置
             self._config = MCPConfig.load(self.config_path)
             logger.info(
                 f"Loaded MCP config with {len(self._config.servers)} servers"
             )
-
-            # 检查全局自动启动开关
-            from src.services.mcp.config import get_mcp_settings
-            settings = get_mcp_settings()
-            if not settings.auto_start_enabled:
-                logger.info("Auto-start is disabled in MCP settings, skipping auto-start servers")
-            else:
-                # 启动自动启动的 Server
-                for server_config in self._config.list_auto_start_servers():
-                    try:
-                        await self._start_server_internal(server_config.name)
-                    except Exception as e:
-                        logger.error(
-                            f"Failed to auto-start MCP Server {server_config.name}: {e}"
-                        )
-
             self._initialized = True
-            logger.info("MCPServerManager initialized")
+            logger.info("MCPServerManager initialized (auto-start servers launching in background)")
+
+        # 检查全局自动启动开关（锁外：启动过程不应阻塞初始化完成）
+        from src.services.mcp.config import get_mcp_settings
+        settings = get_mcp_settings()
+        if not settings.auto_start_enabled:
+            logger.info("Auto-start is disabled in MCP settings, skipping auto-start servers")
+            return
+
+        auto_start_names = [c.name for c in self._config.list_auto_start_servers()]
+        if auto_start_names:
+            task = asyncio.create_task(self._auto_start_servers(auto_start_names))
+            self._auto_start_task = task
+
+    async def _auto_start_servers(self, server_names: list[str]) -> None:
+        """后台逐个启动 auto_start 的 Server（start_server 内部自行加锁）"""
+        for name in server_names:
+            try:
+                await self.start_server(name)
+                logger.info(f"Auto-started MCP Server: {name}")
+            except Exception as e:
+                logger.error(f"Failed to auto-start MCP Server {name}: {e}")
 
     async def shutdown(self) -> None:
         """关闭所有 Server"""
+        # 先取消后台自动启动任务，避免关闭期间还在拉起新 Server
+        if self._auto_start_task and not self._auto_start_task.done():
+            self._auto_start_task.cancel()
+        self._auto_start_task = None
+
         async with self._lock:
             for server_name in list(self._clients.keys()):
                 try:

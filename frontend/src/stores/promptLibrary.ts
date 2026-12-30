@@ -4,7 +4,7 @@
  * 与后端数据库同步，管理全局提示词模板。
  */
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref } from 'vue'
 import type { PromptTemplate, PromptTemplateCreateRequest, PromptTemplateUpdateRequest } from '@/types/assistant'
 import * as templatesApi from '@/api/promptTemplates'
 
@@ -13,30 +13,6 @@ export const usePromptLibraryStore = defineStore('promptLibrary', () => {
   const templates = ref<PromptTemplate[]>([])
   const isLoading = ref(false)
   const isInitialized = ref(false)
-
-  // ==================== Getters ====================
-  const categories = computed(() => {
-    const cats = new Set<string>()
-    for (const t of templates.value) cats.add(t.category)
-    return Array.from(cats)
-  })
-
-  const builtInTemplates = computed(() => templates.value.filter(t => t.isBuiltIn))
-  const customTemplates = computed(() => templates.value.filter(t => !t.isBuiltIn))
-
-  function getByCategory(category: string): PromptTemplate[] {
-    return templates.value.filter(t => t.category === category)
-  }
-
-  function search(query: string): PromptTemplate[] {
-    const q = query.toLowerCase().trim()
-    if (!q) return templates.value
-    return templates.value.filter(
-      t => t.title.toLowerCase().includes(q)
-        || t.content.toLowerCase().includes(q)
-        || t.category.toLowerCase().includes(q)
-    )
-  }
 
   // ==================== Actions ====================
 
@@ -49,18 +25,6 @@ export const usePromptLibraryStore = defineStore('promptLibrary', () => {
       isInitialized.value = true
     } catch (err) {
       console.error('Failed to load prompt templates:', err)
-    } finally {
-      isLoading.value = false
-    }
-  }
-
-  async function refresh() {
-    isLoading.value = true
-    try {
-      const result = await templatesApi.getPromptTemplates()
-      templates.value = result.templates
-    } catch (err) {
-      console.error('Failed to refresh prompt templates:', err)
     } finally {
       isLoading.value = false
     }
@@ -111,15 +75,8 @@ export const usePromptLibraryStore = defineStore('promptLibrary', () => {
     templates,
     isLoading,
     isInitialized,
-    // Getters
-    categories,
-    builtInTemplates,
-    customTemplates,
-    getByCategory,
-    search,
     // Actions
     initialize,
-    refresh,
     createTemplate,
     updateTemplate,
     deleteTemplate,

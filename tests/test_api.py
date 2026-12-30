@@ -4,59 +4,41 @@ Phase 4 质量保障：Web API 端点测试。
 
 使用 FastAPI TestClient 测试所有 API 端点。
 """
-import pytest
-from unittest.mock import Mock, patch, AsyncMock
-from fastapi.testclient import TestClient
 
+import json
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
 
 # =============================================================================
 # Fixtures
 # =============================================================================
 
+
 @pytest.fixture
-def client():
-    """创建测试客户端"""
+def db(tmp_path, monkeypatch):
+    """使用真实空库，隔离用户数据和服务单例。"""
+    from src.services import agent_profile, database, paper_service
+
+    isolated = database.DatabaseService(tmp_path / "api.db")
+    monkeypatch.setattr(database, "_database", isolated)
+    monkeypatch.setattr(paper_service, "_paper_service", None)
+    monkeypatch.setattr(agent_profile, "_service", None)
+    return isolated
+
+
+@pytest.fixture
+def client(db):
     from src.web.app import app
+
     return TestClient(app)
-
-
-@pytest.fixture
-def mock_storage():
-    """Mock 存储服务"""
-    with patch('src.web.helpers.storage.get_storage') as mock:
-        storage = Mock()
-        storage.get_stats.return_value = {
-            "total_papers": 100,
-            "today_papers": 5,
-            "analyzed_papers": 50,
-            "reports_generated": 10,
-            "trending_topics": [{"name": "LLM", "count": 20}],
-        }
-        storage.get_papers.return_value = []
-        storage.get_paper_count.return_value = 100
-        storage.get_paper.return_value = None
-        storage.get_reports.return_value = []
-        mock.return_value = storage
-        yield storage
-
-
-@pytest.fixture
-def mock_system():
-    """Mock 系统服务"""
-    with patch('src.main.get_system') as mock:
-        system = Mock()
-        system.coordinator = Mock()
-        system.coordinator.get_system_status.return_value = {"agents": {}}
-        system.crawler = Mock()
-        system.reader = Mock()
-        system.analyst = Mock()
-        mock.return_value = system
-        yield system
 
 
 # =============================================================================
 # Health Endpoints
 # =============================================================================
+
 
 class TestHealthEndpoints:
     """健康检查端点测试"""
@@ -79,55 +61,64 @@ class TestHealthEndpoints:
 # Stats API
 # =============================================================================
 
+
 class TestStatsAPI:
     """统计 API 测试"""
 
-    def test_get_stats(self, client, mock_storage):
-        """测试获取统计数据"""
-        response = client.get("/api/stats")
-        assert response.status_code == 200
-        data = response.json()
-        assert "total_papers" in data
-        assert "today_papers" in data
+    def test_get_stats(self, client, db):
+        assert db.add_paper({"id": "first", "title": "One"})
+        data = client.get("/api/stats").json()
+        assert data["total_papers"] == 1
+        assert data["today_papers"] == 1
 
-    def test_get_stats_no_storage(self, client):
-        """测试无存储服务时的统计"""
-        with patch('src.web.helpers.storage.get_storage', return_value=None):
-            response = client.get("/api/stats")
-            assert response.status_code == 200
-            data = response.json()
-            assert data["total_papers"] == 0
+    def test_empty_stats(self, client):
+        assert client.get("/api/stats").json()["total_papers"] == 0
 
-
-# =============================================================================
-# Papers API
-# =============================================================================
 
 class TestPapersAPI:
-    """论文 API 测试"""
+    def test_get_papers_list(self, client):
+        data = client.get("/api/papers").json()
+        assert data["papers"] == [] and data["total"] == data["offset"] == 0
 
-    def test_get_papers_list(self, client, mock_storage):
-        """测试获取论文列表"""
-        response = client.get("/api/papers")
-        assert response.status_code == 200
-        data = response.json()
-        assert "papers" in data
-        assert "total" in data
-        assert "offset" in data  # API 使用 offset 而不是 page
+    def test_get_papers_with_pagination(self, client, db):
+        for i, (source, score) in enumerate(
+            [
+                ("arxiv", 8),
+                ("arxiv", 9),
+                ("arxiv", 2),
+                ("dblp", 10),
+            ]
+        ):
+            assert db.add_paper(
+                {
+                    "id": str(i),
+                    "title": f"Test {i}",
+                    "score": score,
+                    "source": source,
+                    "is_analyzed": True,
+                    "created_at": f"2026-01-0{i + 1}",
+                }
+            )
+        query = {"limit": 1, "filter": "score_gte:7,analyzed:true", "source": "arxiv"}
+        for offset, expected in enumerate(["1", "0"]):
+            data = client.get("/api/papers", params={**query, "offset": offset}).json()
+            assert data["total"] == 2
+            assert data["offset"] == offset
+            assert [p["id"] for p in data["papers"]] == [expected]
 
-    def test_get_papers_with_pagination(self, client, mock_storage):
-        """测试分页获取论文"""
-        response = client.get("/api/papers?offset=20&limit=10")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["offset"] == 20  # 使用 offset 而不是 page
+    def test_status_and_topic_persist(self, client, db):
+        for key, topic in [("alpha", "AI"), ("beta", "AI"), ("gamma", "AI Safety")]:
+            assert db.add_paper({"id": key, "title": key, "topics": [topic]})
+        assert db.update_paper_user_state("alpha", {"reading_status": "read"})
+        for status, expected in [("unread", "beta"), ("read", "alpha")]:
+            data = client.get(
+                "/api/papers", params={"topic": "AI", "reading_status": status}
+            ).json()
+            assert data["total"] == 1
+            assert data["papers"][0]["id"] == expected
+            assert data["papers"][0]["reading_status"] == status
 
-    def test_get_papers_with_filter(self, client, mock_storage):
-        """测试过滤获取论文"""
-        response = client.get("/api/papers?filter=favorites")
-        assert response.status_code == 200
-
-    def test_get_paper_not_found(self, client, mock_storage):
+    def test_get_paper_not_found(self, client):
         """测试获取不存在的论文"""
         response = client.get("/api/paper/nonexistent-id")
         assert response.status_code == 404
@@ -136,6 +127,7 @@ class TestPapersAPI:
 # =============================================================================
 # Crawler API
 # =============================================================================
+
 
 class TestCrawlerAPI:
     """爬虫 API 测试"""
@@ -148,206 +140,141 @@ class TestCrawlerAPI:
         assert "sources" in data
 
     def test_start_crawl_valid(self, client):
-        """测试启动爬取（有效请求）"""
-        response = client.post(
-            "/api/crawl",
-            json={"source": "arxiv", "max_results": 10}
-        )
+        with patch(
+            "src.agents.crawlers.ArxivAdapter.discover", new_callable=AsyncMock, return_value=[]
+        ) as fetch:
+            response = client.post(
+                "/api/crawl/manual", json={"sources": ["arxiv"], "maxResults": 10}
+            )
+            fetch.assert_awaited_once_with(
+                keywords=[], categories=[], start=None, end=None, limit=10
+            )
         assert response.status_code == 200
-        data = response.json()
-        assert "task_id" in data
+        events = [json.loads(s[6:]) for s in response.iter_lines() if s.startswith("data: ")]
+        assert [e["type"] for e in events] == ["progress", "source_done", "done"]
+        assert not events[-1]["errors"]
 
     def test_start_crawl_invalid_source(self, client):
-        """测试启动爬取（无效源）"""
-        response = client.post(
-            "/api/crawl",
-            json={"source": "invalid_source", "max_results": 10}
-        )
-        # 应该返回 422 或 400
-        assert response.status_code in [400, 422]
+        response = client.post("/api/crawl/manual", json={"sources": ["invalid_source"]})
+        assert response.status_code in (400, 422)
 
     def test_get_crawler_status(self, client):
-        """测试获取爬虫状态"""
-        response = client.get("/api/crawler/status")
-        assert response.status_code == 200
+        assert client.get("/api/sources/health").json()["sources"]
 
-    def test_get_crawler_cache(self, client):
-        """测试获取爬虫缓存"""
-        response = client.get("/api/crawler/cache")
-        assert response.status_code == 200
+    def test_empty_subscription(self, client):
+        assert client.get("/api/subscriptions/no-such-subscription").status_code == 404
 
-
-# =============================================================================
-# Search API
-# =============================================================================
 
 class TestSearchAPI:
-    """搜索 API 测试"""
+    def test_search_papers_valid(self, client, db):
+        assert db.add_paper({"id": "paper", "title": "Attention", "authors": ["Lee"]})
+        assert db.add_paper({"id": "other", "title": "Control"})
+        for query in ["Attention", "Lee"]:
+            data = client.get("/api/papers", params={"search": query}).json()
+            assert data["total"] == 1 and data["papers"][0]["id"] == "paper"
 
-    def test_search_papers_valid(self, client):
-        """测试搜索论文（有效请求）"""
-        response = client.post(
-            "/api/search",
-            json={"query": "machine learning", "max_results": 10}
-        )
-        assert response.status_code == 200
-        data = response.json()
-        assert "task_id" in data
+    def test_search_papers_empty_query(self, client, db):
+        assert db.add_paper({"id": "first", "title": "One"})
+        assert client.get("/api/papers?search=").json()["total"] == 1
 
-    def test_search_papers_empty_query(self, client):
-        """测试搜索论文（空查询）"""
-        response = client.post(
-            "/api/search",
-            json={"query": "", "max_results": 10}
-        )
-        # 应该返回 422 验证错误
-        assert response.status_code == 422
-
-
-# =============================================================================
-# Reports API
-# =============================================================================
 
 class TestReportsAPI:
-    """报告 API 测试"""
+    def test_get_reports_list(self, client, db):
+        assert db.add_paper({"id": "p", "title": "Example"})
+        assert db.create_analysis_run("run", "p")
+        data = client.get("/api/analysis/papers/p/runs").json()
+        assert [run["id"] for run in data["runs"]] == ["run"]
 
-    def test_get_reports_list(self, client, mock_storage):
-        """测试获取报告列表"""
-        response = client.get("/api/reports")
-        assert response.status_code == 200
-        data = response.json()
-        assert "reports" in data
+    def test_completed_report(self, client, db):
+        assert db.add_paper({"id": "p", "title": "Example"})
+        assert db.create_analysis_run("run", "p")
+        assert db.update_analysis_run("run", report={"text": "summary"}, status="done")
+        data = client.get("/api/analysis/papers/p/report").json()
+        assert data["report"] == {"text": "summary"}
+        assert data["run_id"] == "run"
 
-    def test_generate_report(self, client):
-        """测试生成报告"""
-        response = client.post(
-            "/api/report/generate",
-            json={"report_type": "daily"}
-        )
-        assert response.status_code == 200
-        data = response.json()
-        assert "task_id" in data
+    def test_get_report_not_found(self, client):
+        assert client.get("/api/analysis/papers/unknown/report").status_code == 404
 
-    def test_get_report_not_found(self, client, mock_storage):
-        """测试获取不存在的报告"""
-        mock_storage.get_report.return_value = None
-        response = client.get("/api/report/nonexistent-id")
-        assert response.status_code == 404
-
-
-# =============================================================================
-# Agents API
-# =============================================================================
 
 class TestAgentsAPI:
-    """Agent API 测试"""
+    def test_get_agents_list(self, client):
+        profiles = client.get("/api/agent-profiles").json()["profiles"]
+        assert profiles
+        assert all(set(p) == {"id", "name", "icon", "description", "complexity_level"} for p in profiles)
 
-    def test_get_agents_list(self, client, mock_storage):
-        """测试获取 Agent 列表"""
-        response = client.get("/api/agents")
+    def test_profile_defaults_remain_readable(self, client):
+        profile = client.get("/api/agent-profiles").json()["profiles"][0]
+        response = client.get(f"/api/agent-profiles/{profile['id']}/analysis-defaults")
         assert response.status_code == 200
-        data = response.json()
-        assert "agents" in data
+        assert response.json()["defaults"]["budget"] > 0
 
-    def test_get_agent_status(self, client, mock_system):
-        """测试获取单个 Agent 状态"""
-        response = client.get("/api/agent/coordinator_main")
-        assert response.status_code == 200
-
-
-# =============================================================================
-# Task API
-# =============================================================================
 
 class TestTaskAPI:
-    """任务 API 测试"""
-
     def test_get_task_not_found(self, client):
-        """测试获取不存在的任务"""
-        response = client.get("/api/task/nonexistent-task-id")
-        # API 返回 200 并在响应体中标记 status="not_found"
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "not_found"
+        assert client.get("/api/analysis/runs/nonexistent").status_code == 404
 
 
 # =============================================================================
 # Settings API
 # =============================================================================
 
-class TestSettingsAPI:
-    """设置 API 测试"""
 
-    def test_get_settings(self, client):
-        """测试获取设置"""
-        response = client.get("/api/settings")
-        assert response.status_code == 200
-        data = response.json()
-        # 检查基本结构
-        assert isinstance(data, dict)
-
-    def test_update_settings_valid(self, client):
-        """测试更新设置（有效请求）"""
-        response = client.post(
-            "/api/settings",
-            json={"llm_model": "claude-3-sonnet"}
-        )
-        assert response.status_code == 200
+class TestRetiredSettings:
+    def test_no_management_routes_or_library_export(self, client, db):
+        routes = {
+            (route.path, method)
+            for route in client.app.routes
+            for method in getattr(route, "methods", ())
+            if route.path in ("/api/settings", "/api/export") or route.path.startswith("/api/agent-profiles")
+        }
+        assert routes == {
+            ("/api/agent-profiles", "GET"),
+            ("/api/agent-profiles/{profile_id}/analysis-defaults", "GET"),
+        }
+        profiles = db.get_agent_profiles()
+        prefs = db.general_settings()
+        path = "/api/agent-profiles/" + profiles[0]["id"]
+        for method, url in [
+            ("GET", "/api/settings"), ("POST", "/api/settings"), ("GET", "/api/export"),
+            ("POST", "/api/agent-profiles"), ("GET", path), ("PUT", path),
+            ("DELETE", path), ("POST", path + "/duplicate"),
+        ]:
+            response = client.request(method, url, json={"name": "unwanted", "analysis_depth": "deep"})
+            assert response.status_code in (404, 405), (method, url)
+        assert db.get_agent_profiles() == profiles
+        assert db.general_settings() == prefs
 
 
 # =============================================================================
 # Input Validation Tests (Phase 1)
 # =============================================================================
 
+
 class TestInputValidation:
     """输入验证测试（Phase 1 安全性）"""
 
-    def test_crawl_request_validation(self, client):
-        """测试爬取请求验证"""
-        # 空请求体是有效的（使用默认值）
-        response = client.post("/api/crawl", json={})
-        assert response.status_code == 200
+    @pytest.mark.parametrize("limit", [-1, 0, 101])
+    def test_crawl_request_validation(self, client, limit):
+        with patch(
+            "src.agents.crawlers.ArxivAdapter.discover", new_callable=AsyncMock, return_value=[]
+        ) as fetch:
+            response = client.post("/api/crawl/manual", json={"maxResults": limit})
+            assert response.status_code == 422
+            fetch.assert_not_awaited()
 
-        # 无效的 max_results
-        response = client.post(
-            "/api/crawl",
-            json={"source": "arxiv", "max_results": -1}
-        )
-        assert response.status_code == 422
-
-        # 无效的 source 值
-        response = client.post(
-            "/api/crawl",
-            json={"source": "invalid_source", "max_results": 10}
-        )
-        assert response.status_code == 422
-
-    def test_search_request_validation(self, client):
-        """测试搜索请求验证"""
-        # 缺少必需字段
-        response = client.post("/api/search", json={})
-        assert response.status_code == 422
-
-        # 空查询
-        response = client.post(
-            "/api/search",
-            json={"query": ""}
-        )
-        assert response.status_code == 422
+    @pytest.mark.parametrize("query", ["limit=-1", "offset=-1"])
+    def test_search_request_validation(self, client, query):
+        assert client.get(f"/api/papers?{query}").status_code == 422
 
     def test_report_request_validation(self, client):
-        """测试报告请求验证"""
-        # 无效的报告类型
-        response = client.post(
-            "/api/report/generate",
-            json={"report_type": "invalid_type"}
-        )
-        assert response.status_code == 422
+        assert client.post("/api/analysis/runs", json={}).status_code == 422
 
 
 # =============================================================================
 # Error Handling Tests
 # =============================================================================
+
 
 class TestErrorHandling:
     """错误处理测试"""
@@ -365,9 +292,9 @@ class TestErrorHandling:
     def test_invalid_json(self, client):
         """测试无效 JSON"""
         response = client.post(
-            "/api/crawl",
+            "/api/crawl/manual",
             content="invalid json",
-            headers={"Content-Type": "application/json"}
+            headers={"Content-Type": "application/json"},
         )
         assert response.status_code == 422
 
@@ -376,6 +303,7 @@ class TestErrorHandling:
 # CORS Tests
 # =============================================================================
 
+
 class TestCORS:
     """CORS 测试"""
 
@@ -383,10 +311,10 @@ class TestCORS:
         """测试 CORS 头存在"""
         response = client.options(
             "/api/stats",
-            headers={"Origin": "http://localhost:3000"}
+            headers={"Origin": "http://localhost:5000", "Access-Control-Request-Method": "GET"},
         )
-        # FastAPI 会处理 OPTIONS 请求
-        assert response.status_code in [200, 405]
+        assert response.headers["access-control-allow-origin"] == "http://localhost:5000"
+        assert response.status_code == 200
 
 
 # =============================================================================

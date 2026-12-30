@@ -1,0 +1,63 @@
+{
+  "name": "paperagent-desktop",
+  "version": "1.0.0",
+  "description": "PaperAgent Windows Desktop Client (Electron shell)",
+  "main": "main.js",
+  "private": true,
+  "author": "PaperAgent",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.paperagent.desktop",
+    "productName": "PaperAgent",
+    "directories": {
+      "output": "../build-out/installer"
+    },
+    "files": [
+      "main.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../build-out/dist/paperagent-backend",
+        "to": "backend"
+      },
+      {
+        "from": "../build-out/pyruntime",
+        "to": "pyruntime",
+        "filter": [
+          "**/*",
+          "!Scripts/**",
+          "!Lib/site-packages/pip/**",
+          "!Lib/site-packages/pip-*.dist-info/**",
+          "!**/__pycache__/**"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "artifactName": "PaperAgent-Setup-${version}-${arch}.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "PaperAgent"
+    },
+    "compression": "normal"
+  }
+}

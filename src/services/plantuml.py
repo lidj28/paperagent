@@ -11,7 +11,6 @@ import hashlib
 import logging
 from pathlib import Path
 from typing import Literal, Optional
-from urllib.parse import quote
 
 import httpx
 
@@ -135,24 +134,6 @@ class PlantUMLService:
             response.raise_for_status()
             return response.content
 
-    def render_sync(
-        self,
-        uml_code: str,
-        format: Literal["svg", "png"] = "svg",
-        *,
-        use_cache: bool = True,
-    ) -> bytes:
-        """同步渲染（用于非异步上下文）"""
-        import asyncio
-
-        try:
-            loop = asyncio.get_event_loop()
-        except RuntimeError:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-
-        return loop.run_until_complete(self.render(uml_code, format, use_cache=use_cache))
-
     def get_cached(self, uml_code: str, format: str = "svg") -> Optional[bytes]:
         """获取缓存的渲染结果"""
         code_hash = self._get_code_hash(uml_code)
@@ -181,28 +162,3 @@ class PlantUMLService:
             "total_size_bytes": total_size,
             "cache_dir": str(self.cache_dir),
         }
-
-
-# ==================== Utility Functions ====================
-
-def is_plantuml(code: str) -> bool:
-    """检测代码是否为 PlantUML"""
-    code_lower = code.strip().lower()
-    return (
-        code_lower.startswith("@startuml") or
-        code_lower.startswith("@startmindmap") or
-        code_lower.startswith("@startwbs") or
-        code_lower.startswith("@startgantt") or
-        code_lower.startswith("@startjson") or
-        code_lower.startswith("@startyaml") or
-        code_lower.startswith("@startsalt") or
-        code_lower.startswith("@startditaa")
-    )
-
-
-def wrap_plantuml(code: str) -> str:
-    """确保代码有 @startuml/@enduml 包裹"""
-    code = code.strip()
-    if not code.lower().startswith("@start"):
-        code = f"@startuml\n{code}\n@enduml"
-    return code

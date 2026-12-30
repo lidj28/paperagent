@@ -1,91 +1,14 @@
 /**
- * Skills API — 后端 CRUD + Registry
+ * Skills API — .claude/skills/ 技能包（只读 registry）
  *
- * 所有 Skill 数据持久化到后端 SQLite，
- * 前端不再使用 localStorage。
+ * 技能只有这一种：磁盘上的技能包。模型通过 load_skill / read_skill_file
+ * 渐进式加载，这里的接口让用户核对"模型到底看到了什么"。
+ *
+ * 旧的数据库侧 Skill（本质是助手预设）已并入「助手」，不再有 CRUD。
  */
 import api from './client'
-import type { Skill } from '@/types/skill'
 
 // ==================== Types ====================
-
-export interface SkillCreateRequest {
-  name: string
-  description?: string
-  emoji?: string
-  avatar?: string
-  color?: string
-  systemPrompt?: string
-  promptVariables?: Array<{
-    name: string
-    label: string
-    type?: string
-    default?: string
-    description?: string
-    required?: boolean
-    options?: string[]
-  }>
-  hideContext?: boolean
-  defaultModelId?: string
-  defaultProviderId?: string
-  temperature?: number
-  maxTokens?: number
-  topP?: number
-  frequencyPenalty?: number
-  presencePenalty?: number
-  toolIds?: string[]
-  knowledgeBaseIds?: string[]
-  mcpServerIds?: string[]
-  mcpMode?: string
-  webSearchEnabled?: boolean
-  maxContextMessages?: number
-  contextStrategy?: string
-  includeDateTime?: boolean
-  includeSummary?: boolean
-  contextInstructions?: string
-  outputFormat?: string
-  outputLanguage?: string
-  streamEnabled?: boolean
-  showThinking?: boolean
-  category?: string
-  tags?: string[]
-}
-
-export interface SkillUpdateRequest {
-  name?: string
-  description?: string
-  emoji?: string
-  avatar?: string
-  color?: string
-  system_prompt?: string
-  prompt_variables?: Array<Record<string, unknown>>
-  hide_context?: boolean
-  default_model_id?: string
-  default_provider_id?: string
-  temperature?: number
-  max_tokens?: number
-  top_p?: number
-  frequency_penalty?: number
-  presence_penalty?: number
-  tool_ids?: string[]
-  knowledge_base_ids?: string[]
-  mcp_server_ids?: string[]
-  mcp_mode?: string
-  web_search_enabled?: boolean
-  max_context_messages?: number
-  context_strategy?: string
-  include_date_time?: boolean
-  include_summary?: boolean
-  context_instructions?: string
-  output_format?: string
-  output_language?: string
-  stream_enabled?: boolean
-  show_thinking?: boolean
-  enabled?: boolean
-  category?: string
-  tags?: string[]
-  sort_order?: number
-}
 
 /** .claude/skills/ 目录中的 registry skill */
 export interface RegistrySkill {
@@ -97,81 +20,18 @@ export interface RegistrySkill {
   version?: string
   references: string[]
   scripts: string[]
+  assets: string[]
+  /** 技能包目录（相对项目根） */
+  path?: string
   enabled: boolean
 }
 
-/** Agent-skill 映射（静态配置） */
-export interface AgentSkillMapping {
-  agentId: string
-  agentName: string
-  role: string
-  skills: string[]
-}
-
-export const AGENT_SKILL_MAPPINGS: AgentSkillMapping[] = [
-  { agentId: 'reader_main', agentName: 'Reader', role: 'Literature Agent', skills: ['literature-review'] },
-  { agentId: 'analyst_main', agentName: 'Analyst', role: 'Technical Analyst', skills: ['statistical-analysis', 'transformers'] },
-  { agentId: 'critic_main', agentName: 'Critic', role: 'Quality Reviewer', skills: ['peer-review'] },
-  { agentId: 'evaluator_main', agentName: 'Evaluator', role: 'Final Scorer', skills: ['scholar-evaluation'] },
-  { agentId: 'reporter_main', agentName: 'Reporter', role: 'Document Generator', skills: ['scientific-writing'] },
-]
-
-// ==================== CRUD API ====================
-
-/**
- * 获取所有 Skill（从后端数据库）
- */
-export async function getSkills(): Promise<{ success: boolean; skills: Skill[] }> {
-  const response = await api.get('/skills')
-  return response.data
-}
-
-/**
- * 获取单个 Skill
- */
-export async function getSkill(id: string): Promise<{ success: boolean; skill: Skill }> {
-  const response = await api.get(`/skills/${id}`)
-  return response.data
-}
-
-/**
- * 创建 Skill
- */
-export async function createSkill(data: SkillCreateRequest): Promise<{ success: boolean; skill: Skill }> {
-  const response = await api.post('/skills', data)
-  return response.data
-}
-
-/**
- * 更新 Skill
- */
-export async function updateSkill(id: string, data: SkillUpdateRequest): Promise<{ success: boolean; skill: Skill }> {
-  const response = await api.put(`/skills/${id}`, data)
-  return response.data
-}
-
-/**
- * 删除 Skill
- */
-export async function deleteSkill(id: string): Promise<{ success: boolean }> {
-  const response = await api.delete(`/skills/${id}`)
-  return response.data
-}
-
-/**
- * 复制 Skill
- */
-export async function duplicateSkill(id: string): Promise<{ success: boolean; skill: Skill }> {
-  const response = await api.post(`/skills/${id}/duplicate`)
-  return response.data
-}
-
-/**
- * 记录 Skill 使用
- */
-export async function recordSkillUsage(id: string): Promise<{ success: boolean }> {
-  const response = await api.post(`/skills/${id}/record-usage`)
-  return response.data
+/** 技能包详情：模型 load_skill 拿到的同一份正文 */
+export interface RegistrySkillDetail extends RegistrySkill {
+  /** SKILL.md 去掉 front-matter 的正文 */
+  body: string
+  /** references + scripts + assets 的相对路径清单 */
+  resources: string[]
 }
 
 // ==================== Registry API (.claude/skills/) ====================
@@ -192,20 +52,35 @@ export async function reloadRegistry(): Promise<{ success: boolean; count: numbe
   return response.data
 }
 
-// ==================== Import / Export API ====================
-
 /**
- * 导出 Skill 为可分享的 JSON
+ * 获取单个技能包详情（SKILL.md 正文 + 可读资源清单）
+ *
+ * 拿到的正文与模型 `load_skill(name)` 完全一致，用于核对"模型看到了什么"。
  */
-export async function exportSkillToJson(id: string): Promise<{ success: boolean; data: Record<string, unknown> }> {
-  const response = await api.get(`/skills/${id}/export`)
+export async function getRegistrySkill(
+  name: string
+): Promise<{ success: boolean; skill: RegistrySkillDetail }> {
+  const response = await api.get(`/skills/registry/${encodeURIComponent(name)}`)
   return response.data
 }
 
 /**
- * 从 JSON 数据导入 Skill
+ * 读取技能包内的一个文件（与 read_skill_file 工具共用同一套路径防护）
  */
-export async function importSkillFromJson(data: Record<string, unknown>): Promise<{ success: boolean; skill: Skill }> {
-  const response = await api.post('/skills/import', data)
+export async function readRegistrySkillFile(
+  name: string,
+  path: string,
+  offset = 0
+): Promise<{
+  success: boolean
+  skill: string
+  path: string
+  content: string
+  truncated: boolean
+  next_offset: number | null
+}> {
+  const response = await api.get(`/skills/registry/${encodeURIComponent(name)}/file`, {
+    params: { path, offset },
+  })
   return response.data
 }

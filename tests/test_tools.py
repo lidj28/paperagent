@@ -1,20 +1,16 @@
 """工具系统测试"""
-import pytest
-import asyncio
+from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from src.services.tools import (
-    Tool,
-    ToolCategory,
-    ToolParameter,
-    ToolResult,
-    ToolExecutor,
-    SearchPapersTool,
-    QueryKnowledgeTool,
     ExecuteCodeTool,
-    WebSearchTool,
-    ComparePapersTool,
-    GetCitationsTool,
+    QueryKnowledgeTool,
+    SearchPapersTool,
+    ToolExecutor,
+    ToolResult,
     get_tool_executor,
 )
 
@@ -143,31 +139,81 @@ class TestExecuteCodeTool:
     """测试代码执行工具"""
 
     @pytest.mark.asyncio
+    async def test_plain_scripts_do_not_preload_plotting_library(self, tmp_path):
+        from src.services.database import DatabaseService
+        from src.services.sandbox import SandboxExecutor, sandbox_runtime_info
+
+        if not sandbox_runtime_info()["available"]:
+            pytest.skip("Requires the bundled sandbox runtime")
+        db = DatabaseService(tmp_path / "test.db")
+        executor = SandboxExecutor(db_path=db.db_path, work_dir=tmp_path / "jobs")
+        result = await executor.run_code(
+            "import os, sys\nprint('matplotlib' in sys.modules, os.environ['MPLBACKEND'])",
+            timeout=5,
+        )
+        assert result.status == "success", result.error_message
+        assert result.stdout.strip() == "False Agg"
+
+    @pytest.mark.asyncio
+    async def test_timeout_stops_script_and_releases_audit_db(self, tmp_path):
+        from src.services.database import DatabaseService
+        from src.services.sandbox import SandboxExecutor, sandbox_runtime_info
+
+        if not sandbox_runtime_info()["available"]:
+            pytest.skip("Requires the bundled sandbox runtime")
+        db = DatabaseService(tmp_path / "audit.db")
+        executor = SandboxExecutor(db_path=db.db_path, work_dir=tmp_path / "jobs")
+        result = await executor.run_code("import time; time.sleep(5); print('late')", timeout=1)
+        assert result.status == "timeout"
+        assert result.exit_code is not None
+        assert "late" not in result.stdout
+        with db._connect() as conn:
+            row = conn.execute("SELECT status FROM code_executions WHERE id = ?", (result.job_id,)).fetchone()
+        assert row[0] == "timeout"
+        db.db_path.rename(tmp_path / "closed.db")
+
+    @pytest.mark.asyncio
     async def test_simple_code(self):
+        from src.services.sandbox import sandbox_runtime_info
+
         tool = ExecuteCodeTool()
         result = await tool.execute(
             code="print('Hello, World!')",
             timeout=5,
         )
-        # 注意：由于安全限制(sys.path=[])，可能会失败
-        # 但至少不应该崩溃
+        if sandbox_runtime_info()["available"]:
+            assert result.success, result.error
+            assert result.data["stdout"].strip() == "Hello, World!"
+        else:
+            assert not result.success and result.error
 
     @pytest.mark.asyncio
-    async def test_dangerous_code_blocked(self):
-        tool = ExecuteCodeTool()
+    @pytest.mark.parametrize("network", [True, False])
+    async def test_unapproved_code_is_blocked_before_dispatch(self, tmp_path, network):
+        # 当前入口在管线层统一审批，直接调用工具会绕开真实入口。
+        from src.services.mcp.permissions import MCPPermissionManager
+        from src.services.mcp.pipeline import ToolExecutionPipeline
 
-        # 测试危险代码被阻止
-        dangerous_codes = [
-            "import os; os.system('ls')",
-            "open('/etc/passwd', 'r')",
-            "exec('print(1)')",
-            "__import__('subprocess')",
-        ]
+        permissions = MCPPermissionManager(tmp_path / "permissions.json")
+        pipeline = ToolExecutionPipeline(mcp_manager=MagicMock())
+        with patch("src.services.mcp.pipeline.get_permission_manager", return_value=permissions), \
+             patch.object(pipeline, "_dispatch", new_callable=AsyncMock) as dispatch:
+            result = await pipeline.execute_tool(
+                "execute_code", {"code": "print(123)", "allow_network": network}
+            )
+            assert result.pending_approval and result.approval_server == "builtin"
+            assert result.approval_tool == ("execute_code:network" if network else "execute_code")
+            dispatch.assert_not_awaited()
 
-        for code in dangerous_codes:
-            result = await tool.execute(code=code)
-            assert result.success is False
-            assert "Security violation" in result.error
+    async def test_registry_unavailable_prevents_dispatch(self):
+        from src.services.mcp.pipeline import ToolExecutionPipeline
+
+        pipeline = ToolExecutionPipeline(mcp_manager=MagicMock())
+        with patch("src.services.tools.get_tool_executor", side_effect=RuntimeError("offline")), \
+             patch.object(pipeline, "_dispatch", return_value=("unexpected", False)) as dispatch:
+            result = await pipeline.execute_tool("execute_code", {"code": "print(123)"})
+            assert result.is_error
+            dispatch.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_timeout(self):
@@ -184,58 +230,50 @@ class TestSearchPapersTool:
     """测试论文搜索工具"""
 
     @pytest.mark.asyncio
-    async def test_search_papers_mock(self):
-        """使用mock测试搜索"""
-        tool = SearchPapersTool()
-
-        with patch('src.agents.crawler.Crawler') as MockCrawler:
-            mock_instance = MockCrawler.return_value
-            mock_instance.search = AsyncMock(return_value=[
-                MagicMock(
-                    id="arxiv:2401.00001",
-                    title="Test Paper",
-                    authors=["Author 1"],
-                    abstract="Test abstract",
-                    published_date="2024-01-01",
-                    url="https://arxiv.org/abs/2401.00001",
-                )
-            ])
-
-            result = await tool.execute(
-                query="transformer attention",
-                max_results=5,
+    @pytest.mark.parametrize("source", ["arxiv", "semantic_scholar", "all"])
+    async def test_search_papers_mock(self, source):
+        def paper(title, year):
+            return SimpleNamespace(
+                id=title, title=title, authors=["Author"], abstract="abstract",
+                published_date=datetime(year, 1, 1), url="https://example.org",
             )
 
-            assert result.success is True
-            assert "papers" in result.data
-            assert len(result.data["papers"]) == 1
+        with patch("src.agents.crawlers.ArxivAdapter.search", return_value=[
+            paper("Arxiv", 2025), paper("Old", 2020),
+        ]) as arxiv, patch("src.agents.crawlers.SemanticScholarAdapter.search", return_value=[
+            paper("S2", 2026),
+        ]) as scholar:
+            result = await SearchPapersTool().execute(
+                query="attention", source=source, max_results=5, year_from=2024,
+            )
+            assert result.success
+            expected = {"arxiv": {"Arxiv"}, "semantic_scholar": {"S2"}, "all": {"Arxiv", "S2"}}
+            assert {p["title"] for p in result.data["papers"]} == expected[source]
+            assert arxiv.await_count == int(source != "semantic_scholar")
+            assert scholar.await_count == int(source != "arxiv")
 
 
 class TestQueryKnowledgeTool:
     """测试知识库查询工具"""
+
+    def test_only_advertises_supported_search_parameters(self):
+        tool = QueryKnowledgeTool()
+        assert {parameter.name for parameter in tool.parameters} == {"query", "limit"}
 
     @pytest.mark.asyncio
     async def test_query_knowledge_mock(self):
         """使用mock测试知识库查询"""
         tool = QueryKnowledgeTool()
 
-        with patch('src.services.knowledge.get_knowledge_base') as mock_kb:
-            mock_instance = mock_kb.return_value
-            mock_instance.search_similar_papers = MagicMock(return_value=[
-                (MagicMock(
-                    paper_id="test_id",
-                    title="Test Paper",
-                    methods=["method1", "method2"],
-                ), 0.85)
-            ])
-
-            result = await tool.execute(
-                query="attention mechanism",
-                limit=5,
+        with patch("src.services.knowledge_base.get_knowledge_base_service") as factory:
+            kb = factory.return_value
+            kb.list_knowledge_bases.return_value = [{"id": "insights", "name": "Paper Insights"}]
+            kb.search = AsyncMock(return_value=[{"title": "Result"}])
+            result = await tool.execute(query="attention mechanism", limit=5)
+            assert result.success and result.data["results"] == [{"title": "Result"}]
+            kb.search.assert_awaited_once_with(
+                base_id="insights", query="attention mechanism", top_k=5, threshold=0.4,
             )
-
-            assert result.success is True
-            assert "results" in result.data
 
 
 class TestToolStats:

@@ -156,7 +156,9 @@ onUnmounted(() => {
     </div>
 
     <div v-else-if="!collapsed" class="thinking-content">
-      <MarkdownRenderer :content="block.content" class="thinking-markdown" />
+      <!-- 流式期间纯文本渲染（文本节点增量更新，避免整块 v-html 重排 + markdown 重解析）；完成后再渲染 markdown -->
+      <div v-if="block.status === 'streaming'" class="thinking-plain">{{ block.content }}</div>
+      <MarkdownRenderer v-else :content="block.content" class="thinking-markdown" />
       <span v-if="isThinking" class="thinking-cursor"></span>
     </div>
   </div>
@@ -309,6 +311,15 @@ onUnmounted(() => {
   border-top: 1px solid color-mix(in srgb, #a855f7 10%, var(--c-border));
   max-height: 360px;
   overflow-y: auto;
+}
+
+/* 流式期间的纯文本渲染，视觉上与 markdown 版一致的灰度紧凑风格 */
+.thinking-plain {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.82rem;
+  line-height: 1.6;
+  color: var(--c-text-muted);
 }
 
 /* Markdown inside thinking block: muted, compact */

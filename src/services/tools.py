@@ -17,8 +17,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import subprocess
-import tempfile
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -26,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Optional, TypeVar
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
@@ -74,7 +72,66 @@ OFFICIAL_DOMAIN_WHITELIST: set[str] = {
     # 搜索引擎 (受限)
     "html.duckduckgo.com",
     "duckduckgo.com",
+    "api.tavily.com",
+    "api.search.brave.com",
+    "api.bing.microsoft.com",
+    # 常用技术资料站（fetch_url 默认可读）
+    "github.com",
+    "raw.githubusercontent.com",
+    "huggingface.co",
+    "en.wikipedia.org",
+    "zh.wikipedia.org",
 }
+
+# 合并白名单缓存（内置 + 用户自定义追加，见设置页「联网搜索」）
+_whitelist_cache: tuple[float, frozenset] = (0.0, frozenset())
+_WHITELIST_CACHE_TTL = 30.0
+# 域名策略 + 黑名单缓存（同一 TTL；保存配置时统一失效）
+_policy_cache: tuple[float, str, frozenset] = (0.0, "", frozenset())
+
+
+def get_domain_whitelist() -> frozenset:
+    """内置白名单 + 用户自定义白名单（web_search_config.custom_whitelist），30s 缓存"""
+    global _whitelist_cache
+    now = time.time()
+    cached_at, cached = _whitelist_cache
+    if now - cached_at < _WHITELIST_CACHE_TTL and cached:
+        return cached
+    merged = set(OFFICIAL_DOMAIN_WHITELIST)
+    try:
+        from src.services.web_search import get_web_search_service
+        merged.update(get_web_search_service().get_custom_whitelist())
+    except Exception as e:
+        logger.warning(f"读取自定义域名白名单失败: {e}")
+    result = frozenset(merged)
+    _whitelist_cache = (now, result)
+    return result
+
+
+def get_domain_policy() -> tuple[str, frozenset]:
+    """(策略, 黑名单)。策略 open = 公网默认放行；whitelist = 仅放行白名单。30s 缓存"""
+    global _policy_cache
+    now = time.time()
+    cached_at, policy, blacklist = _policy_cache
+    if now - cached_at < _WHITELIST_CACHE_TTL and policy:
+        return policy, blacklist
+    resolved, denied = "open", frozenset()
+    try:
+        from src.services.web_search import get_web_search_service
+        service = get_web_search_service()
+        resolved = service.get_domain_policy()
+        denied = frozenset(service.get_domain_blacklist())
+    except Exception as e:
+        logger.warning(f"读取域名策略失败，按 open 处理: {e}")
+    _policy_cache = (now, resolved, denied)
+    return resolved, denied
+
+
+def invalidate_whitelist_cache() -> None:
+    """白名单配置保存后立即失效缓存（保存即生效）"""
+    global _whitelist_cache, _policy_cache
+    _whitelist_cache = (0.0, frozenset())
+    _policy_cache = (0.0, "", frozenset())
 
 
 class ToolSecurityLevel(str, Enum):
@@ -104,10 +161,6 @@ ROLE_TOOL_PERMISSIONS: dict[str, dict] = {
         "categories": ["knowledge", "data"],
         "security_levels": [ToolSecurityLevel.SAFE],
     },
-    "synthesizer": {
-        "categories": ["knowledge", "search", "data"],
-        "security_levels": [ToolSecurityLevel.SAFE, ToolSecurityLevel.NETWORK],
-    },
     "coordinator": {
         "categories": ["search", "knowledge", "code", "web", "data"],
         "security_levels": list(ToolSecurityLevel),
@@ -121,26 +174,6 @@ ROLE_TOOL_PERMISSIONS: dict[str, dict] = {
         "categories": ["knowledge", "search"],
         "security_levels": [ToolSecurityLevel.SAFE, ToolSecurityLevel.NETWORK],
     },
-}
-
-
-# 管道阶段工具白名单
-STAGE_TOOL_ALLOWLIST: dict[str, list[str]] = {
-    "triage":    [],  # 无工具，必须快
-    "read":      ["search_papers_s2", "search_analyzed_papers"],
-    "analyze":   [
-        "search_papers_s2", "verify_citation", "assess_novelty",
-        "get_benchmarks", "query_knowledge", "web_search", "execute_code",
-        "search_analyzed_papers",
-    ],
-    "critique":  [
-        "get_citations_s2", "get_impact_metrics", "get_fwci_score",
-        "verify_citation", "query_knowledge", "search_analyzed_papers",
-    ],
-    "evaluate":  [],  # 纯聚合
-    "recommend": [
-        "query_knowledge", "get_recommendations_s2", "get_citations_s2",
-    ],
 }
 
 
@@ -245,11 +278,6 @@ class ToolAuditLog:
             "avg_execution_time": total_time / len(self._records),
             "retention_days": self.retention_days,
         }
-
-    def export_for_diagnostic(self) -> list[dict]:
-        """导出用于诊断包 (脱敏)"""
-        return [r.to_dict() for r in self._records[-500:]]
-
 
 class DuplicateCallDetector:
     """重复调用检测器"""
@@ -472,17 +500,34 @@ class SearchPapersTool(Tool):
         max_results = kwargs.get("max_results", 5)
 
         try:
-            # 使用 SemanticScholarAdapter 搜索论文
-            from src.agents.crawlers.semantic_scholar import SemanticScholarAdapter
+            from src.agents.crawlers import ArxivAdapter, SemanticScholarAdapter
 
-            adapter = SemanticScholarAdapter()
-            papers = await adapter.search(
-                query=query,
-                max_results=max_results,
+            sources = {"arxiv": ArxivAdapter, "semantic_scholar": SemanticScholarAdapter}
+            if source != "all" and source not in sources:
+                raise ValueError(f"不支持的论文来源: {source}")
+            adapters = sources.values() if source == "all" else [sources[source]]
+            limit = max(1, min(100, int(max_results)))
+            year_from = int(kwargs.get("year_from") or 0)
+            batches = await asyncio.gather(
+                *(adapter().search(query=query, max_results=limit) for adapter in adapters),
+                return_exceptions=True,
             )
+            valid = [batch for batch in batches if isinstance(batch, list)]
+            if not valid:
+                raise RuntimeError(f"论文检索失败: {batches[0]}")
 
+            # 交错合并两路排名，避免第一个源占满名额。
+            from itertools import zip_longest
+            papers = (paper for row in zip_longest(*valid) for paper in row if paper)
             results = []
-            for paper in papers[:max_results]:
+            seen = set()
+            for paper in papers:
+                if year_from and (not paper.published_date or paper.published_date.year < year_from):
+                    continue
+                key = " ".join(paper.title.casefold().split()) or paper.id
+                if key in seen:
+                    continue
+                seen.add(key)
                 results.append({
                     "id": paper.id,
                     "title": paper.title,
@@ -491,6 +536,8 @@ class SearchPapersTool(Tool):
                     "year": str(paper.published_date.year) if paper.published_date else None,
                     "url": paper.url,
                 })
+                if len(results) == limit:
+                    break
 
             elapsed = time.time() - start
             self._total_time += elapsed
@@ -519,21 +566,13 @@ class QueryKnowledgeTool(Tool):
     def __init__(self):
         super().__init__(
             name="query_knowledge",
-            description="查询已分析过的论文知识库。可以查找之前分析过的论文、方法、结论等信息。",
+            description="在名为 Paper Insights 的知识库中混合检索论文。检索当前项目的分析报告请使用 search_analyzed_papers。",
             category=ToolCategory.KNOWLEDGE,
             parameters=[
                 ToolParameter(
                     name="query",
                     type="string",
                     description="查询内容，如 '使用LoRA的论文' 或 'attention优化方法'",
-                ),
-                ToolParameter(
-                    name="query_type",
-                    type="string",
-                    description="查询类型",
-                    required=False,
-                    enum=["semantic", "keyword", "paper_id"],
-                    default="semantic",
                 ),
                 ToolParameter(
                     name="limit",
@@ -551,7 +590,6 @@ class QueryKnowledgeTool(Tool):
         self._call_count += 1
 
         query = kwargs.get("query", "")
-        query_type = kwargs.get("query_type", "semantic")
         limit = kwargs.get("limit", 5)
 
         try:
@@ -572,7 +610,7 @@ class QueryKnowledgeTool(Tool):
                 self._total_time += elapsed
                 return ToolResult(
                     success=True,
-                    data={"results": [], "query": query, "note": "No Paper Insights knowledge base found yet. No papers have been analyzed."},
+                    data={"results": [], "query": query, "note": "No knowledge base named Paper Insights was found."},
                     execution_time=elapsed,
                 )
 
@@ -616,7 +654,7 @@ class SearchAnalyzedPapersTool(Tool):
         super().__init__(
             name="search_analyzed_papers",
             description=(
-                "Search previously analyzed papers by semantic similarity. "
+                "Search saved deep reports by matching terms and use the legacy semantic index as a fallback. "
                 "Returns titles, scores, key findings, and methodology summaries "
                 "of related papers from the analysis history. Use this to find "
                 "related work, compare methodologies, and provide cross-references."
@@ -651,11 +689,30 @@ class SearchAnalyzedPapersTool(Tool):
         self._call_count += 1
 
         query = kwargs.get("query", "")
-        top_k = min(int(kwargs.get("top_k", 5)), 10)  # 硬上限 10
-        threshold = float(kwargs.get("threshold", 0.6))
-
         try:
+            from src.services.analysis.history import search_reports
+            from src.services.analysis.state import current_state
+            from src.services.database import get_database
             from src.services.knowledge_base import get_knowledge_base_service
+
+            state = current_state()
+            cap = min(state.history_top_k, 20) if state else 20
+            if cap <= 0:
+                return ToolResult(success=False, data=None, error="本次未启用历史检索")
+            top_k = min(max(1, int(kwargs.get("top_k", 5))), cap)
+            threshold = float(kwargs.get("threshold", 0.6))
+            exclude_id = state.paper_id if state else kwargs.get("exclude_id")
+            if not 0 <= threshold <= 1:
+                return ToolResult(success=False, data=None, error="相似度阈值必须在 0 和 1 之间")
+            local = await asyncio.to_thread(
+                search_reports, get_database(), query, top_k, exclude_id, threshold=threshold,
+            )
+            if local:
+                elapsed = time.time() - start
+                self._total_time += elapsed
+                return ToolResult(success=True, execution_time=elapsed, data={
+                    "results": local, "query": query, "returned": len(local), "source": "local_reports",
+                })
 
             kb_service = get_knowledge_base_service()
 
@@ -675,7 +732,7 @@ class SearchAnalyzedPapersTool(Tool):
                     data={
                         "results": [],
                         "query": query,
-                        "note": "No analyzed papers yet. The Paper Insights knowledge base will be populated as papers are analyzed.",
+                        "note": "No matching saved reports or legacy index.",
                     },
                     execution_time=elapsed,
                 )
@@ -695,11 +752,14 @@ class SearchAnalyzedPapersTool(Tool):
             MAX_TOTAL_CHARS = 2000  # 总 token 预算约 2000 字符
 
             for r in raw_results[:top_k]:
+                if exclude_id and (r.get("metadata") or {}).get("paper_id") == exclude_id:
+                    continue
                 if total_chars >= MAX_TOTAL_CHARS:
                     break
                 content = r.get("content", "")[:MAX_CONTENT_PER_RESULT]
                 total_chars += len(content)
                 formatted.append({
+                    "paper_id": r.get("metadata", {}).get("paper_id"),
                     "title": r.get("metadata", {}).get("title", r.get("title", "")),
                     "similarity": round(r.get("score", 0.0), 3),
                     "content_preview": content,
@@ -764,10 +824,6 @@ class GetCitationsTool(Tool):
         include_citing = kwargs.get("include_citing", False)
 
         try:
-            from src.agents.crawlers.semantic_scholar import SemanticScholarAdapter
-
-            adapter = SemanticScholarAdapter()
-
             # 解析paper_id
             if paper_id.startswith("arxiv:"):
                 import re
@@ -826,34 +882,54 @@ class GetCitationsTool(Tool):
 
 
 class ExecuteCodeTool(Tool):
-    """代码执行工具（安全沙箱）"""
+    """在内嵌 Python 沙箱里执行代码。
+
+    执行本身全部交给 src/services/sandbox（独立解释器进程 + 环境变量白名单 +
+    Job Object 资源上限 + 超时 + 默认禁网）。这里只负责参数校验与结果整形。
+
+    这个类以前是「关键字黑名单 + sys.path=[] + subprocess.run(['python', ...])」：
+    黑名单加个空格就绕过；清空 sys.path 让 numpy 之类全都不可用；裸 "python"
+    在打包后的用户机器上根本不存在 —— 也就是说它既不安全也不能用。隔离现在
+    靠进程与操作系统，不靠字符串匹配。
+
+    security_level=CODE_EXEC 是审批闸门的判据：ToolExecutionPipeline 会据此
+    向用户申请授权（伪 server 名 "builtin"），默认必须先问。
+    """
 
     def __init__(self):
         super().__init__(
             name="execute_code",
-            description="在安全沙箱中执行Python代码片段，用于验证论文中的算法或公式。仅支持纯计算，不支持网络和文件操作。",
+            description=(
+                "在隔离的 Python 沙箱中执行代码，用于数值计算、数据分析与画图。"
+                "可用 numpy / scipy / pandas / matplotlib / seaborn。"
+                "工作目录是一次性的临时目录，写出的文件会被收集并返回。"
+                "默认禁止网络访问；确实需要联网时把 allow_network 设为 true"
+                "（会单独向用户申请授权）。每次执行都需要用户批准。"
+            ),
             category=ToolCategory.CODE,
             parameters=[
                 ToolParameter(
                     name="code",
                     type="string",
-                    description="要执行的Python代码",
+                    description="要执行的 Python 代码。用 print() 输出结果。",
                 ),
                 ToolParameter(
                     name="timeout",
                     type="number",
-                    description="超时时间（秒）",
+                    description="超时时间（秒），最大 60",
                     required=False,
-                    default=5,
+                    default=30,
+                ),
+                ToolParameter(
+                    name="allow_network",
+                    type="boolean",
+                    description="是否允许访问网络，默认 false。开启会触发一次单独的用户授权。",
+                    required=False,
+                    default=False,
                 ),
             ],
             security_level=ToolSecurityLevel.CODE_EXEC,
         )
-        # 允许的模块白名单
-        self._allowed_modules = {
-            "math", "numpy", "statistics", "itertools",
-            "functools", "collections", "random",
-        }
 
     async def execute(self, **kwargs) -> ToolResult:
         import time
@@ -861,96 +937,147 @@ class ExecuteCodeTool(Tool):
         self._call_count += 1
 
         code = kwargs.get("code", "")
-        timeout = kwargs.get("timeout", 5)
+        if not code or not code.strip():
+            elapsed = time.time() - start
+            self._total_time += elapsed
+            return ToolResult(success=False, data=None, error="code 不能为空", execution_time=elapsed)
 
+        from src.services.sandbox import get_sandbox_executor
+
+        result = await get_sandbox_executor().run_code(
+            code,
+            timeout=int(kwargs.get("timeout") or 30),
+            allow_network=bool(kwargs.get("allow_network")),
+        )
+        elapsed = time.time() - start
+        self._total_time += elapsed
+        return _sandbox_result_to_tool_result(result, elapsed)
+
+
+class RunSkillScriptTool(Tool):
+    """执行技能包里的 scripts/*.py。
+
+    路径校验复用 SkillsRegistry.read_resource 的同一套规则（resolve 后必须落在
+    技能目录内），不另造一套 —— 目录穿越只在一个地方防，才不会漏。
+    """
+
+    def __init__(self):
+        super().__init__(
+            name="run_skill_script",
+            description=(
+                "执行某个技能包 scripts/ 目录下的 Python 脚本。"
+                "先用 load_skill 查看技能包里有哪些脚本、以及它们的命令行用法，"
+                "再用本工具运行。脚本在与 execute_code 相同的隔离沙箱中执行，"
+                "每次执行都需要用户批准。"
+            ),
+            category=ToolCategory.CODE,
+            parameters=[
+                ToolParameter(name="skill", type="string", description="技能包名称"),
+                ToolParameter(
+                    name="script",
+                    type="string",
+                    description="脚本相对技能包目录的路径，如 scripts/calculate_scores.py",
+                ),
+                ToolParameter(
+                    name="args",
+                    type="array",
+                    description="传给脚本的命令行参数列表",
+                    required=False,
+                    default=None,
+                ),
+                ToolParameter(
+                    name="timeout",
+                    type="number",
+                    description="超时时间（秒），最大 60",
+                    required=False,
+                    default=30,
+                ),
+            ],
+            security_level=ToolSecurityLevel.CODE_EXEC,
+        )
+
+    async def execute(self, **kwargs) -> ToolResult:
+        import time
+        start = time.time()
+        self._call_count += 1
+
+        skill_name = (kwargs.get("skill") or "").strip()
+        rel_path = (kwargs.get("script") or "").strip()
+
+        def _fail(msg: str) -> ToolResult:
+            elapsed = time.time() - start
+            self._total_time += elapsed
+            return ToolResult(success=False, data=None, error=msg, execution_time=elapsed)
+
+        if not skill_name or not rel_path:
+            return _fail("skill 与 script 均为必填")
+
+        from src.services.skills_registry import get_skills_registry
+
+        registry = get_skills_registry()
+        skill = registry.get_skill(skill_name)
+        if skill is None or not skill.path:
+            return _fail(f"技能包不存在：{skill_name}")
+
+        skill_root = Path(skill.path).resolve()
         try:
-            # 安全检查
-            dangerous_patterns = [
-                "import os", "import sys", "import subprocess",
-                "open(", "exec(", "eval(", "__import__",
-                "import socket", "import requests", "import urllib",
-            ]
+            target = (skill_root / rel_path).resolve()
+        except (OSError, ValueError) as e:
+            return _fail(f"脚本路径无效：{e}")
 
-            for pattern in dangerous_patterns:
-                if pattern in code:
-                    elapsed = time.time() - start
-                    self._total_time += elapsed
-                    return ToolResult(
-                        success=False,
-                        data=None,
-                        error=f"Security violation: {pattern} not allowed",
-                        execution_time=elapsed,
-                    )
+        # 目录穿越防护 —— 与 SkillsRegistry.read_resource 同一套判断
+        if not target.is_relative_to(skill_root):
+            return _fail(f"脚本路径越界（必须在技能包目录内）：{rel_path}")
+        if target.suffix.lower() != ".py":
+            return _fail(f"只能执行 .py 脚本，收到：{rel_path}")
+        if not target.is_file():
+            return _fail(f"脚本不存在：{rel_path}")
 
-            # 在子进程中执行
-            with tempfile.NamedTemporaryFile(
-                mode='w',
-                suffix='.py',
-                delete=False,
-                encoding='utf-8'
-            ) as f:
-                # 添加安全包装
-                safe_code = f"""
-import sys
-sys.path = []  # 清空模块路径，只允许内置模块
+        raw_args = kwargs.get("args") or []
+        if isinstance(raw_args, str):
+            raw_args = [raw_args]
+        argv = [str(a) for a in raw_args]
 
-# 执行用户代码
-{code}
-"""
-                f.write(safe_code)
-                temp_path = f.name
+        from src.services.sandbox import get_sandbox_executor
 
-            try:
-                result = subprocess.run(
-                    ["python", temp_path],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    cwd=tempfile.gettempdir(),
-                )
+        result = await get_sandbox_executor().run_script(
+            target,
+            argv=argv,
+            timeout=int(kwargs.get("timeout") or 30),
+            allow_network=False,
+        )
+        elapsed = time.time() - start
+        self._total_time += elapsed
+        return _sandbox_result_to_tool_result(result, elapsed)
 
-                elapsed = time.time() - start
-                self._total_time += elapsed
 
-                if result.returncode == 0:
-                    return ToolResult(
-                        success=True,
-                        data={
-                            "stdout": result.stdout[:2000],
-                            "stderr": result.stderr[:500] if result.stderr else None,
-                        },
-                        execution_time=elapsed,
-                    )
-                else:
-                    return ToolResult(
-                        success=False,
-                        data=None,
-                        error=result.stderr[:500],
-                        execution_time=elapsed,
-                    )
+def _sandbox_result_to_tool_result(result, elapsed: float) -> ToolResult:
+    """把 SandboxResult 转成 ToolResult。
 
-            finally:
-                Path(temp_path).unlink(missing_ok=True)
+    失败时把 stdout/stderr 一并放进 data —— 模型需要看到 traceback 才能改代码，
+    只给一句 error 等于让它盲改。
+    """
+    data = {
+        "stdout": result.stdout,
+        "stderr": result.stderr,
+        "exit_code": result.exit_code,
+        "duration_ms": result.duration_ms,
+        "files_produced": [
+            {"name": f["name"], "size": f["size"]} for f in result.files_produced
+        ],
+    }
+    if result.stdout_truncated or result.stderr_truncated:
+        data["truncated"] = True
 
-        except subprocess.TimeoutExpired:
-            elapsed = time.time() - start
-            self._total_time += elapsed
-            return ToolResult(
-                success=False,
-                data=None,
-                error=f"Execution timed out after {timeout}s",
-                execution_time=elapsed,
-            )
-        except Exception as e:
-            elapsed = time.time() - start
-            self._total_time += elapsed
-            logger.error(f"ExecuteCodeTool error: {e}")
-            return ToolResult(
-                success=False,
-                data=None,
-                error=str(e),
-                execution_time=elapsed,
-            )
+    if result.status == "success":
+        return ToolResult(success=True, data=data, execution_time=elapsed)
+
+    return ToolResult(
+        success=False,
+        data=data,
+        error=result.error_message or f"执行失败（status={result.status}）",
+        execution_time=elapsed,
+    )
 
 
 class WebSearchTool(Tool):
@@ -978,9 +1105,8 @@ class WebSearchTool(Tool):
                 ToolParameter(
                     name="max_results",
                     type="number",
-                    description="最大结果数",
+                    description="可选，最多返回的结果数，不超过用户设置的上限",
                     required=False,
-                    default=5,
                 ),
             ],
             security_level=ToolSecurityLevel.NETWORK,
@@ -993,45 +1119,27 @@ class WebSearchTool(Tool):
 
         query = kwargs.get("query", "")
         search_type = kwargs.get("search_type", "general")
-        max_results = kwargs.get("max_results", 5)
+        max_results = kwargs.get("max_results")
+
+        # 搜索类型 → 查询修饰（提供商无关）
+        if search_type == "github":
+            query = f"{query} site:github.com"
+        elif search_type == "papers":
+            query = f"{query} site:arxiv.org OR site:openreview.net"
+        elif search_type == "news":
+            query = f"{query} news"
 
         try:
-            # 使用DuckDuckGo搜索（无需API key）
-            import aiohttp
+            # 统一走联网搜索服务：读取用户配置的提供商，失败自动降级 DDG
+            from src.services.web_search import get_web_search_service
 
-            # 构建搜索URL
-            if search_type == "github":
-                query = f"{query} site:github.com"
-            elif search_type == "papers":
-                query = f"{query} site:arxiv.org OR site:openreview.net"
-            elif search_type == "news":
-                query = f"{query} news"
-
-            # 使用DuckDuckGo HTML搜索
-            url = "https://html.duckduckgo.com/html/"
-            data = {"q": query}
-
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, data=data, timeout=10) as resp:
-                    if resp.status == 200:
-                        html = await resp.text()
-                        # 简单解析结果
-                        results = self._parse_ddg_results(html, max_results)
-
-                        elapsed = time.time() - start
-                        self._total_time += elapsed
-                        return ToolResult(
-                            success=True,
-                            data={"results": results, "query": query},
-                            execution_time=elapsed,
-                        )
+            data = await get_web_search_service().search(query=query, max_results=max_results)
 
             elapsed = time.time() - start
             self._total_time += elapsed
             return ToolResult(
-                success=False,
-                data=None,
-                error="Search failed",
+                success=True,
+                data=data,
                 execution_time=elapsed,
             )
 
@@ -1046,22 +1154,181 @@ class WebSearchTool(Tool):
                 execution_time=elapsed,
             )
 
-    def _parse_ddg_results(self, html: str, max_results: int) -> list[dict]:
-        """解析DuckDuckGo搜索结果"""
+
+class FetchUrlTool(Tool):
+    """网页正文抓取工具 — 读取白名单域名的网页并提取正文文本
+
+    白名单 = 内置默认 + 用户在设置页「联网搜索」追加的域名，
+    由 GovernedToolExecutor 在执行前校验 url 参数；
+    本工具自身再做协议/私网 IP/重定向落点复查。
+    """
+
+    MAX_BYTES = 2 * 1024 * 1024  # 响应体上限 2MB
+    HARD_MAX_LENGTH = 20000      # 提取文本硬上限
+
+    def __init__(self):
+        super().__init__(
+            name="fetch_url",
+            description=(
+                "抓取网页并提取正文文本。用于阅读搜索结果指向的页面、"
+                "项目主页、博客文章等。可访问公网 http/https 域名"
+                "（私网地址与用户黑名单域名会被拒绝）。"
+            ),
+            category=ToolCategory.WEB,
+            parameters=[
+                ToolParameter(
+                    name="url",
+                    type="string",
+                    description="要抓取的网页 URL（http/https）",
+                ),
+                ToolParameter(
+                    name="max_length",
+                    type="number",
+                    description="返回正文的最大字符数",
+                    required=False,
+                    default=5000,
+                ),
+            ],
+            security_level=ToolSecurityLevel.NETWORK,
+        )
+
+    @staticmethod
+    def _is_private_host(host: str) -> bool:
+        """拒绝私网/环回地址，防 SSRF"""
+        import ipaddress
+        try:
+            ip = ipaddress.ip_address(host)
+            return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+        except ValueError:
+            return host.lower() in ("localhost",)
+
+    async def execute(self, **kwargs) -> ToolResult:
+        import time as _time
+        from urllib.parse import urlparse as _urlparse
+
+        start = _time.time()
+        self._call_count += 1
+
+        url = str(kwargs.get("url", "")).strip()
+        try:
+            max_length = min(int(kwargs.get("max_length", 5000)), self.HARD_MAX_LENGTH)
+        except (TypeError, ValueError):
+            max_length = 5000
+
+        def _fail(error: str) -> ToolResult:
+            elapsed = _time.time() - start
+            self._total_time += elapsed
+            return ToolResult(success=False, data=None, error=error, execution_time=elapsed)
+
+        try:
+            from src.services.web_search import get_web_search_service, _BROWSER_HEADERS
+
+            if not get_web_search_service().is_fetch_url_enabled():
+                return _fail("网页抓取已在设置中禁用（设置 → 联网搜索）")
+
+            parsed = _urlparse(url)
+            if parsed.scheme not in ("http", "https"):
+                return _fail(f"仅支持 http/https URL: {url or '(空)'}")
+            host = (parsed.hostname or "").lower()
+            if not host or self._is_private_host(host):
+                return _fail(f"禁止访问私网/环回地址: {host}")
+
+            import aiohttp
+
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    url,
+                    headers={**_BROWSER_HEADERS, "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9"},
+                    timeout=aiohttp.ClientTimeout(total=20),
+                    max_redirects=5,
+                ) as resp:
+                    # 重定向落点复查：私网防护 + 黑名单/严格模式再判一次
+                    final_host = (resp.url.host or "").lower()
+                    if self._is_private_host(final_host):
+                        return _fail(f"重定向目标为私网地址: {final_host}")
+                    policy, blacklist = get_domain_policy()
+                    if any(final_host == d or final_host.endswith(f".{d}") for d in blacklist):
+                        return _fail(f"重定向目标 '{final_host}' 在用户黑名单中（设置 → 联网搜索）")
+                    if policy == "whitelist" and not any(
+                        final_host == allowed or final_host.endswith(f".{allowed}")
+                        for allowed in get_domain_whitelist()
+                    ):
+                        return _fail(
+                            f"重定向目标 '{final_host}' 不在白名单内（当前为严格模式）"
+                        )
+
+                    if resp.status != 200:
+                        return _fail(f"HTTP {resp.status}: {url}")
+
+                    content_type = (resp.headers.get("Content-Type") or "").lower()
+                    if not any(t in content_type for t in ("text/html", "text/plain", "application/xhtml", "application/xml")):
+                        return _fail(f"不支持的内容类型: {content_type or '未知'}（仅支持网页/文本）")
+
+                    raw = await resp.content.read(self.MAX_BYTES)
+                    charset = resp.charset or "utf-8"
+
+            html = raw.decode(charset, errors="replace")
+            title, text = self._extract_text(html, content_type)
+            truncated = len(text) > max_length
+            text = text[:max_length]
+
+            elapsed = _time.time() - start
+            self._total_time += elapsed
+            return ToolResult(
+                success=True,
+                data={
+                    "url": str(url),
+                    "title": title,
+                    "content": text,
+                    "truncated": truncated,
+                },
+                execution_time=elapsed,
+            )
+
+        except Exception as e:
+            logger.error(f"FetchUrlTool error: {e}")
+            # asyncio.TimeoutError 的 str() 是空串 —— 直接透传等于告诉调用方
+            # 「失败了，但不告诉你为什么」。实跑里模型因此反复重抓同一个 URL、
+            # 还一次次加大 max_length，一轮预算就这么烧没了。
+            import asyncio as _asyncio
+
+            if isinstance(e, (_asyncio.TimeoutError, TimeoutError)):
+                return _fail(f"抓取超时（超过 20 秒）: {url}。该站点可能不可达，换一个来源，不要重试同一个 URL。")
+            detail = str(e).strip() or e.__class__.__name__
+            return _fail(f"抓取失败（{e.__class__.__name__}）: {detail}")
+
+    @staticmethod
+    def _extract_text(html: str, content_type: str) -> tuple[str, str]:
+        """提取标题与正文（bs4 + 主内容区启发式，失败退回正则去标签）"""
         import re
 
-        results = []
-        # 简单正则提取链接和标题
-        pattern = r'<a rel="nofollow" class="result__a" href="([^"]+)"[^>]*>([^<]+)</a>'
-        matches = re.findall(pattern, html)
+        if "text/plain" in content_type:
+            return "", html.strip()
 
-        for url, title in matches[:max_results]:
-            results.append({
-                "title": title.strip(),
-                "url": url,
-            })
+        try:
+            from bs4 import BeautifulSoup
 
-        return results
+            soup = BeautifulSoup(html, "lxml")
+            title = (soup.title.get_text(strip=True) if soup.title else "")[:200]
+
+            for tag in soup(["script", "style", "noscript", "nav", "header", "footer", "aside", "iframe", "svg"]):
+                tag.decompose()
+
+            # 主内容区优先：article/main → 常见容器 id/class → body
+            main = soup.find("article") or soup.find("main")
+            if main is None:
+                main = soup.find(id=re.compile(r"content|main|article", re.I)) or soup.body or soup
+
+            text = main.get_text(separator="\n", strip=True)
+            # 折叠连续空行
+            text = re.sub(r"\n{3,}", "\n\n", text)
+            return title, text
+        except Exception:
+            # bs4 失败兜底：粗暴去标签
+            text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
+            text = re.sub(r"<[^>]+>", " ", text)
+            text = re.sub(r"\s{2,}", " ", text)
+            return "", text.strip()
 
 
 class ComparePapersTool(Tool):
@@ -1097,45 +1364,24 @@ class ComparePapersTool(Tool):
         aspects = kwargs.get("aspects", ["methods", "results", "limitations"])
 
         try:
-            from src.services.knowledge_base import get_knowledge_base_service
+            from src.services.analysis.history import read_reports
+            from src.services.analysis.state import current_state
+            from src.services.database import get_database
 
-            kb_service = get_knowledge_base_service()
-
-            # 查找 Paper Insights 知识库
-            all_kbs = kb_service.list_knowledge_bases()
-            insights_kb = None
-            for kb in all_kbs:
-                if kb.get("name") == "Paper Insights":
-                    insights_kb = kb
-                    break
-
-            papers_data = []
-            if insights_kb:
-                for pid in paper_ids:
-                    results = await kb_service.search(
-                        base_id=insights_kb["id"],
-                        query=pid,
-                        top_k=1,
-                        threshold=0.3,
-                    )
-                    if results:
-                        papers_data.append({
-                            "paper_id": pid,
-                            "content": results[0].get("content", "")[:2000],
-                            "aspects": aspects,
-                        })
-
+            state = current_state()
+            if state and state.history_top_k <= 0:
+                return ToolResult(success=False, data=None, error="本次未启用历史检索")
+            if not isinstance(paper_ids, list) or not 1 <= len(paper_ids) <= 20:
+                return ToolResult(success=False, data=None, error="请指定 1 至 20 篇论文 ID")
+            if not all(isinstance(pid, str) and pid.strip() for pid in paper_ids):
+                return ToolResult(success=False, data=None, error="请提供有效的论文 ID")
+            cap = min(state.history_top_k, 20) if state else 20
+            ids = list(dict.fromkeys(pid for pid in paper_ids if not state or pid != state.paper_id))
+            data = await asyncio.to_thread(read_reports, get_database(), ids[:cap], aspects)
+            data["truncated"] = len(ids) > cap
             elapsed = time.time() - start
             self._total_time += elapsed
-
-            return ToolResult(
-                success=True,
-                data={
-                    "papers": papers_data,
-                    "comparison_aspects": aspects,
-                },
-                execution_time=elapsed,
-            )
+            return ToolResult(success=True, data=data, execution_time=elapsed)
 
         except Exception as e:
             elapsed = time.time() - start
@@ -1187,7 +1433,9 @@ class GovernedToolExecutor:
             SearchAnalyzedPapersTool(),
             GetCitationsTool(),
             ExecuteCodeTool(),
+            RunSkillScriptTool(),
             WebSearchTool(),
+            FetchUrlTool(),
             ComparePapersTool(),
         ]
         for tool in default_tools:
@@ -1195,6 +1443,37 @@ class GovernedToolExecutor:
 
         # 注册学术 DB 工具
         self._register_academic_db_tools()
+
+        # 注册 .claude/skills/ 技能加载工具
+        self._register_skill_tools()
+
+        # 注册论文域锚点工具（paper_outline / read_pages / search_paper）
+        self._register_paper_tools()
+
+    def _register_paper_tools(self) -> None:
+        """注册分析 harness 的原文读取工具
+
+        延迟导入：analysis.tools_paper 反过来依赖本模块的 FunctionTool。
+        """
+        try:
+            from src.services.analysis.tools_paper import register_paper_tools
+
+            register_paper_tools(self)
+        except Exception as e:
+            logger.warning(f"Could not register paper tools: {e}")
+
+    def _register_skill_tools(self) -> None:
+        """注册技能包渐进式加载工具（skill_tool.py）
+
+        延迟导入：skill_tool 反过来依赖本模块的 Tool/ToolParameter。
+        """
+        try:
+            from src.services.skill_tool import LoadSkillTool, ReadSkillFileTool
+
+            self.register(LoadSkillTool())
+            self.register(ReadSkillFileTool())
+        except Exception as e:
+            logger.warning(f"Could not register skill tools: {e}")
 
     def _register_academic_db_tools(self) -> None:
         """注册 academic_db.py 中定义的学术工具"""
@@ -1311,8 +1590,12 @@ class GovernedToolExecutor:
 
         return [tool.to_claude_tool_schema() for tool in tools]
 
-    def _check_domain_whitelist(self, url: str) -> tuple[bool, str]:
-        """检查URL是否在域名白名单中"""
+    def _check_domain_access(self, url: str) -> tuple[bool, str, str]:
+        """域名准入检查 → (是否放行, 域名, 拒绝原因)
+
+        open（默认）：公网域名放行，仅拦黑名单；私网/环回由 fetch_url 的 SSRF 守卫拦截。
+        whitelist（严格模式）：仅放行内置 + 自定义白名单。
+        """
         try:
             parsed = urlparse(url)
             domain = parsed.netloc.lower()
@@ -1321,14 +1604,27 @@ class GovernedToolExecutor:
             if ":" in domain:
                 domain = domain.split(":")[0]
 
-            # 检查完整域名或父域名
-            for allowed in OFFICIAL_DOMAIN_WHITELIST:
-                if domain == allowed or domain.endswith(f".{allowed}"):
-                    return True, domain
+            if not domain:
+                return False, url, "URL 缺少主机名"
 
-            return False, domain
+            policy, blacklist = get_domain_policy()
+
+            for denied in blacklist:
+                if domain == denied or domain.endswith(f".{denied}"):
+                    return False, domain, f"域名 '{domain}' 在用户黑名单中（设置 → 联网搜索）"
+
+            if policy == "whitelist":
+                for allowed in get_domain_whitelist():
+                    if domain == allowed or domain.endswith(f".{allowed}"):
+                        return True, domain, ""
+                return False, domain, (
+                    f"域名 '{domain}' 不在白名单中（当前为严格模式，"
+                    f"可在设置 → 联网搜索 改为开放模式或加入白名单）"
+                )
+
+            return True, domain, ""
         except Exception as e:
-            return False, str(e)
+            return False, str(e), f"URL 解析失败: {e}"
 
     def _compute_input_hash(self, tool_name: str, kwargs: dict) -> str:
         """计算输入参数哈希 (用于重复检测)"""
@@ -1355,9 +1651,18 @@ class GovernedToolExecutor:
         self,
         tool_name: str,
         agent_role: Optional[str] = None,
+        session_tracking: bool = True,
         **kwargs
     ) -> ToolResult:
-        """执行工具 (带治理检查)"""
+        """执行工具 (带治理检查)
+
+        session_tracking=False 时跳过会话级预算（轮次/总时长）的检查与累加，
+        供 PDF chat 等无 start_session 生命周期的调用方使用——
+        单例的会话计数器属于分析管道阶段（start_session 重置），
+        chat 若参与累计会永久耗尽预算并污染管道计数；
+        chat 自身的循环防护由 LLM 工具循环的 max_tool_rounds 与
+        重复调用检测（本方法第 5 步，仍然生效）承担。
+        """
         agent_role = agent_role or self._current_agent_role
         start_time = time.time()
 
@@ -1380,23 +1685,24 @@ class GovernedToolExecutor:
                 error=f"Tool '{tool_name}' not allowed for role '{agent_role}'",
             )
 
-        # 3. 检查防循环: max_tool_rounds
-        if self._session_tool_rounds >= self.config.max_tool_rounds:
-            logger.warning(f"Max tool rounds ({self.config.max_tool_rounds}) exceeded")
-            return ToolResult(
-                success=False,
-                data=None,
-                error=f"Max tool rounds ({self.config.max_tool_rounds}) exceeded. Please clarify your request.",
-            )
+        if session_tracking:
+            # 3. 检查防循环: max_tool_rounds
+            if self._session_tool_rounds >= self.config.max_tool_rounds:
+                logger.warning(f"Max tool rounds ({self.config.max_tool_rounds}) exceeded")
+                return ToolResult(
+                    success=False,
+                    data=None,
+                    error=f"Max tool rounds ({self.config.max_tool_rounds}) exceeded. Please clarify your request.",
+                )
 
-        # 4. 检查防循环: max_total_tool_time
-        if self._session_total_time >= self.config.max_total_tool_time:
-            logger.warning(f"Max total tool time ({self.config.max_total_tool_time}s) exceeded")
-            return ToolResult(
-                success=False,
-                data=None,
-                error=f"Max total tool time ({self.config.max_total_tool_time}s) exceeded.",
-            )
+            # 4. 检查防循环: max_total_tool_time
+            if self._session_total_time >= self.config.max_total_tool_time:
+                logger.warning(f"Max total tool time ({self.config.max_total_tool_time}s) exceeded")
+                return ToolResult(
+                    success=False,
+                    data=None,
+                    error=f"Max total tool time ({self.config.max_total_tool_time}s) exceeded.",
+                )
 
         # 5. 检查重复调用
         input_hash = self._compute_input_hash(tool_name, kwargs)
@@ -1409,19 +1715,19 @@ class GovernedToolExecutor:
                 error=f"Duplicate call detected ({count} times). Please clarify your request.",
             )
 
-        # 6. 联网工具域名白名单检查
+        # 6. 联网工具域名准入检查（默认开放，拦黑名单/严格模式外域名）
         accessed_domains: list[str] = []
         if tool.is_network_tool():
             # 检查参数中的URL
             for key, value in kwargs.items():
                 if isinstance(value, str) and (value.startswith("http://") or value.startswith("https://")):
-                    is_allowed, domain = self._check_domain_whitelist(value)
+                    is_allowed, domain, reason = self._check_domain_access(value)
                     if not is_allowed:
-                        logger.warning(f"Domain {domain} not in whitelist")
+                        logger.warning(f"Domain blocked: {domain} — {reason}")
                         return ToolResult(
                             success=False,
-                            data=None,
-                            error=f"Domain '{domain}' not in official whitelist. Access denied.",
+                            data={"blocked_domain": domain, "url": value, "reason": reason},
+                            error=f"访问被拦截：{reason}",
                         )
                     accessed_domains.append(domain)
 
@@ -1436,10 +1742,11 @@ class GovernedToolExecutor:
                 error=str(e),
             )
 
-        # 8. 更新计数器
+        # 8. 更新计数器（会话预算仅对 start_session 生命周期的调用方累计）
         execution_time = time.time() - start_time
-        self._session_tool_rounds += 1
-        self._session_total_time += execution_time
+        if session_tracking:
+            self._session_tool_rounds += 1
+            self._session_total_time += execution_time
 
         # 9. 审计记录
         if self.config.audit_enabled:
@@ -1497,102 +1804,6 @@ class GovernedToolExecutor:
         """获取所有工具统计"""
         return {name: tool.get_stats() for name, tool in self._tools.items()}
 
-    def get_tools_for_stage(self, stage_key: str) -> list[Tool]:
-        """获取特定管道阶段可用的工具（基于 STAGE_TOOL_ALLOWLIST）"""
-        allowed_names = STAGE_TOOL_ALLOWLIST.get(stage_key, [])
-        return [self._tools[name] for name in allowed_names if name in self._tools]
-
-    def get_claude_tools_for_stage(self, stage_key: str) -> list[dict]:
-        """获取特定管道阶段的 Claude API 工具定义"""
-        return [tool.to_claude_tool_schema() for tool in self.get_tools_for_stage(stage_key)]
-
-    def get_claude_tools_for_stage_with_profile(
-        self, stage_key: str, profile_id: str | None = None
-    ) -> list[dict]:
-        """获取管道阶段的 Claude API 工具定义 — 融合 Profile 的 Skill/MCP 绑定
-
-        优先级：
-        1. STAGE_TOOL_ALLOWLIST 中的静态工具
-        2. Profile 关联的 Skill 所绑定的 tool_ids
-        3. Profile 关联的 MCP 服务器已注册的工具
-        4. Skill 的 web_search_enabled → 注入 web_search
-
-        Args:
-            stage_key: 管道阶段名
-            profile_id: Agent Profile ID（可选）
-
-        Returns:
-            Claude API 格式的工具定义列表
-        """
-        # 1. 基础工具（来自 STAGE_TOOL_ALLOWLIST）
-        base_tools = self.get_tools_for_stage(stage_key)
-        seen_names = {t.name for t in base_tools}
-
-        # 如果没有 profile_id，直接返回基础工具
-        if not profile_id:
-            return [t.to_claude_tool_schema() for t in base_tools]
-
-        extra_tools: list[Tool] = []
-
-        try:
-            from src.services.database import get_database
-            db = get_database()
-
-            profile = db.get_agent_profile(profile_id)
-            if not profile:
-                return [t.to_claude_tool_schema() for t in base_tools]
-
-            # 2. 收集 Profile 直接关联的 Skill 绑定
-            skill_ids = profile.get("skill_ids", [])
-            mcp_server_ids = set(profile.get("mcp_server_ids", []))
-            inject_web_search = False
-
-            for skill_id in skill_ids:
-                skill = db.get_skill(skill_id)
-                if not skill or not skill.get("enabled", True):
-                    continue
-
-                # Skill 关联的 tool_ids → 加入可用工具
-                for tool_id in skill.get("toolIds", []):
-                    if tool_id not in seen_names and tool_id in self._tools:
-                        extra_tools.append(self._tools[tool_id])
-                        seen_names.add(tool_id)
-
-                # Skill 关联的 MCP 服务器
-                for server_id in skill.get("mcpServerIds", []):
-                    mcp_server_ids.add(server_id)
-
-                # Skill 启用了 web_search
-                if skill.get("webSearchEnabled"):
-                    inject_web_search = True
-
-            # 3. MCP 服务器已注册的工具
-            for tool_name, tool in self._tools.items():
-                if tool_name.startswith("mcp__") and tool_name not in seen_names:
-                    # 检查这个 MCP 工具是否属于 profile 关联的服务器
-                    if hasattr(tool, 'server_name'):
-                        # MCPToolAdapter 有 server_name 属性
-                        # mcp_server_ids 中存储的可能是 server name 或 server id
-                        if tool.server_name in mcp_server_ids:
-                            extra_tools.append(tool)
-                            seen_names.add(tool_name)
-                    elif mcp_server_ids:
-                        # 无法精确匹配，但 profile 有 MCP 绑定，放行
-                        extra_tools.append(tool)
-                        seen_names.add(tool_name)
-
-            # 4. 注入 web_search
-            if inject_web_search and "web_search" not in seen_names:
-                if "web_search" in self._tools:
-                    extra_tools.append(self._tools["web_search"])
-                    seen_names.add("web_search")
-
-        except Exception as e:
-            logger.warning(f"Failed to resolve profile tools for '{profile_id}': {e}")
-
-        all_tools = base_tools + extra_tools
-        return [t.to_claude_tool_schema() for t in all_tools]
-
     def get_audit_stats(self) -> dict:
         """获取审计统计"""
         return self._audit_log.get_stats()
@@ -1606,10 +1817,6 @@ class GovernedToolExecutor:
     ) -> list[ToolCallRecord]:
         """获取审计记录"""
         return self._audit_log.get_records(tool_name, agent_role, since, limit)
-
-    def export_audit_for_diagnostic(self) -> list[dict]:
-        """导出审计记录用于诊断包"""
-        return self._audit_log.export_for_diagnostic()
 
     def get_session_stats(self) -> dict:
         """获取当前会话统计"""

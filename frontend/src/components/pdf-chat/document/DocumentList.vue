@@ -1,23 +1,22 @@
 <script setup lang="ts">
 /**
- * DocumentList - PDF 文档列表组件
+ * DocumentList - PDF 文档库
  *
- * 功能：
- * - 搜索过滤
- * - 按时间分组（今天/本周/更早/已归档）
- * - 置顶功能
- * - 标签管理
- * - 归档功能
- * - 重命名
- * - 右键菜单
+ * 资源管理器式的文档库：
+ * - 上部 = 文件夹树（分级，单归属）+ 全部/未分类/已归档 伪节点
+ * - 下部 = 当前筛选下的文档列表，支持 文件夹视图 / 时间视图 切换
+ * - 标签（分类，多归属）多选筛选，并可全局重命名/删除
+ * - 拖拽：文档卡拖到文件夹节点即归类，拖到"未分类"即移出
  *
- * 这是"文件管理"组件，管理 PDF 文档库。
- * 与"会话管理"（聊天记录）分离。
+ * 归属数据全部走后端（stores/documentLibrary），乐观更新 + 失败回滚。
  */
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+
 import { deleteSession, type SessionInfo } from '@/api/pdfChat'
-import { usePdfFileMetaStore } from '@/stores/pdfFileMeta'
+import { useDocumentLibraryStore } from '@/stores/documentLibrary'
 import DocumentCard from './DocumentCard.vue'
+import FolderTree from './FolderTree.vue'
+import { folderUi, resetDrag, startCreateFolder } from './folderTreeUi'
 
 // SessionInfo 在后端表示一个 PDF 文档
 const props = defineProps<{
@@ -29,75 +28,73 @@ const emit = defineEmits<{
   select: [document: SessionInfo]
   deleted: [documentId: string]
   rename: [documentId: string, newTitle: string]
-  pin: [documentId: string, pinned: boolean]
-  archive: [documentId: string, archived: boolean]
-  tagsUpdated: [documentId: string, tags: string[]]
 }>()
 
-const metaStore = usePdfFileMetaStore()
+const store = useDocumentLibraryStore()
+
+const VIEW_KEY = 'pdfchat_doc_view'
 
 // Search and filter
 const searchQuery = ref('')
-const selectedTags = ref<string[]>([])
-const showArchived = ref(false)
 const showTagFilter = ref(false)
+const viewMode = ref<'folder' | 'time'>(
+  localStorage.getItem(VIEW_KEY) === 'time' ? 'time' : 'folder'
+)
 
 // Context menu
 const contextMenu = ref<{ visible: boolean; x: number; y: number; document: SessionInfo | null }>({
   visible: false, x: 0, y: 0, document: null
 })
 
-// Rename state
+// Rename / delete state
 const renamingId = ref<string | null>(null)
 const renameValue = ref('')
-
-// Delete state
 const deletingId = ref<string | null>(null)
-
-// Delete confirm dialog
 const deleteDialog = ref<{ visible: boolean; document: SessionInfo | null }>({
   visible: false, document: null
 })
 
-// Tag edit dialog
+// Tag edit dialog（单个文档）
 const tagDialog = ref<{ visible: boolean; document: SessionInfo | null }>({
   visible: false, document: null
 })
 const newTag = ref('')
 
+// 标签全局管理
+const tagMenu = ref<{ visible: boolean; x: number; y: number; tag: string }>({
+  visible: false, x: 0, y: 0, tag: ''
+})
+const tagRenameTarget = ref<string | null>(null)
+const tagRenameValue = ref('')
+const tagDeleteTarget = ref<string | null>(null)
+
 // ── Computed ────────────────────────────────────────────────────────────────
 
-// All available tags from metadata
-const allTags = computed(() => metaStore.allTags)
+const allTags = computed(() => store.tags)
 
+/** 先按搜索词过滤，再交给 store 按 文件夹/标签/归档 过滤 */
 const filteredDocuments = computed(() => {
   let result = props.documents
-
-  // Filter archived
-  if (!showArchived.value) {
-    result = result.filter(d => !metaStore.isArchived(d.id))
-  }
-
-  // Filter by search query
-  if (searchQuery.value.trim()) {
-    const q = searchQuery.value.toLowerCase()
+  const q = searchQuery.value.trim().toLowerCase()
+  if (q) {
     result = result.filter(d =>
-      d.title.toLowerCase().includes(q) ||
-      d.filename.toLowerCase().includes(q)
+      d.title.toLowerCase().includes(q) || d.filename.toLowerCase().includes(q)
     )
   }
-
-  // Filter by selected tags
-  if (selectedTags.value.length > 0) {
-    result = result.filter(d => {
-      const meta = metaStore.getMeta(d.id)
-      return selectedTags.value.some(tag => meta.tags.includes(tag))
-    })
-  }
-
-  return result
+  return store.filterDocuments(result)
 })
 
+/** 文件夹视图：单列，置顶在前 */
+const sortedDocuments = computed(() =>
+  [...filteredDocuments.value].sort((a, b) => {
+    const pa = store.isPinned(a.id) ? 1 : 0
+    const pb = store.isPinned(b.id) ? 1 : 0
+    if (pa !== pb) return pb - pa
+    return new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+  })
+)
+
+/** 时间视图：置顶 / 今天 / 本周 / 更早（归档筛选下只有一组） */
 const groupedDocuments = computed(() => {
   const now = new Date()
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
@@ -110,76 +107,134 @@ const groupedDocuments = computed(() => {
   const archived: SessionInfo[] = []
 
   for (const doc of filteredDocuments.value) {
-    // Check if archived
-    if (metaStore.isArchived(doc.id)) {
+    if (store.isArchived(doc.id)) {
       archived.push(doc)
       continue
     }
-
-    // Check if pinned
-    if (metaStore.isPinned(doc.id)) {
+    if (store.isPinned(doc.id)) {
       pinned.push(doc)
       continue
     }
-
     const date = new Date(doc.created_at)
-    if (date >= today) {
-      todayList.push(doc)
-    } else if (date >= weekAgo) {
-      thisWeek.push(doc)
-    } else {
-      earlier.push(doc)
-    }
+    if (date >= today) todayList.push(doc)
+    else if (date >= weekAgo) thisWeek.push(doc)
+    else earlier.push(doc)
   }
 
   return { pinned, today: todayList, thisWeek, earlier, archived }
 })
 
-// ── Methods ─────────────────────────────────────────────────────────────────
+const scopeLabel = computed(() => {
+  if (store.scope === 'all') return '全部文档'
+  if (store.scope === 'uncategorized') return '未分类'
+  if (store.scope === 'archived') return '已归档'
+  return store.folderName(store.selectedFolderId) || '文件夹'
+})
 
-function isPinned(documentId: string): boolean {
-  return metaStore.isPinned(documentId)
+// ── 视图 / 面板 ─────────────────────────────────────────────────────────────
+
+function setViewMode(mode: 'folder' | 'time') {
+  viewMode.value = mode
+  localStorage.setItem(VIEW_KEY, mode)
 }
 
-function togglePin(doc: SessionInfo) {
-  const newPinned = metaStore.togglePin(doc.id)
-  emit('pin', doc.id, newPinned)
-  closeContextMenu()
+/** 面板头部的"新建文件夹"入口；startCreateFolder 内部会自动展开文件夹区 */
+function startCreateRootFolder() {
+  startCreateFolder(null)
+}
+
+defineExpose({ startCreateRootFolder })
+
+// ── 文档归属 ────────────────────────────────────────────────────────────────
+
+function getDocumentTags(documentId: string): string[] {
+  return store.getTags(documentId)
+}
+
+function folderNameOf(documentId: string): string {
+  return store.folderName(store.getMeta(documentId).folder_id)
+}
+
+function isPinned(documentId: string): boolean {
+  return store.isPinned(documentId)
 }
 
 function isArchived(documentId: string): boolean {
-  return metaStore.isArchived(documentId)
+  return store.isArchived(documentId)
 }
 
-function toggleArchive(doc: SessionInfo) {
-  const archived = metaStore.isArchived(doc.id)
-  if (archived) {
-    metaStore.unarchive(doc.id)
-  } else {
-    metaStore.archive(doc.id)
-  }
-  emit('archive', doc.id, !archived)
+async function togglePin(doc: SessionInfo) {
   closeContextMenu()
+  await store.togglePin(doc.id)
 }
 
-function getDocumentTags(documentId: string): string[] {
-  return metaStore.getMeta(documentId).tags
+async function toggleArchive(doc: SessionInfo) {
+  closeContextMenu()
+  await store.toggleArchive(doc.id)
 }
+
+async function removeFromFolder(doc: SessionInfo) {
+  closeContextMenu()
+  await store.setDocumentFolder(doc.id, null)
+}
+
+// ── 拖拽 ────────────────────────────────────────────────────────────────────
+
+function onCardDragStart(event: DragEvent, doc: SessionInfo) {
+  folderUi.dragging = { type: 'document', id: doc.id }
+  event.dataTransfer?.setData('text/plain', doc.id)
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+}
+
+// ── 标签筛选 ────────────────────────────────────────────────────────────────
 
 function toggleTagFilter(tag: string) {
-  const index = selectedTags.value.indexOf(tag)
-  if (index === -1) {
-    selectedTags.value.push(tag)
-  } else {
-    selectedTags.value.splice(index, 1)
-  }
+  store.toggleTag(tag)
 }
 
 function clearTagFilter() {
-  selectedTags.value = []
+  store.clearTagFilter()
 }
 
-// Tag management
+function showTagMenu(event: MouseEvent, tag: string) {
+  event.preventDefault()
+  event.stopPropagation()
+  tagMenu.value = { visible: true, x: event.clientX, y: event.clientY, tag }
+}
+
+function closeTagMenu() {
+  tagMenu.value.visible = false
+  tagMenu.value.tag = ''
+}
+
+function openTagRename() {
+  tagRenameTarget.value = tagMenu.value.tag
+  tagRenameValue.value = tagMenu.value.tag
+  closeTagMenu()
+}
+
+async function confirmTagRename() {
+  const oldName = tagRenameTarget.value
+  const newName = tagRenameValue.value.trim()
+  tagRenameTarget.value = null
+  if (!oldName || !newName || oldName === newName) return
+  await store.renameTag(oldName, newName)
+}
+
+function openTagDelete() {
+  tagDeleteTarget.value = tagMenu.value.tag
+  closeTagMenu()
+}
+
+async function confirmTagDelete() {
+  const tag = tagDeleteTarget.value
+  tagDeleteTarget.value = null
+  if (!tag) return
+  await store.removeTag(tag)
+}
+
+// ── 单个文档的标签 ──────────────────────────────────────────────────────────
+
 function openTagDialog(doc: SessionInfo) {
   tagDialog.value = { visible: true, document: doc }
   newTag.value = ''
@@ -191,38 +246,37 @@ function closeTagDialog() {
   newTag.value = ''
 }
 
-function addTag() {
-  if (!newTag.value.trim() || !tagDialog.value.document) return
-  const documentId = tagDialog.value.document.id
-  metaStore.addTags(documentId, [newTag.value.trim()])
-  emit('tagsUpdated', documentId, metaStore.getMeta(documentId).tags)
+async function addTag() {
+  const doc = tagDialog.value.document
+  const tag = newTag.value.trim()
+  if (!doc || !tag) return
   newTag.value = ''
+  await store.setDocumentTags(doc.id, [...getDocumentTags(doc.id), tag])
 }
 
-function removeTag(tag: string) {
-  if (!tagDialog.value.document) return
-  const documentId = tagDialog.value.document.id
-  metaStore.removeTags(documentId, [tag])
-  emit('tagsUpdated', documentId, metaStore.getMeta(documentId).tags)
+async function removeTag(tag: string) {
+  const doc = tagDialog.value.document
+  if (!doc) return
+  await store.setDocumentTags(doc.id, getDocumentTags(doc.id).filter(t => t !== tag))
 }
 
-function addSuggestedTag(tag: string) {
-  if (!tagDialog.value.document) return
-  const documentId = tagDialog.value.document.id
-  metaStore.addTags(documentId, [tag])
-  emit('tagsUpdated', documentId, metaStore.getMeta(documentId).tags)
+async function addSuggestedTag(tag: string) {
+  const doc = tagDialog.value.document
+  if (!doc) return
+  await store.setDocumentTags(doc.id, [...getDocumentTags(doc.id), tag])
 }
 
-// Context menu
+function suggestedTags(documentId: string): string[] {
+  const own = getDocumentTags(documentId)
+  return store.allTagNames.filter(t => !own.includes(t))
+}
+
+// ── 右键菜单 / 重命名 / 删除 ────────────────────────────────────────────────
+
 function showContextMenu(event: MouseEvent, doc: SessionInfo) {
   event.preventDefault()
   event.stopPropagation()
-  contextMenu.value = {
-    visible: true,
-    x: event.clientX,
-    y: event.clientY,
-    document: doc
-  }
+  contextMenu.value = { visible: true, x: event.clientX, y: event.clientY, document: doc }
 }
 
 function closeContextMenu() {
@@ -230,7 +284,6 @@ function closeContextMenu() {
   contextMenu.value.document = null
 }
 
-// Rename
 function startRename(doc: SessionInfo) {
   renamingId.value = doc.id
   renameValue.value = doc.title
@@ -250,7 +303,6 @@ function cancelRename() {
   renameValue.value = ''
 }
 
-// Delete
 function showDeleteDialog(doc: SessionInfo) {
   closeContextMenu()
   deleteDialog.value = { visible: true, document: doc }
@@ -268,8 +320,8 @@ async function confirmDelete() {
   deletingId.value = doc.id
   try {
     await deleteSession(doc.id)
-    // Also delete local metadata
-    metaStore.deleteMeta(doc.id)
+    store.forgetDocument(doc.id)
+    store.refreshTree().catch(() => {})
     emit('deleted', doc.id)
   } catch (e) {
     console.error('Delete failed:', e)
@@ -278,21 +330,22 @@ async function confirmDelete() {
   }
 }
 
-// Click outside to close context menu
+// Click outside to close menus
 function handleClickOutside(event: MouseEvent) {
   const target = event.target as HTMLElement
   if (!target.closest('.context-menu') && !target.closest('.tag-dialog')) {
     closeContextMenu()
   }
+  if (!target.closest('.tag-menu')) closeTagMenu()
 }
 
-// Register click handler
 onMounted(() => {
   document.addEventListener('click', handleClickOutside)
 })
 
 onUnmounted(() => {
   document.removeEventListener('click', handleClickOutside)
+  resetDrag()
 })
 </script>
 
@@ -325,34 +378,65 @@ onUnmounted(() => {
       >
         <span class="material-symbols-outlined">label</span>
         标签
-        <span v-if="selectedTags.length" class="badge">{{ selectedTags.length }}</span>
+        <span v-if="store.selectedTags.length" class="badge">{{ store.selectedTags.length }}</span>
       </button>
-      <button
-        class="filter-btn"
-        :class="{ active: showArchived }"
-        @click="showArchived = !showArchived"
-      >
-        <span class="material-symbols-outlined">{{ showArchived ? 'inventory_2' : 'archive' }}</span>
-        {{ showArchived ? '显示全部' : '已归档' }}
-      </button>
+
+      <div class="view-switch">
+        <button
+          class="view-btn"
+          :class="{ active: viewMode === 'folder' }"
+          title="文件夹视图"
+          @click="setViewMode('folder')"
+        >
+          <span class="material-symbols-outlined">folder</span>
+        </button>
+        <button
+          class="view-btn"
+          :class="{ active: viewMode === 'time' }"
+          title="时间视图"
+          @click="setViewMode('time')"
+        >
+          <span class="material-symbols-outlined">schedule</span>
+        </button>
+      </div>
     </div>
 
     <!-- Tag Filter Panel -->
-    <div v-if="showTagFilter && allTags.length > 0" class="tag-filter-panel">
-      <div class="tag-chips">
+    <div v-if="showTagFilter" class="tag-filter-panel">
+      <div v-if="allTags.length" class="tag-chips">
         <button
           v-for="tag in allTags"
-          :key="tag"
+          :key="tag.name"
           class="tag-chip"
-          :class="{ selected: selectedTags.includes(tag) }"
-          @click="toggleTagFilter(tag)"
+          :class="{ selected: store.selectedTags.includes(tag.name) }"
+          :title="`右键管理标签「${tag.name}」`"
+          @click="toggleTagFilter(tag.name)"
+          @contextmenu="showTagMenu($event, tag.name)"
         >
-          {{ tag }}
+          {{ tag.name }}
+          <span class="chip-count">{{ tag.count }}</span>
         </button>
       </div>
-      <button v-if="selectedTags.length" class="clear-tags-btn" @click="clearTagFilter">
+      <span v-else class="tag-empty">暂无标签，右键文档 → 管理标签</span>
+      <button v-if="store.selectedTags.length" class="clear-tags-btn" @click="clearTagFilter">
         清除
       </button>
+    </div>
+
+    <!-- Folder Tree（含 全部/未分类/已归档 入口 + "文件夹"折叠区） -->
+    <div class="tree-section">
+      <FolderTree />
+    </div>
+
+    <!-- 当前位置 -->
+    <div class="scope-bar">
+      <span class="material-symbols-outlined">filter_list</span>
+      <span class="scope-text">{{ scopeLabel }}</span>
+      <label v-if="store.scope === 'folder'" class="sub-toggle" title="是否包含子文件夹里的文档">
+        <input v-model="store.includeSubfolders" type="checkbox" />
+        含子文件夹
+      </label>
+      <span class="scope-total">{{ filteredDocuments.length }}</span>
     </div>
 
     <!-- Documents Container -->
@@ -360,127 +444,72 @@ onUnmounted(() => {
       <!-- Empty State -->
       <div v-if="filteredDocuments.length === 0" class="empty-state">
         <span class="material-symbols-outlined">{{ searchQuery ? 'search_off' : 'folder_off' }}</span>
-        <p>{{ searchQuery ? '未找到匹配的文档' : '暂无文档' }}</p>
-        <p class="hint">{{ searchQuery ? '尝试其他搜索词' : '上传 PDF 开始使用' }}</p>
+        <p>{{ searchQuery ? '未找到匹配的文档' : '这里还没有文档' }}</p>
+        <p class="hint">{{ searchQuery ? '尝试其他搜索词' : '把文档拖到文件夹即可归类' }}</p>
       </div>
 
+      <!-- 文件夹视图：单列 -->
+      <template v-else-if="viewMode === 'folder'">
+        <DocumentCard
+          v-for="doc in sortedDocuments"
+          :key="doc.id"
+          :document="doc"
+          :is-active="doc.id === currentDocumentId"
+          :is-pinned="isPinned(doc.id)"
+          :is-archived="isArchived(doc.id)"
+          :is-renaming="renamingId === doc.id"
+          :is-deleting="deletingId === doc.id"
+          :rename-value="renameValue"
+          :tags="getDocumentTags(doc.id)"
+          :folder-name="store.scope === 'folder' ? '' : folderNameOf(doc.id)"
+          @click="emit('select', doc)"
+          @dblclick="startRename(doc)"
+          @contextmenu="showContextMenu($event, doc)"
+          @delete="showDeleteDialog(doc)"
+          @dragstart="onCardDragStart($event, doc)"
+          @dragend="resetDrag()"
+          @update:rename-value="renameValue = $event"
+          @finish-rename="finishRename"
+          @cancel-rename="cancelRename"
+        />
+      </template>
+
+      <!-- 时间视图：按创建时间分组 -->
       <template v-else>
-        <!-- Pinned Section -->
-        <div v-if="groupedDocuments.pinned.length > 0" class="document-group">
+        <div
+          v-for="group in [
+            { key: 'pinned', label: '置顶', icon: 'push_pin', docs: groupedDocuments.pinned },
+            { key: 'today', label: '今天', icon: '', docs: groupedDocuments.today },
+            { key: 'thisWeek', label: '本周', icon: '', docs: groupedDocuments.thisWeek },
+            { key: 'earlier', label: '更早', icon: '', docs: groupedDocuments.earlier },
+            { key: 'archived', label: '已归档', icon: 'archive', docs: groupedDocuments.archived },
+          ].filter(g => g.docs.length)"
+          :key="group.key"
+          class="document-group"
+          :class="{ 'archived-group': group.key === 'archived' }"
+        >
           <div class="group-header">
-            <span class="material-symbols-outlined">push_pin</span>
-            置顶
+            <span v-if="group.icon" class="material-symbols-outlined">{{ group.icon }}</span>
+            {{ group.label }}
           </div>
           <DocumentCard
-            v-for="doc in groupedDocuments.pinned"
+            v-for="doc in group.docs"
             :key="doc.id"
             :document="doc"
             :is-active="doc.id === currentDocumentId"
-            :is-pinned="true"
+            :is-pinned="isPinned(doc.id)"
+            :is-archived="isArchived(doc.id)"
             :is-renaming="renamingId === doc.id"
             :is-deleting="deletingId === doc.id"
             :rename-value="renameValue"
             :tags="getDocumentTags(doc.id)"
+            :folder-name="folderNameOf(doc.id)"
             @click="emit('select', doc)"
             @dblclick="startRename(doc)"
             @contextmenu="showContextMenu($event, doc)"
             @delete="showDeleteDialog(doc)"
-            @update:rename-value="renameValue = $event"
-            @finish-rename="finishRename"
-            @cancel-rename="cancelRename"
-          />
-        </div>
-
-        <!-- Today Section -->
-        <div v-if="groupedDocuments.today.length > 0" class="document-group">
-          <div class="group-header">今天</div>
-          <DocumentCard
-            v-for="doc in groupedDocuments.today"
-            :key="doc.id"
-            :document="doc"
-            :is-active="doc.id === currentDocumentId"
-            :is-pinned="false"
-            :is-renaming="renamingId === doc.id"
-            :is-deleting="deletingId === doc.id"
-            :rename-value="renameValue"
-            :tags="getDocumentTags(doc.id)"
-            @click="emit('select', doc)"
-            @dblclick="startRename(doc)"
-            @contextmenu="showContextMenu($event, doc)"
-            @delete="showDeleteDialog(doc)"
-            @update:rename-value="renameValue = $event"
-            @finish-rename="finishRename"
-            @cancel-rename="cancelRename"
-          />
-        </div>
-
-        <!-- This Week Section -->
-        <div v-if="groupedDocuments.thisWeek.length > 0" class="document-group">
-          <div class="group-header">本周</div>
-          <DocumentCard
-            v-for="doc in groupedDocuments.thisWeek"
-            :key="doc.id"
-            :document="doc"
-            :is-active="doc.id === currentDocumentId"
-            :is-pinned="false"
-            :is-renaming="renamingId === doc.id"
-            :is-deleting="deletingId === doc.id"
-            :rename-value="renameValue"
-            :tags="getDocumentTags(doc.id)"
-            @click="emit('select', doc)"
-            @dblclick="startRename(doc)"
-            @contextmenu="showContextMenu($event, doc)"
-            @delete="showDeleteDialog(doc)"
-            @update:rename-value="renameValue = $event"
-            @finish-rename="finishRename"
-            @cancel-rename="cancelRename"
-          />
-        </div>
-
-        <!-- Earlier Section -->
-        <div v-if="groupedDocuments.earlier.length > 0" class="document-group">
-          <div class="group-header">更早</div>
-          <DocumentCard
-            v-for="doc in groupedDocuments.earlier"
-            :key="doc.id"
-            :document="doc"
-            :is-active="doc.id === currentDocumentId"
-            :is-pinned="false"
-            :is-renaming="renamingId === doc.id"
-            :is-deleting="deletingId === doc.id"
-            :rename-value="renameValue"
-            :tags="getDocumentTags(doc.id)"
-            @click="emit('select', doc)"
-            @dblclick="startRename(doc)"
-            @contextmenu="showContextMenu($event, doc)"
-            @delete="showDeleteDialog(doc)"
-            @update:rename-value="renameValue = $event"
-            @finish-rename="finishRename"
-            @cancel-rename="cancelRename"
-          />
-        </div>
-
-        <!-- Archived Section -->
-        <div v-if="showArchived && groupedDocuments.archived.length > 0" class="document-group archived-group">
-          <div class="group-header">
-            <span class="material-symbols-outlined">archive</span>
-            已归档
-          </div>
-          <DocumentCard
-            v-for="doc in groupedDocuments.archived"
-            :key="doc.id"
-            :document="doc"
-            :is-active="doc.id === currentDocumentId"
-            :is-pinned="false"
-            :is-archived="true"
-            :is-renaming="renamingId === doc.id"
-            :is-deleting="deletingId === doc.id"
-            :rename-value="renameValue"
-            :tags="getDocumentTags(doc.id)"
-            @click="emit('select', doc)"
-            @dblclick="startRename(doc)"
-            @contextmenu="showContextMenu($event, doc)"
-            @delete="showDeleteDialog(doc)"
+            @dragstart="onCardDragStart($event, doc)"
+            @dragend="resetDrag()"
             @update:rename-value="renameValue = $event"
             @finish-rename="finishRename"
             @cancel-rename="cancelRename"
@@ -505,6 +534,14 @@ onUnmounted(() => {
             <span class="material-symbols-outlined">label</span>
             管理标签
           </button>
+          <button
+            v-if="store.getMeta(contextMenu.document!.id).folder_id"
+            class="menu-item"
+            @click="removeFromFolder(contextMenu.document!)"
+          >
+            <span class="material-symbols-outlined">folder_off</span>
+            移出文件夹
+          </button>
           <button class="menu-item" @click="togglePin(contextMenu.document!)">
             <span class="material-symbols-outlined">push_pin</span>
             {{ isPinned(contextMenu.document!.id) ? '取消置顶' : '置顶' }}
@@ -522,6 +559,24 @@ onUnmounted(() => {
           </button>
         </div>
       </Transition>
+    </Teleport>
+
+    <!-- Tag Context Menu（全局标签管理） -->
+    <Teleport to="body">
+      <div
+        v-if="tagMenu.visible"
+        class="context-menu tag-menu"
+        :style="{ left: tagMenu.x + 'px', top: tagMenu.y + 'px' }"
+      >
+        <button class="menu-item" @click="openTagRename">
+          <span class="material-symbols-outlined">edit</span>
+          重命名标签
+        </button>
+        <button class="menu-item danger" @click="openTagDelete">
+          <span class="material-symbols-outlined">delete</span>
+          删除标签
+        </button>
+      </div>
     </Teleport>
 
     <!-- Tag Management Dialog -->
@@ -565,10 +620,10 @@ onUnmounted(() => {
                 </button>
               </div>
               <!-- Suggested tags -->
-              <div v-if="allTags.filter(t => !getDocumentTags(tagDialog.document?.id || '').includes(t)).length > 0" class="suggested-tags">
+              <div v-if="suggestedTags(tagDialog.document?.id || '').length > 0" class="suggested-tags">
                 <span class="suggested-label">已有标签：</span>
                 <button
-                  v-for="tag in allTags.filter(t => !getDocumentTags(tagDialog.document?.id || '').includes(t))"
+                  v-for="tag in suggestedTags(tagDialog.document?.id || '')"
                   :key="tag"
                   class="suggested-tag"
                   @click="addSuggestedTag(tag)"
@@ -576,6 +631,62 @@ onUnmounted(() => {
                   {{ tag }}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- 标签重命名 -->
+    <Teleport to="body">
+      <Transition name="modal">
+        <div v-if="tagRenameTarget" class="dialog-overlay" @click.self="tagRenameTarget = null">
+          <div class="tag-dialog">
+            <div class="dialog-header">
+              <h3>重命名标签</h3>
+              <button class="close-dialog-btn" @click="tagRenameTarget = null">
+                <span class="material-symbols-outlined">close</span>
+              </button>
+            </div>
+            <div class="dialog-body">
+              <p class="dialog-message">
+                「{{ tagRenameTarget }}」将在所有文档上被替换。
+              </p>
+              <div class="add-tag-row">
+                <input
+                  v-model="tagRenameValue"
+                  type="text"
+                  placeholder="新标签名"
+                  @keydown.enter="confirmTagRename"
+                />
+              </div>
+              <div class="dialog-actions">
+                <button class="btn-cancel" @click="tagRenameTarget = null">取消</button>
+                <button class="btn-primary" :disabled="!tagRenameValue.trim()" @click="confirmTagRename">
+                  确定
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- 标签删除确认 -->
+    <Teleport to="body">
+      <Transition name="modal">
+        <div v-if="tagDeleteTarget" class="dialog-overlay" @click.self="tagDeleteTarget = null">
+          <div class="delete-dialog">
+            <div class="dialog-icon">
+              <span class="material-symbols-outlined">label_off</span>
+            </div>
+            <h3 class="dialog-title">删除标签</h3>
+            <p class="dialog-message">
+              将从所有文档上移除标签 <strong>"{{ tagDeleteTarget }}"</strong>，文档本身不受影响。
+            </p>
+            <div class="dialog-actions">
+              <button class="btn-cancel" @click="tagDeleteTarget = null">取消</button>
+              <button class="btn-delete" @click="confirmTagDelete">删除</button>
             </div>
           </div>
         </div>
@@ -667,6 +778,7 @@ onUnmounted(() => {
 /* Filter Bar */
 .filter-bar {
   display: flex;
+  align-items: center;
   gap: 6px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
@@ -710,6 +822,41 @@ onUnmounted(() => {
   font-weight: 600;
 }
 
+/* 视图切换 */
+.view-switch {
+  display: flex;
+  margin-left: auto;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.view-btn {
+  width: 26px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--c-text-muted, #6b7280);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.view-btn:hover {
+  color: var(--c-primary, #00f2ff);
+}
+
+.view-btn.active {
+  background: var(--c-primary-dim, rgba(0, 242, 255, 0.1));
+  color: var(--c-primary, #00f2ff);
+}
+
+.view-btn .material-symbols-outlined {
+  font-size: 15px;
+}
+
 /* Tag Filter Panel */
 .tag-filter-panel {
   display: flex;
@@ -727,7 +874,16 @@ onUnmounted(() => {
   flex: 1;
 }
 
+.tag-empty {
+  flex: 1;
+  font-size: 0.7rem;
+  color: var(--c-text-muted, #6b7280);
+}
+
 .tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 4px 10px;
   background: var(--bg-panel, #111822);
   border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
@@ -748,6 +904,11 @@ onUnmounted(() => {
   color: var(--c-primary, #00f2ff);
 }
 
+.chip-count {
+  opacity: 0.6;
+  font-size: 0.62rem;
+}
+
 .clear-tags-btn {
   padding: 4px 10px;
   background: transparent;
@@ -759,6 +920,55 @@ onUnmounted(() => {
 
 .clear-tags-btn:hover {
   color: var(--c-alert, #ff3e3e);
+}
+
+/* Folder Tree Section */
+.tree-section {
+  flex-shrink: 0;
+  max-height: 42%;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+}
+
+/* 当前位置 */
+.scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-size: 0.72rem;
+  color: var(--c-text-muted, #6b7280);
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+}
+
+.scope-bar .material-symbols-outlined {
+  font-size: 14px;
+}
+
+.scope-text {
+  color: var(--c-text-main, #e6e6e6);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sub-toggle {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+}
+
+.sub-toggle input {
+  width: 12px;
+  height: 12px;
+  accent-color: var(--c-primary, #00f2ff);
+  cursor: pointer;
+}
+
+.scope-total {
+  margin-left: auto;
 }
 
 /* Documents Container */
@@ -933,7 +1143,8 @@ onUnmounted(() => {
 }
 
 .btn-cancel,
-.btn-delete {
+.btn-delete,
+.btn-primary {
   padding: 8px 20px;
   border-radius: 6px;
   font-size: 0.85rem;
@@ -959,6 +1170,16 @@ onUnmounted(() => {
 
 .btn-delete:hover {
   background: #e63535;
+}
+
+.btn-primary {
+  background: var(--c-primary, #00f2ff);
+  color: var(--bg-main, #0a0e14);
+}
+
+.btn-primary:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 /* Tag Dialog */

@@ -465,7 +465,7 @@ class ReporterAgent(Agent):
 """
             return header + response
 
-        except Exception as e:
+        except Exception:
             # 如果 LLM 失败，使用简单拼接作为后备
             return self._build_simple_report(papers, analysis_results)
 
@@ -600,32 +600,6 @@ class ReporterAgent(Agent):
             categories = ", ".join(paper.get("categories", [])[:2])
             lines.append(f"{i}. {title} [{categories}]")
         return "\n".join(lines)
-
-    # 便捷方法
-    async def generate_paper_report(
-        self,
-        paper: Paper,
-        reader_result: dict | None = None,
-        analyst_result: dict | None = None,
-        critic_result: dict | None = None,
-        evaluator_result: dict | None = None,
-    ) -> dict[str, Any]:
-        """Generate report for a single paper (convenience method)"""
-        task = Task(
-            name="paper_summary",
-            description=f"Generate report for: {paper.title[:50]}",
-            assigned_to=self.id,
-            assigned_by="direct_call",
-            input_data={
-                "paper": paper.model_dump(),
-                "reader_result": reader_result or {},
-                "analyst_result": analyst_result or {},
-                "critic_result": critic_result or {},
-                "evaluator_result": evaluator_result or {},
-                "action": "paper_summary",
-            },
-        )
-        return await self.process_task(task)
 
     async def generate_digest(
         self,

@@ -20,7 +20,7 @@ import logging
 import math
 import uuid
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -94,42 +94,6 @@ class PreferenceManager:
         except Exception as e:
             logger.error(f"Failed to record interaction: {e}")
             raise
-
-    async def get_interactions(
-        self,
-        paper_id: Optional[str] = None,
-        interaction_type: Optional[str] = None,
-        limit: int = 100,
-        since: Optional[datetime] = None,
-    ) -> list[dict]:
-        """查询交互记录"""
-        import sqlite3
-
-        conditions = []
-        params = []
-
-        if paper_id:
-            conditions.append("paper_id = ?")
-            params.append(paper_id)
-        if interaction_type:
-            conditions.append("interaction_type = ?")
-            params.append(interaction_type)
-        if since:
-            conditions.append("created_at >= ?")
-            params.append(since.isoformat())
-
-        where_clause = " AND ".join(conditions) if conditions else "1=1"
-
-        with sqlite3.connect(self.db.db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                f"""SELECT * FROM paper_interactions
-                    WHERE {where_clause}
-                    ORDER BY created_at DESC LIMIT ?""",
-                params + [limit],
-            ).fetchall()
-
-        return [dict(r) for r in rows]
 
     # =========================================================================
     # 偏好画像计算
@@ -353,54 +317,6 @@ class PreferenceManager:
 
         return "\n".join(lines)
 
-    async def get_topic_weights(self) -> dict[str, float]:
-        """获取话题权重"""
-        profile = await self._load_profile()
-        return profile.get("topic_weights", {})
-
-    async def get_relevance_score(self, abstract: str) -> float:
-        """基于偏好画像快速评估论文相关性
-
-        使用简单关键词匹配（TF-IDF 风格），不需要 LLM。
-
-        Args:
-            abstract: 论文摘要
-
-        Returns:
-            0-1 相关性分数
-        """
-        topics = await self.get_topic_weights()
-        if not topics or not abstract:
-            return 0.5  # 无偏好数据时返回中立分
-
-        abstract_lower = abstract.lower()
-        score = 0.0
-        matched = 0
-
-        for topic, weight in topics.items():
-            topic_lower = topic.lower()
-            if topic_lower in abstract_lower:
-                score += weight
-                matched += 1
-            else:
-                # 词级部分匹配
-                words = topic_lower.split()
-                if len(words) > 1:
-                    hit = sum(1 for w in words if w in abstract_lower)
-                    if hit > 0:
-                        score += weight * (hit / len(words)) * 0.5
-                        matched += 1
-
-        if matched == 0:
-            return 0.3  # 无匹配时给低分但不为零
-
-        # 归一化到 0-1
-        max_possible = sum(sorted(topics.values(), reverse=True)[:matched])
-        if max_possible > 0:
-            return min(1.0, score / max_possible)
-
-        return 0.5
-
     async def _load_profile(self) -> dict:
         """从数据库加载偏好画像"""
         import sqlite3
@@ -409,7 +325,9 @@ class PreferenceManager:
         try:
             with sqlite3.connect(self.db.db_path) as conn:
                 conn.row_factory = sqlite3.Row
-                rows = conn.execute("SELECT key, value_json FROM user_preference_profile").fetchall()
+                rows = conn.execute(
+                    "SELECT key, value_json FROM user_preference_profile WHERE key <> 'web_search_config'"
+                ).fetchall()
 
             for row in rows:
                 try:

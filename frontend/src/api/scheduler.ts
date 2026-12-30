@@ -9,6 +9,11 @@ export interface SchedulerTask {
   name: string
   description: string
   schedule: string          // cron 表达式或时间描述
+  task_type: string
+  params: Record<string, unknown>
+  subscription_id?: string
+  interval_hours?: number
+  pending_count?: number
   status: TaskStatus
   enabled: boolean
   last_run?: string         // ISO datetime
@@ -37,7 +42,7 @@ export interface SchedulerLog {
   taskName: string
   startedAt: string
   finishedAt?: string
-  status: 'running' | 'success' | 'failed'
+  status: 'running' | 'success' | 'completed' | 'failed'
   durationMs?: number
   message?: string
   error?: string
@@ -57,15 +62,22 @@ export interface SchedulerLogsResponse {
   page_size: number
 }
 
-// 获取调度器状态
-export async function getSchedulerStatus(): Promise<SchedulerStatusResponse> {
-  const response = await api.get('/scheduler/status')
+export interface DailyDigest {
+  id: string
+  title: string
+  content: string
+  paper_count: number
+  created_at: string
+}
+
+export async function getDailyDigest(id: string): Promise<DailyDigest> {
+  const response = await api.get('/scheduler/digests/' + encodeURIComponent(id))
   return response.data
 }
 
-// 获取任务列表
-export async function getSchedulerTasks(): Promise<{ tasks: SchedulerTask[] }> {
-  const response = await api.get('/scheduler/tasks')
+// 获取调度器状态
+export async function getSchedulerStatus(): Promise<SchedulerStatusResponse> {
+  const response = await api.get('/scheduler/status')
   return response.data
 }
 
@@ -80,21 +92,10 @@ export async function getSchedulerLogs(params?: {
   return response.data
 }
 
-// 启用任务
-export async function enableTask(taskId: string): Promise<{ success: boolean; message: string }> {
-  const response = await api.post(`/scheduler/tasks/${taskId}/enable`)
-  return response.data
-}
-
-// 禁用任务
-export async function disableTask(taskId: string): Promise<{ success: boolean; message: string }> {
-  const response = await api.post(`/scheduler/tasks/${taskId}/disable`)
-  return response.data
-}
-
 // 手动运行任务
-export async function runTask(taskId: string): Promise<{ success: boolean; message: string; run_id?: string }> {
-  const response = await api.post(`/scheduler/tasks/${taskId}/run`)
+export async function runTask(taskId: string): Promise<{ task_id: string; result: { error?: string; message?: string } }> {
+  const options = { timeout: 900000, _noRetry: true }
+  const response = await api.post(`/scheduler/tasks/${taskId}/run`, {}, options)
   return response.data
 }
 
@@ -110,22 +111,6 @@ export async function stopScheduler(): Promise<{ success: boolean; message: stri
   return response.data
 }
 
-// 创建任务
-export async function createTask(data: {
-  name: string
-  description?: string
-  taskType?: string
-  cron?: string
-  intervalHours?: number
-  enabled?: boolean
-  params?: Record<string, unknown>
-  subscriptionId?: string
-  profileId?: string
-}): Promise<{ task: SchedulerTask }> {
-  const response = await api.post('/scheduler/tasks', data)
-  return response.data
-}
-
 // 更新任务
 export async function updateTask(taskId: string, data: {
   name?: string
@@ -135,15 +120,9 @@ export async function updateTask(taskId: string, data: {
   intervalHours?: number
   enabled?: boolean
   params?: Record<string, unknown>
-  subscriptionId?: string
-  profileId?: string
+  subscriptionId?: string | null
+  profileId?: string | null
 }): Promise<{ task: SchedulerTask }> {
   const response = await api.put(`/scheduler/tasks/${taskId}`, data)
-  return response.data
-}
-
-// 删除任务
-export async function deleteTask(taskId: string): Promise<{ success: boolean }> {
-  const response = await api.delete(`/scheduler/tasks/${taskId}`)
   return response.data
 }

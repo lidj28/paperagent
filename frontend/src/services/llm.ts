@@ -24,6 +24,7 @@ export async function testProviderConnection(
     }
 
     const data = await response.json()
+    if (data.success === false || data.error) return { success: false, error: data.error || '连接失败' }
     return {
       success: true,
       models: data.models || [],
@@ -51,13 +52,10 @@ export async function fetchProviderModels(
       body: JSON.stringify({ type, apiHost, apiKey }),
     })
 
-    if (!response.ok) {
-      return []
-    }
-
     const data = await response.json()
+    if (!response.ok || data.error) throw new Error(data.detail || data.error || '读取模型失败')
     return data.models || []
-  } catch {
-    return []
+  } catch (e) {
+    throw e instanceof Error ? e : new Error('读取模型失败')
   }
 }

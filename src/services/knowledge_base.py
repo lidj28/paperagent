@@ -12,9 +12,9 @@ import asyncio
 import hashlib
 import json
 import logging
+import threading
 import uuid
 from datetime import datetime
-from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -27,6 +27,13 @@ from src.services.qdrant_index import QdrantVectorIndex
 from src.services.pdf_chat import chunk_text
 
 logger = logging.getLogger(__name__)
+
+_TEXT_EXTENSIONS = frozenset({
+    '.txt', '.md', '.csv', '.json', '.yaml', '.yml', '.py', '.js', '.ts',
+})
+_IMPORT_EXTENSIONS = _TEXT_EXTENSIONS | {
+    '.pdf', '.docx', '.pptx', '.xlsx', '.html', '.htm', '.epub',
+}
 
 
 class ProcessingQueue:
@@ -85,19 +92,48 @@ class KnowledgeBaseService:
 
         # 向量索引 LRU 缓存  base_id -> VectorIndex
         from collections import OrderedDict
-        self._index_cache: OrderedDict[str, VectorIndex] = OrderedDict()
+        self._index_cache: OrderedDict[str, VectorIndex | QdrantVectorIndex] = OrderedDict()
         # BM25 缓存  base_id -> (bm25_index, corpus_ids, corpus)
         # 使用 OrderedDict 实现真正的 LRU（最近最少使用淘汰）
         self._bm25_cache: OrderedDict[str, tuple] = OrderedDict()
         # 每 KB 的 Embedding 实例缓存  base_id -> EmbeddingService
         self._embedding_cache: OrderedDict[str, EmbeddingService] = OrderedDict()
         self._MAX_CACHE = 10
+        # search() 经 asyncio.to_thread 并发进入后，缓存会被多线程访问：
+        # _cache_lock 保护三个 OrderedDict 的结构操作（微秒级持有）；
+        # _build_locks 按 base_id 串行化索引构建，防止并发 miss 时重复构建（秒级重活在字典锁外执行）
+        self._cache_lock = threading.RLock()
+        self._build_locks: dict[str, threading.Lock] = {}
         # 处理队列（限制并发 & 内存）
         self._processing_queue = ProcessingQueue(max_concurrent=3, max_bytes=80 * 1024 * 1024)
 
         # SSE 进度通知: item_id -> asyncio.Event
         # _process_item 更新进度时 set()，SSE 端点 await 后 clear()
         self._progress_events: dict[str, asyncio.Event] = {}
+
+    def close(self) -> None:
+        """应用关闭后不再有新的查询，显式释放嵌入式向量库持有的文件。"""
+        with self._cache_lock:
+            indexes = list(self._index_cache.values())
+            self._index_cache.clear()
+            self._bm25_cache.clear()
+            self._embedding_cache.clear()
+        for index in indexes:
+            if isinstance(index, QdrantVectorIndex):
+                index.close_for_shutdown()
+
+    def _get_build_lock(self, base_id: str) -> threading.Lock:
+        """获取 base 对应的构建锁（同一 base 的索引/BM25 构建串行，不同 base 并行）"""
+        with self._cache_lock:
+            return self._build_locks.setdefault(base_id, threading.Lock())
+
+    def _invalidate_caches(self, base_id: str, include_embedding: bool = False) -> None:
+        """失效 base 的索引/BM25（可选 embedding）缓存，线程安全"""
+        with self._get_build_lock(base_id), self._cache_lock:
+            self._index_cache.pop(base_id, None)
+            self._bm25_cache.pop(base_id, None)
+            if include_embedding:
+                self._embedding_cache.pop(base_id, None)
 
     def _notify_progress(self, item_id: str) -> None:
         """通知 SSE 端点有进度更新"""
@@ -127,9 +163,10 @@ class KnowledgeBaseService:
         否则回退到默认的本地 Embedding。
         """
         # LRU: 如果已缓存，移到末尾
-        if base_id in self._embedding_cache:
-            self._embedding_cache.move_to_end(base_id)
-            return self._embedding_cache[base_id]
+        with self._cache_lock:
+            if base_id in self._embedding_cache:
+                self._embedding_cache.move_to_end(base_id)
+                return self._embedding_cache[base_id]
 
         kb = self.db.get_knowledge_base(base_id)
         if not kb:
@@ -154,22 +191,13 @@ class KnowledgeBaseService:
                 api_key=api_key,
                 dimensions=dimensions,
             )
-            # LRU eviction
-            if len(self._embedding_cache) >= self._MAX_CACHE:
-                oldest = next(iter(self._embedding_cache))
-                del self._embedding_cache[oldest]
-                logger.debug(f"[KB] Embedding 缓存淘汰: {oldest}")
-            self._embedding_cache[base_id] = instance
-            logger.info(f"[KB] 创建 Embedding 实例: base={base_id}, provider={provider}, model={model_id}")
-            return instance
-        except Exception as e:
-            logger.error(f"[KB] 创建 Embedding 实例失败, 回退到默认: {e}")
-            return self.embedding
-            # LRU eviction
-            if len(self._embedding_cache) >= self._MAX_CACHE:
-                oldest = next(iter(self._embedding_cache))
-                del self._embedding_cache[oldest]
-            self._embedding_cache[base_id] = instance
+            with self._cache_lock:
+                # LRU eviction
+                if len(self._embedding_cache) >= self._MAX_CACHE:
+                    oldest = next(iter(self._embedding_cache))
+                    del self._embedding_cache[oldest]
+                    logger.debug(f"[KB] Embedding 缓存淘汰: {oldest}")
+                self._embedding_cache[base_id] = instance
             logger.info(f"[KB] 创建 Embedding 实例: base={base_id}, provider={provider}, model={model_id}")
             return instance
         except Exception as e:
@@ -206,9 +234,7 @@ class KnowledgeBaseService:
         ok = self.db.update_knowledge_base(base_id, updates)
         if ok:
             # 配置变更时清除索引缓存，下次搜索重建
-            self._index_cache.pop(base_id, None)
-            self._bm25_cache.pop(base_id, None)
-            self._embedding_cache.pop(base_id, None)
+            self._invalidate_caches(base_id, include_embedding=True)
             logger.info(f"[KB] 更新知识库: id={base_id}")
         return ok
 
@@ -232,9 +258,7 @@ class KnowledgeBaseService:
                 logger.warning(f"[KB] Qdrant collection 删除失败: {e}")
 
         # 清除索引缓存
-        self._index_cache.pop(base_id, None)
-        self._bm25_cache.pop(base_id, None)
-        self._embedding_cache.pop(base_id, None)
+        self._invalidate_caches(base_id, include_embedding=True)
         base_dir = self.storage_dir / base_id
         if base_dir.exists():
             import shutil
@@ -315,11 +339,6 @@ class KnowledgeBaseService:
         Returns:
             {"queued": N, "skipped": N, "files": [...]}
         """
-        SUPPORTED_EXTENSIONS = {
-            '.pdf', '.txt', '.md', '.docx', '.pptx', '.xlsx',
-            '.csv', '.json', '.py', '.js', '.ts', '.html', '.htm', '.epub',
-        }
-
         # 安全检查：防止路径遍历攻击
         try:
             directory = Path(dir_path).resolve()
@@ -350,7 +369,7 @@ class KnowledgeBaseService:
         for file_path in sorted(directory.glob(pattern)):
             if not file_path.is_file():
                 continue
-            if file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            if file_path.suffix.lower() not in _IMPORT_EXTENSIONS:
                 skipped += 1
                 continue
 
@@ -458,8 +477,7 @@ class KnowledgeBaseService:
         # 更新知识库统计
         self._refresh_base_stats(base_id)
         # 清除索引缓存
-        self._index_cache.pop(base_id, None)
-        self._bm25_cache.pop(base_id, None)
+        self._invalidate_caches(base_id)
 
         logger.info(f"[KB] 删除文档: item={item_id}, base={base_id}")
         return True
@@ -476,6 +494,7 @@ class KnowledgeBaseService:
         threshold: Optional[float] = None,
         keyword_weight: Optional[float] = None,
         semantic_weight: Optional[float] = None,
+        retrieval: Optional[dict[str, str]] = None,
     ) -> list[dict]:
         """混合搜索（BM25 关键词 + 向量语义，加权融合）
 
@@ -499,34 +518,63 @@ class KnowledgeBaseService:
         semantic_weight = semantic_weight if semantic_weight is not None else kb.get('semantic_weight', 0.7)
         keyword_weight = keyword_weight if keyword_weight is not None else kb.get('keyword_weight', 0.3)
 
-        index = self._get_or_build_index(base_id)
-        if len(index) == 0:
-            return []
-
         fetch_k = top_k * 3  # fetch more candidates for fusion
 
-        # 1. Semantic (vector) search
-        query_embedding = self._get_embedding_for_kb(base_id).embed_text(query)
-        semantic_raw = index.search(query_embedding, fetch_k)
-
-        # Normalize semantic scores to [0, 1]
+        # 索引加载/构建与 embedding 编码是同步重活（首载可达秒级），
+        # 放线程池执行，避免阻塞事件循环。
+        # 向量链路依赖本地 embedding 模型（torch），加载失败（如页面文件/显存不足
+        # 报 WinError 1455）时不能让整个检索报废——降级为纯 BM25 关键词检索。
+        index = None
+        query_embedding = None
         semantic_results: dict[str, float] = {}
-        if semantic_raw:
-            max_sem = max(s for _, s in semantic_raw) or 1.0
-            min_sem = min(s for _, s in semantic_raw)
-            denom = max_sem - min_sem
-            if denom > 0:
-                for chunk_id, score in semantic_raw:
-                    semantic_results[chunk_id] = (score - min_sem) / denom
-            else:
-                # All scores equal (or single result): treat as equally relevant
-                for chunk_id, score in semantic_raw:
-                    semantic_results[chunk_id] = 1.0
+        try:
+            index = await asyncio.to_thread(self._get_or_build_index, base_id)
+        except Exception as e:
+            logger.warning("[KB] 向量索引不可用，降级纯关键词检索 (%s)", type(e).__name__)
 
-        # 2. BM25 keyword search
+        # 1. Semantic (vector) search
+        if index is not None and len(index) > 0 and semantic_weight > 0:
+            try:
+                query_embedding = await asyncio.to_thread(
+                    self._get_embedding_for_kb(base_id).embed_text, query
+                )
+                semantic_raw = await asyncio.to_thread(index.search, query_embedding, fetch_k)
+
+                # Normalize semantic scores to [0, 1]
+                if semantic_raw:
+                    max_sem = max(s for _, s in semantic_raw) or 1.0
+                    min_sem = min(s for _, s in semantic_raw)
+                    denom = max_sem - min_sem
+                    if denom > 0:
+                        for chunk_id, score in semantic_raw:
+                            semantic_results[chunk_id] = (score - min_sem) / denom
+                    else:
+                        # All scores equal (or single result): treat as equally relevant
+                        for chunk_id, score in semantic_raw:
+                            semantic_results[chunk_id] = 1.0
+            except Exception as e:
+                query_embedding = None
+                semantic_results = {}
+                logger.warning("[KB] 语义检索失败，降级纯关键词检索 (%s)", type(e).__name__)
+
+        # 语义链路失效时，关键词检索强制启用并成为唯一评分来源
+        semantic_ok = bool(semantic_results)
+        if retrieval is not None:
+            if not semantic_ok:
+                retrieval[base_id] = "keyword"
+            elif isinstance(index, QdrantVectorIndex):
+                retrieval[base_id] = "qdrant"
+            else:
+                retrieval[base_id] = "faiss" if index.use_faiss else "numpy"
+        effective_semantic_weight = semantic_weight if semantic_ok else 0.0
+        effective_keyword_weight = keyword_weight if semantic_ok else 1.0
+
+        # 2. BM25 keyword search（首次构建 BM25 索引为同步重活，放线程池）
         keyword_results: dict[str, float] = {}
-        if keyword_weight > 0:
-            keyword_results = self._bm25_search(base_id, query, fetch_k)
+        if effective_keyword_weight > 0:
+            keyword_results = await asyncio.to_thread(
+                self._bm25_search, base_id, query, fetch_k
+            )
 
         # 3. Fuse scores
         all_ids = set(semantic_results.keys()) | set(keyword_results.keys())
@@ -534,19 +582,19 @@ class KnowledgeBaseService:
         for chunk_id in all_ids:
             sem = semantic_results.get(chunk_id, 0.0)
             kw = keyword_results.get(chunk_id, 0.0)
-            score = semantic_weight * sem + keyword_weight * kw
+            score = effective_semantic_weight * sem + effective_keyword_weight * kw
             if score >= threshold:
                 fused.append((chunk_id, score))
 
         fused.sort(key=lambda x: x[1], reverse=True)
 
-        # 4. Optional external reranker
+        # 4. Optional external reranker（依赖索引内文档文本，降级模式跳过）
         rerank = kb.get('rerank_strategy', 'none')
-        if rerank == 'reranker' and len(fused) > 0:
+        if rerank == 'reranker' and len(fused) > 0 and index is not None:
             fused = await self._external_rerank(kb, query, fused, index)
 
-        # 5. Optional MMR reranking for diversity
-        if rerank == 'mmr' and len(fused) > top_k:
+        # 5. Optional MMR reranking for diversity（需要查询向量，降级模式跳过）
+        if rerank == 'mmr' and len(fused) > top_k and query_embedding is not None and index is not None:
             fused = self._mmr_rerank(query_embedding, index, fused, top_k)
 
         fused = fused[:top_k]
@@ -572,10 +620,27 @@ class KnowledgeBaseService:
             except Exception as ge:
                 logger.warning(f"[KB] Graph RAG 搜索增强失败: {ge}")
 
-        # 7. Build item_id -> source_name lookup
+        # 7. Chunk 数据查找：索引优先，DB 兜底
+        # （降级模式 index 为 None；graph 扩展的 chunk 也可能不在索引里）
+        def _chunk_lookup(chunk_id: str) -> Optional[dict]:
+            if index is not None:
+                data = index.get_item(chunk_id)
+                if data:
+                    return data
+            db_chunk = self.db.get_knowledge_chunk_by_id(chunk_id)
+            if db_chunk:
+                return {
+                    'item_id': db_chunk.get('item_id', ''),
+                    'content': db_chunk.get('content', ''),
+                    'page': db_chunk.get('page'),
+                    'metadata_json': db_chunk.get('metadata_json', '{}'),
+                }
+            return None
+
+        # Build item_id -> source_name lookup
         item_ids = set()
         for chunk_id, _ in fused:
-            chunk_data = index.get_item(chunk_id)
+            chunk_data = _chunk_lookup(chunk_id)
             if chunk_data:
                 item_ids.add(chunk_data.get('item_id', ''))
         item_name_map = self._get_item_names(item_ids)
@@ -583,25 +648,12 @@ class KnowledgeBaseService:
         # 8. Build results
         results = []
         for chunk_id, score in fused:
-            chunk_data = index.get_item(chunk_id)
+            chunk_data = _chunk_lookup(chunk_id)
             if not chunk_data:
-                # Try loading from DB for graph-expanded chunks not in index
-                if chunk_id in graph_chunk_ids:
-                    db_chunk = self.db.get_knowledge_chunk_by_id(chunk_id)
-                    if db_chunk:
-                        chunk_data = {
-                            'item_id': db_chunk.get('item_id', ''),
-                            'content': db_chunk.get('content', ''),
-                            'page': db_chunk.get('page'),
-                            'metadata_json': db_chunk.get('metadata_json', '{}'),
-                        }
-                        # Also update item_name_map
-                        iid = db_chunk.get('item_id', '')
-                        if iid and iid not in item_name_map:
-                            item_name_map.update(self._get_item_names({iid}))
-                if not chunk_data:
-                    continue
+                continue
             item_id = chunk_data.get('item_id', '')
+            if item_id and item_id not in item_name_map:
+                item_name_map.update(self._get_item_names({item_id}))
             result_entry = {
                 'chunk_id': chunk_id,
                 'item_id': item_id,
@@ -709,59 +761,57 @@ class KnowledgeBaseService:
     # ================================================================
 
     def _get_or_build_bm25(self, base_id: str):
-        """获取或构建 BM25 索引（懒加载，LRU 缓存）
+        """获取或构建 BM25 索引（懒加载，LRU 缓存，线程安全）
 
-        使用 OrderedDict 实现真正的 LRU：
-        - 每次访问时移到末尾（标记为最近使用）
-        - 缓存满时淘汰最早的（最少使用）
+        并发 miss 时经 per-base 构建锁串行化（与向量索引共用同一把锁），
+        jieba 分词等重活在字典锁外执行。
 
         Returns:
             (bm25_index_or_"fallback", corpus_ids: list[str], corpus: list[str])
         """
-        # LRU: 如果已缓存，移到末尾（标记为最近使用）
-        if base_id in self._bm25_cache:
-            self._bm25_cache.move_to_end(base_id)
-            return self._bm25_cache[base_id]
+        with self._cache_lock:
+            if base_id in self._bm25_cache:
+                self._bm25_cache.move_to_end(base_id)
+                return self._bm25_cache[base_id]
 
-        chunks = self.db.get_knowledge_chunks(base_id)
-        corpus: list[str] = []
-        corpus_ids: list[str] = []
-        for chunk in chunks:
-            content = chunk.get('content', '')
-            if content.strip():
-                corpus.append(content)
-                corpus_ids.append(chunk['id'])
+        with self._get_build_lock(base_id):
+            # 双重检查：等锁期间可能已被其他线程构建
+            with self._cache_lock:
+                if base_id in self._bm25_cache:
+                    self._bm25_cache.move_to_end(base_id)
+                    return self._bm25_cache[base_id]
 
-        if not corpus:
-            result = (None, [], [])
-            # LRU: 淘汰最旧的缓存
-            if len(self._bm25_cache) >= self._MAX_CACHE:
-                oldest_key = next(iter(self._bm25_cache))
-                del self._bm25_cache[oldest_key]
-                logger.debug(f"[KB] BM25 缓存淘汰: {oldest_key}")
-            self._bm25_cache[base_id] = result
+            chunks = self.db.get_knowledge_chunks(base_id)
+            corpus: list[str] = []
+            corpus_ids: list[str] = []
+            for chunk in chunks:
+                content = chunk.get('content', '')
+                if content.strip():
+                    corpus.append(content)
+                    corpus_ids.append(chunk['id'])
+
+            if not corpus:
+                result = (None, [], [])
+            else:
+                try:
+                    from rank_bm25 import BM25Okapi
+                    import jieba
+                    tokenized = [list(jieba.cut(doc)) for doc in corpus]
+                    bm25 = BM25Okapi(tokenized)
+                except ImportError:
+                    # Fallback: simple word overlap
+                    bm25 = "fallback"
+                result = (bm25, corpus_ids, corpus)
+
+            with self._cache_lock:
+                # LRU: 淘汰最旧的缓存
+                if len(self._bm25_cache) >= self._MAX_CACHE:
+                    oldest_key = next(iter(self._bm25_cache))
+                    del self._bm25_cache[oldest_key]
+                    logger.info(f"[KB] BM25 缓存已满，淘汰: {oldest_key}")
+                self._bm25_cache[base_id] = result
+                logger.info(f"[KB] BM25索引构建: base={base_id}, docs={len(corpus)}, 缓存大小={len(self._bm25_cache)}/{self._MAX_CACHE}")
             return result
-
-        try:
-            from rank_bm25 import BM25Okapi
-            import jieba
-            tokenized = [list(jieba.cut(doc)) for doc in corpus]
-            bm25 = BM25Okapi(tokenized)
-        except ImportError:
-            # Fallback: simple word overlap
-            bm25 = "fallback"
-
-        result = (bm25, corpus_ids, corpus)
-
-        # LRU: 淘汰最旧的缓存
-        if len(self._bm25_cache) >= self._MAX_CACHE:
-            oldest_key = next(iter(self._bm25_cache))
-            del self._bm25_cache[oldest_key]
-            logger.info(f"[KB] BM25 缓存已满，淘汰: {oldest_key}")
-
-        self._bm25_cache[base_id] = result
-        logger.info(f"[KB] BM25索引构建: base={base_id}, docs={len(corpus)}, 缓存大小={len(self._bm25_cache)}/{self._MAX_CACHE}")
-        return result
 
     def _bm25_search(self, base_id: str, query: str, top_k: int) -> dict[str, float]:
         """BM25 关键词搜索，返回 {chunk_id: normalized_score}"""
@@ -1004,26 +1054,6 @@ class KnowledgeBaseService:
 
             self.db.add_knowledge_chunks(chunk_records)
 
-            # Step 4.5: 如果是 Qdrant 后端，主动将 chunks 推入 Qdrant 索引
-            kb_config = self.db.get_knowledge_base(base_id) or {}
-            if (kb_config.get('vector_backend', 'faiss') or 'faiss').lower() == 'qdrant':
-                try:
-                    index = self._get_or_build_index(base_id)
-                    batch_items = []
-                    for rec, emb in zip(chunk_records, embeddings):
-                        if emb is not None:
-                            batch_items.append((rec['id'], emb, {
-                                'item_id': rec['item_id'],
-                                'content': rec['content'],
-                                'page': rec.get('page'),
-                                'metadata_json': rec.get('metadata_json', '{}'),
-                            }))
-                    if batch_items:
-                        index.add_batch(batch_items)
-                    logger.info(f"[KB] Qdrant 索引更新: item={item_id}, chunks={len(batch_items)}")
-                except Exception as e:
-                    logger.warning(f"[KB] Qdrant 索引更新失败（数据已存 DB，下次搜索可重建）: {e}")
-
             # Step 5: 更新条目和知识库统计
             self.db.update_knowledge_item(item_id, {
                 'status': 'completed',
@@ -1034,8 +1064,7 @@ class KnowledgeBaseService:
             self._refresh_base_stats(base_id)
 
             # 清除索引缓存让下次搜索重建
-            self._index_cache.pop(base_id, None)
-            self._bm25_cache.pop(base_id, None)
+            self._invalidate_caches(base_id)
 
             # Step 6 (optional): Graph RAG — 实体与关系抽取
             if kb and kb.get('enable_graph_rag'):
@@ -1088,7 +1117,6 @@ class KnowledgeBaseService:
                 'section_titles': [(offset, title, level), ...],
             }
         """
-        import re as _re
 
         item_type = item.get('type', 'file')
 
@@ -1138,7 +1166,6 @@ class KnowledgeBaseService:
             - section_titles 用于为 chunk 添加章节上下文元数据
             - 如果 PDF 为扫描件或文本提取失败，返回空文本
         """
-        import re as _re
         page_boundaries = []
         section_titles = []
 
@@ -1359,7 +1386,7 @@ class KnowledgeBaseService:
             return await self._extract_html_text(Path(file_path))
 
         # 纯文本 / Markdown / CSV 等
-        if any(ext in filename.lower() for ext in ['.txt', '.md', '.csv', '.json', '.py', '.js']):
+        if Path(filename or file_path).suffix.lower() in _TEXT_EXTENSIONS:
             try:
                 return Path(file_path).read_text(encoding='utf-8', errors='replace')
             except Exception as e:
@@ -1525,23 +1552,55 @@ class KnowledgeBaseService:
     # ================================================================
 
     def _get_or_build_index(self, base_id: str):
-        """获取或从 DB 构建向量索引（LRU 缓存）
+        """获取或从 DB 构建向量索引（LRU 缓存，线程安全）
 
         根据知识库配置的 vector_backend 选择 FAISS 或 Qdrant 后端。
-        Qdrant 后端数据持久化在 Qdrant 中，无需从 DB 加载重建。
+        首次访问或失效时，从 SQLite 对齐 Qdrant，覆盖切换与增量更新。
+        并发 miss 时经 per-base 构建锁串行化，避免重复构建（构建重活在字典锁外）。
         """
-        # LRU: 如果已缓存，移到末尾
-        if base_id in self._index_cache:
-            self._index_cache.move_to_end(base_id)
-            return self._index_cache[base_id]
+        with self._cache_lock:
+            if base_id in self._index_cache:
+                self._index_cache.move_to_end(base_id)
+                return self._index_cache[base_id]
 
+        with self._get_build_lock(base_id):
+            # 双重检查：等锁期间可能已被其他线程构建
+            with self._cache_lock:
+                if base_id in self._index_cache:
+                    self._index_cache.move_to_end(base_id)
+                    return self._index_cache[base_id]
+
+            index = self._build_index(base_id)
+
+            with self._cache_lock:
+                # LRU 驱逐（淘汰最旧的）
+                if len(self._index_cache) >= self._MAX_CACHE:
+                    oldest_key = next(iter(self._index_cache))
+                    del self._index_cache[oldest_key]
+                    logger.info(f"[KB] 向量索引缓存已满，淘汰: {oldest_key}")
+                self._index_cache[base_id] = index
+                logger.debug(f"[KB] 索引缓存: {base_id}, 缓存大小={len(self._index_cache)}/{self._MAX_CACHE}")
+            return index
+
+    def _build_index(self, base_id: str):
+        """实际构建索引（重活，调用方需持有 per-base 构建锁）"""
         kb = self.db.get_knowledge_base(base_id)
         embedding_svc = self._get_embedding_for_kb(base_id)
         dimension = embedding_svc.dimension
         vector_backend = (kb.get('vector_backend', 'faiss') if kb else 'faiss').lower()
 
+        def chunks():
+            for chunk in self.db.get_knowledge_chunks(base_id):
+                if not chunk.get("embedding"):
+                    continue
+                vector = np.frombuffer(chunk["embedding"], dtype=np.float32)
+                if len(vector) == dimension:
+                    yield chunk["id"], vector, {
+                        "item_id": chunk["item_id"], "content": chunk["content"],
+                        "page": chunk.get("page"), "metadata_json": chunk.get("metadata_json", "{}"),
+                    }
+
         if vector_backend == 'qdrant':
-            # Qdrant 后端：数据已持久化，无需从 DB 重建
             qdrant_url = (kb.get('qdrant_url', '') if kb else '') or ''
             qdrant_api_key = (kb.get('qdrant_api_key', '') if kb else '') or ''
             index = QdrantVectorIndex(
@@ -1550,35 +1609,16 @@ class KnowledgeBaseService:
                 qdrant_url=qdrant_url or None,
                 qdrant_api_key=qdrant_api_key or None,
             )
+            index.sync_chunks(chunks())
             logger.info(f"[KB] Qdrant 索引: base={base_id}, vectors={len(index)}")
         else:
             # FAISS 后端：从 DB 加载 chunks 重建索引
             index = VectorIndex(dimension, index_type=kb.get('index_type', 'auto') if kb else 'auto')
 
-            chunks = self.db.get_knowledge_chunks(base_id)
-            for chunk in chunks:
-                emb_bytes = chunk.get('embedding')
-                if not emb_bytes:
-                    continue
-                embedding = np.frombuffer(emb_bytes, dtype=np.float32)
-                if len(embedding) != dimension:
-                    continue
-                index.add(chunk['id'], embedding, {
-                    'item_id': chunk['item_id'],
-                    'content': chunk['content'],
-                    'page': chunk.get('page'),
-                    'metadata_json': chunk.get('metadata_json', '{}'),
-                })
+            for chunk_id, vector, data in chunks():
+                index.add(chunk_id, vector, data)
             logger.info(f"[KB] FAISS 索引构建: base={base_id}, vectors={len(index)}")
 
-        # LRU 驱逐（淘汰最旧的）
-        if len(self._index_cache) >= self._MAX_CACHE:
-            oldest_key = next(iter(self._index_cache))
-            del self._index_cache[oldest_key]
-            logger.info(f"[KB] 向量索引缓存已满，淘汰: {oldest_key}")
-
-        self._index_cache[base_id] = index
-        logger.debug(f"[KB] 索引缓存: {base_id}, 缓存大小={len(self._index_cache)}/{self._MAX_CACHE}")
         return index
 
     def _refresh_base_stats(self, base_id: str) -> None:
@@ -1722,8 +1762,7 @@ class KnowledgeBaseService:
             self._refresh_base_stats(base_id)
 
             # 清除索引缓存
-            self._index_cache.pop(base_id, None)
-            self._bm25_cache.pop(base_id, None)
+            self._invalidate_caches(base_id)
 
             logger.info(
                 f"[KB] 增量处理完成: item={item_id}, "
@@ -1756,8 +1795,7 @@ class KnowledgeBaseService:
         })
 
         # 清除索引缓存
-        self._index_cache.pop(base_id, None)
-        self._bm25_cache.pop(base_id, None)
+        self._invalidate_caches(base_id)
 
         if use_incremental:
             coro = self._process_item_incremental(base_id, item_id)
@@ -1792,8 +1830,7 @@ class KnowledgeBaseService:
         })
 
         # 清除索引缓存
-        self._index_cache.pop(base_id, None)
-        self._bm25_cache.pop(base_id, None)
+        self._invalidate_caches(base_id)
 
         # 重新入队
         await self._processing_queue.submit(
@@ -1802,179 +1839,6 @@ class KnowledgeBaseService:
         )
         logger.info(f"[KB] 手动重试: item={item_id}, base={base_id}")
         return True
-
-    # ================================================================
-    # 论文分析集成
-    # ================================================================
-
-    async def store_paper_insights(
-        self,
-        paper_id: str,
-        title: str,
-        evaluation: dict,
-        reading_note: str = "",
-        analysis: str = "",
-        critic_report: str = "",
-    ) -> Optional[str]:
-        """将论文分析结果存入知识库，作为可检索的知识条目
-
-        自动创建 "Paper Insights" 知识库（如不存在），
-        将论文分析的核心发现以结构化文本形式存储。
-
-        Args:
-            paper_id: 论文 ID
-            title: 论文标题
-            evaluation: 评估数据 {scores, final_score, summary, recommendation}
-            reading_note: 阅读笔记
-            analysis: 分析报告
-            critic_report: 批评报告
-
-        Returns:
-            item_id 或 None
-        """
-        # 确保 "Paper Insights" KB 存在
-        INSIGHTS_KB_NAME = "Paper Insights"
-        kb = self.db.get_knowledge_base_by_name(INSIGHTS_KB_NAME)
-        if not kb:
-            kb = self.create_knowledge_base({
-                'name': INSIGHTS_KB_NAME,
-                'description': '论文分析管道自动生成的知识积累',
-            })
-        base_id = kb['id']
-
-        # 构建结构化文本
-        scores = evaluation.get("scores", {})
-        sections = [
-            f"# {title}",
-            f"Paper ID: {paper_id}",
-            f"Overall Score: {evaluation.get('final_score', 0)}/10",
-            f"Recommendation: {evaluation.get('recommendation', 'N/A')}",
-            f"Summary: {evaluation.get('summary', '')}",
-            "",
-            f"## Scores",
-            f"- Innovation: {scores.get('innovation', 'N/A')}/10",
-            f"- Rigor: {scores.get('rigor', 'N/A')}/10",
-            f"- Clarity: {scores.get('clarity', 'N/A')}/10",
-            f"- Impact: {scores.get('impact', 'N/A')}/10",
-        ]
-        if reading_note:
-            sections.extend(["", "## Key Findings", reading_note[:2000]])
-        if analysis:
-            sections.extend(["", "## Technical Analysis", analysis[:3000]])
-        if critic_report:
-            sections.extend(["", "## Critical Review", critic_report[:2000]])
-
-        content = "\n".join(sections)
-
-        try:
-            item = await self.add_note(
-                base_id=base_id,
-                title=f"[Paper] {title[:100]}",
-                content=content,
-            )
-            logger.info(f"[KB] 论文 insights 已存储: paper={paper_id}, item={item['id']}")
-            return item['id']
-        except Exception as e:
-            logger.error(f"[KB] 存储论文 insights 失败: {e}")
-            return None
-
-    async def hyde_search(
-        self,
-        base_id: str,
-        query: str,
-        top_k: int = 5,
-        threshold: float = 0.4,
-    ) -> list[dict]:
-        """HyDE (Hypothetical Document Embeddings) 搜索
-
-        1. 用 LLM 生成一段假设性文档（如果查询描述的答案存在，它会是什么样的）
-        2. 用该假设文档的 embedding 进行向量搜索
-        3. 返回最相似的真实 chunks
-
-        适合概念性查询（如 "什么方法能解决长序列建模问题？"），
-        比直接搜索查询文本效果更好。
-
-        Args:
-            base_id: 知识库 ID
-            query: 概念性查询
-            top_k: 返回数量
-            threshold: 相似度阈值
-
-        Returns:
-            搜索结果列表
-        """
-        from src.services.llm import get_llm_service, ModelTier
-
-        llm = get_llm_service()
-
-        # Step 1: 生成假设性文档
-        hyde_prompt = f"""Given the following question, write a short paragraph (150-200 words) that would be a good answer.
-Write it as if it were an excerpt from an academic paper or technical document.
-Do not add any preamble or explanation — just write the hypothetical passage.
-
-Question: {query}"""
-
-        hypothetical_doc = await llm.generate(
-            prompt=hyde_prompt,
-            system_prompt="You are a technical writer. Generate realistic document passages.",
-            tier=ModelTier.HAIKU,
-            max_tokens=300,
-        )
-
-        if not hypothetical_doc or len(hypothetical_doc.strip()) < 20:
-            # Fallback to direct search
-            return await self.search(base_id, query, top_k, threshold)
-
-        # Step 2: 用假设文档做向量搜索
-        index = self._get_or_build_index(base_id)
-        if len(index) == 0:
-            return []
-
-        embedding_svc = self._get_embedding_for_kb(base_id)
-        hyde_embedding = embedding_svc.embed_text(hypothetical_doc)
-        raw_results = index.search(hyde_embedding, top_k * 2)
-
-        if not raw_results:
-            return []
-
-        # Step 3: 归一化分数并过滤
-        max_score = max(s for _, s in raw_results) or 1.0
-        min_score = min(s for _, s in raw_results)
-        denom = max_score - min_score
-
-        # Build item name map
-        item_ids = set()
-        for chunk_id, _ in raw_results:
-            chunk_data = index.get_item(chunk_id)
-            if chunk_data:
-                item_ids.add(chunk_data.get('item_id', ''))
-        item_name_map = self._get_item_names(item_ids)
-
-        results = []
-        for chunk_id, score in raw_results:
-            norm_score = (score - min_score) / denom if denom > 0 else 1.0
-            if norm_score < threshold:
-                continue
-            chunk_data = index.get_item(chunk_id)
-            if not chunk_data:
-                continue
-            item_id = chunk_data.get('item_id', '')
-            results.append({
-                'chunk_id': chunk_id,
-                'item_id': item_id,
-                'source_name': item_name_map.get(item_id, ''),
-                'content': chunk_data.get('content', ''),
-                'score': round(float(norm_score), 4),
-                'page': chunk_data.get('page'),
-                'metadata': json.loads(chunk_data.get('metadata_json', '{}')),
-                'hyde': True,
-            })
-            if len(results) >= top_k:
-                break
-
-        logger.info(f"[KB] HyDE 搜索: base={base_id}, query={query[:40]}..., results={len(results)}")
-        return results
-
 
 # ============================================================================
 # 全局单例
@@ -1989,3 +1853,10 @@ def get_knowledge_base_service() -> KnowledgeBaseService:
     if _service is None:
         _service = KnowledgeBaseService()
     return _service
+
+
+def close_knowledge_base_service() -> None:
+    global _service
+    if _service is not None:
+        _service.close()
+        _service = None

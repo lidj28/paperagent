@@ -1,7 +1,12 @@
 """Main entry point for PaperAgent"""
 import asyncio
+import os
 from typing import Optional
 from datetime import datetime
+
+# 必须在任何 huggingface_hub/transformers import 之前设置：
+# hf_hub 在 import 时固化 ENDPOINT，国内直连 huggingface.co 会 SSL 失败
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 
 import typer
 from rich.console import Console
@@ -9,15 +14,6 @@ from rich.table import Table
 from rich.panel import Panel
 
 from src.config import get_settings
-from src.agents.coordinator import Coordinator
-from src.agents.crawler import Crawler, create_default_crawler
-from src.agents.reader import ReaderAgent
-from src.agents.analyst import AnalystAgent
-from src.agents.critic import CriticAgent
-from src.agents.evaluator import EvaluatorAgent
-from src.agents.pdf_specialist import PDFSpecialist
-from src.agents.reporter import ReporterAgent
-from src.agents.publisher import PublisherAgent
 
 
 app = typer.Typer(help="PaperAgent - AI论文追踪与分析系统")
@@ -28,6 +24,10 @@ class PaperAgentSystem:
     """Main system orchestrator"""
 
     def __init__(self):
+        # 懒导入：agent 链会拉起 llm 等重依赖，
+        # 仅在实际构建系统时导入（web 命令等不经过这里）
+        from src.agents.coordinator import Coordinator
+
         self.settings = get_settings()
         self.coordinator = Coordinator()
 
@@ -35,15 +35,19 @@ class PaperAgentSystem:
         self._init_agents()
 
     def _init_agents(self):
-        """Initialize all agents"""
+        """Initialize all agents
+
+        Reader/Analyst/Critic/Evaluator 四个 agent 已删：单篇深读改由
+        src.services.analysis 的自主 harness 负责（自列待办、按页取证、
+        带 [p.N] 锚点提交结论），不再需要在这里注册四个传结构体的 agent。
+        """
+        from src.agents.crawler import create_default_crawler
+        from src.agents.pdf_specialist import PDFSpecialist
+        from src.agents.reporter import ReporterAgent
+        from src.agents.publisher import PublisherAgent
+
         # 统一 Crawler (v2.0)
         self.crawler = create_default_crawler()
-
-        # Analysis agents
-        self.reader = ReaderAgent()
-        self.analyst = AnalystAgent()
-        self.critic = CriticAgent()
-        self.evaluator = EvaluatorAgent()
 
         # Specialized
         self.pdf_specialist = PDFSpecialist()
@@ -55,10 +59,6 @@ class PaperAgentSystem:
         # Register with coordinator
         for agent in [
             self.crawler,
-            self.reader,
-            self.analyst,
-            self.critic,
-            self.evaluator,
             self.pdf_specialist,
             self.reporter,
             self.publisher,
@@ -74,7 +74,8 @@ class PaperAgentSystem:
                 - "arxiv": arXiv
                 - "semantic_scholar": Semantic Scholar
                 - "huggingface": HuggingFace Papers
-                - "papers_with_code": Papers With Code
+                - "openreview": OpenReview
+                - "acl_anthology": ACL Anthology
                 - "dblp": DBLP
             max_results: 每个源的最大获取数量
 
@@ -104,182 +105,65 @@ class PaperAgentSystem:
 
         return papers
 
-    def get_available_sources(self) -> list[dict]:
-        """获取可用的数据源列表
-
-        Returns:
-            数据源信息列表，每个包含 name, display_name, is_available
-        """
-        sources = []
-        for name, adapter in self.crawler.adapters.items():
-            sources.append({
-                "name": name,
-                "display_name": getattr(adapter, 'display_name', name),
-                "is_available": getattr(adapter, 'is_available', True),
-            })
-        return sources
-
-    async def search_papers(self, query: str, sources: list[str] | None = None, max_results: int = 20):
-        """搜索论文
-
-        Args:
-            query: 搜索关键词
-            sources: 数据源列表，None表示使用默认源
-            max_results: 每个源的最大获取数量
-
-        Returns:
-            论文列表（已去重）
-        """
-        console.print(f"[cyan]Searching '{query}'...[/cyan]")
-
-        papers = await self.crawler.fetch(query=query, sources=sources, limit=max_results)
-
-        console.print(f"  Found {len(papers)} papers")
-
-        return papers
-
     async def analyze_paper(self, paper, depth: str = "standard", use_pdf: bool = False):
-        """Analyze a single paper with full pipeline
+        """深读一篇论文
 
-        v2.0: 统一使用Pipeline进行类型安全的单向数据流分析
-
-        Pipeline: Reader -> Analyst -> [Critic] -> Evaluator
-        数据契约: Paper -> ReadingNote -> TechnicalAnalysis -> [CriticReport] -> FinalEvaluation
+        走 src.services.analysis 的自主 harness：一个 agent 自列研究待办、
+        用 read_pages / search_paper 按页取证、逐条提交带 [p.N] 锚点的结论，
+        最后写报告。旧的 Reader→Analyst→Critic→Evaluator 管线已删 ——
+        那条路上 Analyst 之后就再也碰不到原文，结论无从追溯。
 
         Args:
-            paper: Paper to analyze
-            depth: Analysis depth (quick, standard, deep)
-            use_pdf: If True, use Claude's native PDF analysis (includes figures/tables)
-                     If False, use extracted text only (faster, cheaper)
+            paper: Paper 对象（只用它的 id）
+            depth: quick / standard / deep / comprehensive，映射到轮次预算
+            use_pdf: 保留参数位。锚点地基（paper_pages）本来就是从 PDF 逐页
+                     抽的，走不走原文不再是这里的开关；没有文本层的 PDF 会由
+                     grounding 直接报错，而不是退回摘要硬编。
         """
-        from src.services.storage import get_storage
-        from src.agents.coordinator import TaskComplexity
-        from pathlib import Path
+        from src.services.analysis.harness import AnalysisConfig
 
-        console.print(f"\n[bold]Analyzing:[/bold] {paper.title[:60]}...")
-        storage = get_storage()
-        paper_id = getattr(paper, 'id', '') or getattr(paper, 'arxiv_id', '')
+        paper_id = getattr(paper, "id", "") or getattr(paper, "arxiv_id", "")
+        if not paper_id:
+            return {"paper_id": "", "error": "论文缺少 id", "done": True}
 
-        # Get cached data from database
-        stored_paper = storage.get_paper(paper_id)
-        full_text = ""
-        pdf_path_str = None
-
-        # Check for local PDF and cached full text
-        if stored_paper:
-            if stored_paper.pdf_downloaded and stored_paper.pdf_local_path:
-                local_path = Path(stored_paper.pdf_local_path)
-                if local_path.exists():
-                    pdf_path_str = str(local_path)
-                    console.print(f"  [green]PDF available: {local_path.name}[/green]")
-
-            if stored_paper.full_text:
-                full_text = stored_paper.full_text
-                console.print(f"  [dim]Cached text: {len(full_text):,} chars[/dim]")
-
-        # Decide analysis method and parameters
-        if use_pdf and pdf_path_str:
-            console.print("  [cyan]Using Pipeline with native PDF analysis[/cyan]")
-            analysis_mode = "pdf"
-            pdf_content_param = None
-            pdf_path_param = pdf_path_str
-        elif full_text:
-            console.print("  [dim]Using Pipeline with extracted text[/dim]")
-            analysis_mode = "text"
-            pdf_content_param = full_text
-            pdf_path_param = None
-        else:
-            msg = "Full text required. Download the PDF before analysis."
-            console.print(f"  [red]{msg}[/red]")
-            return {
-                "paper": paper.model_dump(),
-                "error": msg,
-                "analysis_mode": "missing_full_text",
-                "has_full_text": False,
-                "has_pdf": False,
-                "score": 0.0,
-                "recommendation": "skip",
-                "approved": False,
-                "pipeline_version": "v2.0",
-                "execution_stats": {},
-            }
-
-        # 映射depth到TaskComplexity
-        complexity_map = {
-            "quick": TaskComplexity.QUICK,
-            "standard": TaskComplexity.STANDARD,
-            "deep": TaskComplexity.DEEP,
-            "comprehensive": TaskComplexity.DEEP,
-        }
-        complexity = complexity_map.get(depth, TaskComplexity.STANDARD)
-
-        # 使用Pipeline分析（统一路径）
-        console.print("  [dim]→ Running Pipeline: Reader → Analyst → Critic → Evaluator[/dim]")
-
-        result = await self.coordinator.analyze_paper_with_pipeline(
-            paper=paper,
-            pdf_content=pdf_content_param,
-            pdf_path=pdf_path_param,
-            complexity=complexity,
+        # depth → 轮次预算。和 profile 的 complexity_level 共用一张换算表
+        from src.services.agent_profile import budget_for_complexity
+        budget = budget_for_complexity(
+            {"comprehensive": "research"}.get(depth, depth),
+            AnalysisConfig.budget,
         )
 
-        if result.get("status") == "success":
-            evaluation = result.get("evaluation", {})
-            score = result.get("final_score", 0.0)
-            recommendation = result.get("recommendation", "optional")
+        console.print(f"\n[bold]深读:[/bold] {paper.title[:60]}...")
+        console.print(f"  [dim]轮次预算 {budget}（depth={depth}）[/dim]")
 
-            # 保存分析结果
-            analysis_data = {
-                "pipeline_result": result,
-                "analysis_mode": analysis_mode,
-                "has_full_text": bool(full_text),
-                "has_pdf": bool(pdf_path_str),
-                "pipeline_version": "v2.0",
-            }
+        def _echo(event: dict) -> None:
+            etype = event.get("type")
+            if etype == "stage":
+                console.print(f"  [cyan]▸ {event.get('stage')}[/cyan] {event.get('content', '')}")
+            elif etype == "tool_call":
+                console.print(f"  [dim]  · {event.get('name')}[/dim]")
+            elif etype == "finding":
+                f = event.get("finding") or {}
+                console.print(f"  [green]  ✓ {f.get('id')} {str(f.get('claim'))[:70]}[/green]")
+            elif etype == "todos":
+                console.print(f"  [dim]  待办 {len(event.get('todos') or [])} 条[/dim]")
+            elif etype == "error":
+                console.print(f"  [red]  ✗ {event.get('content')}[/red]")
 
-            storage.update_paper_analysis(
-                paper_id,
-                analysis_data,
-                score,
-                recommendation
-            )
+        status = await self.coordinator.analyze_paper_deep(
+            paper_id, budget=budget, on_event=_echo
+        )
 
-            console.print(f"  [green]✓ Score: {score:.1f}/10 | Recommendation: {recommendation}[/green]")
-
-            return {
-                "paper": paper.model_dump(),
-                "evaluation": evaluation,
-                "analysis_mode": analysis_mode,
-                "has_full_text": bool(full_text),
-                "has_pdf": bool(pdf_path_str),
-                "score": score,
-                "recommendation": recommendation,
-                "approved": score >= 5.0,
-                "pipeline_version": "v2.0",
-                "execution_stats": result.get("execution_stats", {}),
-                # 传递中间结果
-                "reader_output": result.get("reader_output", {}),
-                "analyst_output": result.get("analyst_output", {}),
-                "critic_output": result.get("critic_output", {}),
-            }
+        findings = status.get("findings") or []
+        if status.get("error"):
+            console.print(f"  [red]✗ 深读失败: {status['error']}[/red]")
         else:
-            # Pipeline失败
-            error_info = result.get("error", {})
-            error_msg = error_info.get("message", "Unknown error")
-            console.print(f"  [red]✗ Pipeline failed: {error_msg}[/red]")
-
-            return {
-                "paper": paper.model_dump(),
-                "error": error_msg,
-                "analysis_mode": analysis_mode,
-                "has_full_text": bool(full_text),
-                "has_pdf": bool(pdf_path_str),
-                "score": 0.0,
-                "recommendation": "skip",
-                "approved": False,
-                "pipeline_version": "v2.0",
-                "execution_stats": result.get("execution_stats", {}),
-            }
+            console.print(
+                f"  [green]✓ {len(findings)} 条结论 / "
+                f"{status.get('rounds_used', 0)} 轮 / "
+                f"报告 {'已生成' if status.get('report') else '未生成'}[/green]"
+            )
+        return status
 
     async def generate_report(self, papers, analysis_results=None, report_type="digest"):
         """Generate a report from papers"""
@@ -293,34 +177,16 @@ class PaperAgentSystem:
             )
 
     async def analyze_and_report(self, paper, depth: str = "standard", use_pdf: bool = False):
-        """Analyze a paper and generate a full report
+        """深读一篇论文并取回报告
 
-        This is a convenience method that runs the full pipeline:
-        Reader -> Analyst -> Critic -> Evaluator -> Reporter
+        harness 的收尾动作本身就是 write_report（markdown + 每维引用 finding
+        的评分），所以这里不再另起一次 Reporter 加工 —— 那样等于拿着已经
+        带锚点的结论再摘一遍要，锚点会在第二次转述里丢掉。
         """
-        from src.models.paper import Paper
-
-        # Run analysis
-        analysis_result = await self.analyze_paper(paper, depth=depth, use_pdf=use_pdf)
-        if analysis_result.get("error"):
-            return {
-                "analysis": analysis_result,
-                "report": {"error": analysis_result.get("error")},
-            }
-
-        # Generate report using structured data
-        report_result = await self.reporter.generate_paper_report(
-            paper=paper,
-            reader_result=analysis_result.get("reader", {}),
-            analyst_result=analysis_result.get("analyst", {}),
-            critic_result=analysis_result.get("critic", {}),
-            evaluator_result=analysis_result.get("evaluator", {}),
-        )
-
-        return {
-            "analysis": analysis_result,
-            "report": report_result,
-        }
+        status = await self.analyze_paper(paper, depth=depth, use_pdf=use_pdf)
+        if status.get("error"):
+            return {"analysis": status, "report": {"error": status.get("error")}}
+        return {"analysis": status, "report": status.get("report") or {}}
 
     async def publish_report(self, content, title, channels=None):
         """Publish report to specified channels"""
@@ -488,95 +354,69 @@ def analyze(
         console.print(f"[red]Error: {result['error']}[/red]")
         return
 
-    # Display results
-    console.print("\n[bold green]Analysis Complete![/bold green]")
+    # ---- 展示结果 ----
+    console.print("\n[bold green]深读完成[/bold green]")
     console.print("=" * 60)
-
     console.print(f"\n[bold]Title:[/bold] {paper.title}")
     console.print(f"[bold]Paper ID:[/bold] {paper_id}")
+    console.print(f"[bold]Run ID:[/bold] {result.get('run_id', '')}")
+    console.print(
+        f"[bold]轮次:[/bold] {result.get('rounds_used', 0)}/{result.get('budget', 0)}"
+    )
 
-    analysis_mode = result.get("analysis_mode", "unknown")
-    if analysis_mode == "pdf":
-        console.print(f"\n[cyan]PDF Native Analysis (with figures/tables)[/cyan]")
-    elif analysis_mode == "text":
-        console.print(f"\n[green]Full Text Analyzed[/green]")
+    todos = result.get("todos") or []
+    if todos:
+        console.print("\n[bold]🗒 研究待办（模型自列）[/bold]")
+        for t in todos:
+            mark = {"done": "✓", "doing": "⟳", "dropped": "✗"}.get(t.get("status"), "☐")
+            console.print(f"  {mark} {t.get('id')} {t.get('title', '')}")
+
+    findings = result.get("findings") or []
+    if findings:
+        console.print(f"\n[bold]🔎 结论（{len(findings)} 条，每条带页码锚点）[/bold]")
+        table = Table(show_header=True, header_style="bold")
+        table.add_column("ID", style="cyan", no_wrap=True)
+        table.add_column("结论")
+        table.add_column("锚点", style="dim", no_wrap=True)
+        table.add_column("置信", justify="center", no_wrap=True)
+        for f in findings:
+            conf = f.get("confidence") or ""
+            color = {"high": "green", "medium": "yellow", "low": "red"}.get(conf, "white")
+            table.add_row(
+                str(f.get("id", "")),
+                str(f.get("claim", ""))[:90],
+                " ".join(f.get("anchors") or [])[:24],
+                f"[{color}]{conf}[/{color}]",
+            )
+        console.print(table)
     else:
-        console.print(f"\n[yellow]Abstract-only Analysis[/yellow]")
+        # 一条锚点结论都没有，说明这次没查出可追溯的东西 —— 如实说，不编分数
+        console.print("\n[yellow]没有产出任何带锚点的结论[/yellow]")
 
-    # Show structured analysis summary
-    console.print(f"\n[bold]📝 One-Sentence Summary:[/bold]")
-    structured = result['analyst'].get('structured', {})
-    summary = structured.get('one_sentence_summary', result['analyst'].get('analysis', 'N/A'))
-    console.print(summary[:300] + ("..." if len(summary) > 300 else ""))
-
-    # Show methodology
-    methodology = structured.get('methodology', {})
-    if methodology.get('core_method'):
-        console.print(f"\n[bold]🔬 Core Method:[/bold] {methodology.get('core_method', 'N/A')[:200]}")
-
-    if methodology.get('innovation_points'):
-        console.print(f"\n[bold]💡 Innovation Points:[/bold]")
-        for i, point in enumerate(methodology.get('innovation_points', [])[:3], 1):
-            console.print(f"  {i}. {point}")
-
-    # Show key takeaways
-    if structured.get('key_takeaways'):
-        console.print(f"\n[bold]📌 Key Takeaways:[/bold]")
-        for i, takeaway in enumerate(structured.get('key_takeaways', [])[:3], 1):
-            console.print(f"  {i}. {takeaway}")
-
-    # Show limitations
-    if structured.get('limitations'):
-        console.print(f"\n[bold]⚠️ Limitations:[/bold]")
-        for lim in structured.get('limitations', [])[:2]:
-            console.print(f"  • {lim}")
-
-    # Show Evaluator scores
-    evaluator_result = result.get('evaluator', {})
-    evaluation = evaluator_result.get('evaluation', {})
-    dim_scores = evaluation.get('dimension_scores', {})
-
-    if dim_scores:
-        console.print(f"\n[bold]📊 Multi-dimensional Scores:[/bold]")
+    report = result.get("report") or {}
+    scores = report.get("scores") or {}
+    if scores:
+        console.print("\n[bold]📊 评分（每维必须引用 finding，拿不到证据的维度为 null）[/bold]")
         score_table = Table(show_header=True, header_style="bold")
-        score_table.add_column("Dimension", style="cyan")
-        score_table.add_column("Score", justify="center")
-        score_table.add_column("Weight", justify="center", style="dim")
-
-        for dim_key, dim_data in dim_scores.items():
-            score = dim_data.get('score', 0)
-            weight = dim_data.get('weight', 0)
-            name = dim_data.get('name', dim_key)
-            score_str = f"{score:.1f}/10"
-            if score >= 8:
-                score_str = f"[green]{score_str}[/green]"
-            elif score >= 6:
-                score_str = f"[yellow]{score_str}[/yellow]"
-            else:
-                score_str = f"[red]{score_str}[/red]"
-            score_table.add_row(name, score_str, f"{weight:.0%}")
-
+        score_table.add_column("维度", style="cyan")
+        score_table.add_column("分数", justify="center")
+        score_table.add_column("依据", style="dim")
+        for dim, entry in scores.items():
+            if not isinstance(entry, dict):
+                continue
+            value = entry.get("score")
+            shown = "—" if value is None else f"{value:.1f}/10"
+            score_table.add_row(dim, shown, " ".join(entry.get("findings") or [])[:40])
         console.print(score_table)
 
-    # Show final verdict
-    total_score = result.get('score', evaluation.get('total_score', 0))
-    recommendation = result.get('recommendation', 'optional')
-    rec_info = evaluation.get('recommendation', {})
-    rec_emoji = rec_info.get('emoji', '📄')
-    rec_label = rec_info.get('label', recommendation)
+    markdown = report.get("markdown") or ""
+    if markdown:
+        console.print(f"\n[bold]📄 报告[/bold]（{len(markdown):,} 字符）")
+        console.print(markdown[:1200] + ("\n…" if len(markdown) > 1200 else ""))
 
-    console.print(f"\n[bold]🏆 Final Score:[/bold] {total_score:.1f}/10")
-    console.print(f"[bold]📌 Recommendation:[/bold] {rec_emoji} {rec_label}")
-
-    # Critic review summary
-    console.print(f"\n[bold]🔍 Critic Confidence:[/bold] {result['critic'].get('confidence', 0):.2f}")
-    console.print(f"[bold]✅ Approved:[/bold] {'Yes' if result['approved'] else 'No'}")
-
-    # Show storage info
     paper_updated = storage.get_paper(paper_id)
     if paper_updated and paper_updated.pdf_downloaded:
         console.print(f"\n[dim]PDF: {paper_updated.pdf_local_path}[/dim]")
-        console.print(f"[dim]Full text: {len(paper_updated.full_text)} chars[/dim]")
 
 
 @app.command()
@@ -620,9 +460,8 @@ def analyze_report(
         categories=paper_data.topics,
     )
 
-    console.print(f"\n[cyan]Running full analysis pipeline...[/cyan]")
+    console.print(f"\n[cyan]开始深读并取回报告...[/cyan]")
 
-    # Run full pipeline
     result = asyncio.run(system.analyze_and_report(paper, depth=depth, use_pdf=use_pdf))
 
     analysis = result.get("analysis", {})
@@ -631,34 +470,38 @@ def analyze_report(
         console.print(f"[red]Error: {analysis['error']}[/red]")
         return
 
-    # Show summary
-    console.print("\n[bold green]✅ Analysis Complete![/bold green]")
+    console.print("\n[bold green]深读完成[/bold green]")
     console.print("=" * 60)
+    console.print(
+        f"结论 {len(analysis.get('findings') or [])} 条 / "
+        f"{analysis.get('rounds_used', 0)} 轮 / run={analysis.get('run_id', '')}"
+    )
 
-    # Show key metrics
-    score = analysis.get("score", 0)
-    recommendation = analysis.get("recommendation", "optional")
-    evaluator = analysis.get("evaluator", {})
-    eval_data = evaluator.get("evaluation", {})
-    rec_info = eval_data.get("recommendation", {})
+    scores = report.get("scores") or {}
+    if scores:
+        score_table = Table(title="评分（无锚点不给分）", show_header=True, header_style="bold")
+        score_table.add_column("维度", style="cyan")
+        score_table.add_column("分数", justify="center")
+        score_table.add_column("依据", style="dim")
+        for dim, entry in scores.items():
+            if not isinstance(entry, dict):
+                continue
+            value = entry.get("score")
+            score_table.add_row(
+                dim,
+                "—" if value is None else f"{value:.1f}/10",
+                " ".join(entry.get("findings") or [])[:40],
+            )
+        console.print(score_table)
 
-    console.print(f"\n[bold]🏆 Score:[/bold] {score:.1f}/10")
-    console.print(f"[bold]📌 Recommendation:[/bold] {rec_info.get('emoji', '📄')} {rec_info.get('label', recommendation)}")
-
-    # Show report info
-    if report.get("path"):
-        console.print(f"\n[green]📄 Report saved to:[/green] {report['path']}")
-
-    # Show report preview if console output
-    if output == "console":
-        console.print("\n" + "=" * 60)
-        console.print("[bold]Report Preview:[/bold]\n")
-        content = report.get("content", "")
-        # Show first 2000 chars
-        preview = content[:2000] + ("..." if len(content) > 2000 else "")
-        console.print(Panel(preview, title="Analysis Report", border_style="blue"))
+    markdown = report.get("markdown") or ""
+    if not markdown:
+        console.print("[yellow]这次没有产出报告（可能中途终止或没拿到可引用的结论）[/yellow]")
+    elif output == "console":
+        preview = markdown[:2000] + ("..." if len(markdown) > 2000 else "")
+        console.print(Panel(preview, title="分析报告", border_style="blue"))
     else:
-        console.print(f"\n[dim]Use 'analyze-report {paper_id} --output console' to see full report[/dim]")
+        console.print(f"[dim]报告 {len(markdown):,} 字符，加 --output console 看全文[/dim]")
 
 
 @app.command()
@@ -741,11 +584,15 @@ def batch_analyze(
             # Analyze using cached content only
             result = asyncio.run(system.analyze_paper(paper, depth=depth))
 
-            if result.get('approved'):
-                console.print(f"  [green]Analyzed (confidence: {result['critic'].get('confidence', 0):.2f})[/green]")
-                success_count += 1
+            if result.get("error"):
+                console.print(f"  [red]✗ {result['error']}[/red]")
+                failed_count += 1
             else:
-                console.print(f"  [yellow]⚠ Low confidence[/yellow]")
+                n = len(result.get("findings") or [])
+                if n:
+                    console.print(f"  [green]✓ {n} 条带锚点结论[/green]")
+                else:
+                    console.print("  [yellow]⚠ 没查出可追溯的结论[/yellow]")
                 success_count += 1
 
         except Exception as e:
@@ -785,11 +632,16 @@ def demo():
             console.print(f"[red]Error: {result['error']}[/red]")
             return
 
+        findings = result.get("findings") or []
         console.print("\n[bold]Analysis Result:[/bold]")
         console.print(f"Title: {top_paper.title[:60]}...")
-        console.print(f"Reader Summary: {result['reader'].get('summary', 'N/A')[:200]}...")
-        console.print(f"Critic Confidence: {result['critic'].get('confidence', 0):.2f}")
-        console.print(f"Approved: {'✅' if result['approved'] else '❌'}")
+        console.print(f"Run ID: {result.get('run_id', '-')}")
+        console.print(f"带锚点结论: {len(findings)} 条 / 轮次 {result.get('rounds_used', 0)}")
+        if findings:
+            top = findings[0]
+            console.print(f"首条: {str(top.get('claim'))[:160]}")
+            console.print(f"  锚点: {' '.join(top.get('anchors') or []) or '(无)'}")
+        console.print(f"报告: {'已生成' if result.get('report') else '未生成'}")
 
 
 @app.command()
@@ -857,11 +709,14 @@ def report(
 @app.command()
 def web(
     host: str = typer.Option("127.0.0.1", help="Host to bind"),
-    port: int = typer.Option(8080, help="Port to listen on"),
+    port: int = typer.Option(8200, help="Port to listen on (0 = auto-pick a free port)"),
 ):
     """Start the web interface"""
     console.print("[bold green][Web] Starting PaperAgent Web Interface[/bold green]")
-    console.print(f"Server running at: http://{host}:{port}")
+    if port:
+        console.print(f"Server running at: http://{host}:{port}")
+    else:
+        console.print("Server port: auto (picking a free port...)")
     console.print("Press Ctrl+C to stop\n")
 
     from src.web.app import run_server
@@ -1059,12 +914,12 @@ def notify(
     title: str = typer.Option("PaperAgent", help="Notification title"),
 ):
     """Send a test notification"""
-    from src.services.notification import get_notification_service, NotificationType
+    from src.services.notification import get_notification_service
 
     console.print(f"[cyan]Sending notification...[/cyan]")
 
     notifier = get_notification_service()
-    success = notifier.notify(title, message, NotificationType.INFO)
+    success = notifier.notify(title, message)
 
     if success:
         console.print("[green]✅ Notification sent[/green]")

@@ -95,7 +95,7 @@ function link(source: InterestSource) {
         params: { sessionId: source.session_id },
         query: { page: source.page ? String(source.page) : undefined },
       }
-    : { name: 'paperAnalysis', params: { paperId: source.paper_id } }
+    : { name: 'paperDetail', params: { paperId: source.paper_id } }
 }
 onMounted(load)
 onActivated(() => {
@@ -167,7 +167,7 @@ watch(
           </p>
         </template>
         <div class="controls">
-          <span>仅在本机匹配。阅读、选区提问和笔记会作为推荐依据。</span>
+          <span>仅在本机匹配。速答只保留主题词指纹，不保存临时问答原文。</span>
           <button
             v-if="data.ignored"
             class="pw-link"
@@ -194,7 +194,7 @@ watch(
         <p v-if="data.enabled">
           读一篇论文、在 PDF 里选中文字提问，或写下笔记，系统会从这些记录中提炼方向。
         </p>
-        <p v-else>暂停期间不会用自动方向推荐。手动课题仍然可用。</p>
+        <p v-else>暂停期间不提取新的速答线索，也不会用自动方向推荐。手动课题仍然可用。</p>
         <router-link v-if="data.enabled" class="pw-btn" :to="{ name: 'papers' }">打开论文库</router-link>
       </div>
       <template v-else>

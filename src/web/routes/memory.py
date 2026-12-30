@@ -3,6 +3,8 @@
 提供跨会话记忆事实的 CRUD 和自动提取接口。
 """
 
+import sqlite3
+
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from typing import Optional
@@ -81,7 +83,10 @@ async def delete_fact(fact_id: str):
 async def clear_facts(assistant_id: Optional[str] = Query(None)):
     """清除记忆事实"""
     service = get_user_memory_service()
-    deleted = service.clear_facts(assistant_id)
+    try:
+        deleted = service.clear_facts(assistant_id)
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=500, detail="记忆清除失败，请检查本地存储") from exc
     return {"success": True, "deleted": deleted}
 
 

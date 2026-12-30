@@ -1,7 +1,26 @@
 <script setup lang="ts">
-import { ref, provide, computed, onUnmounted } from 'vue'
+import { ref, provide, computed, onMounted, onUnmounted } from 'vue'
 import TopBar from './TopBar.vue'
 import Sidebar from './Sidebar.vue'
+
+// 首屏渲染完成后，空闲时预取懒加载路由 chunk。
+// PdfChatView 静态引入了 pdfjs-dist（体积大），若等到用户点击才加载，
+// 导航会有明显延迟且期间 router-view 为空白（深色主题下表现为黑屏）。
+onMounted(() => {
+  const prefetch = () => {
+    import('@/views/PdfChatView.vue')
+    import('@/views/McpView.vue')
+    import('@/views/SkillsView.vue')
+    import('@/views/KnowledgeView.vue')
+    import('@/views/AssistantsView.vue')
+    import('@/views/SettingsView.vue')
+  }
+  if ('requestIdleCallback' in window) {
+    requestIdleCallback(prefetch, { timeout: 3000 })
+  } else {
+    setTimeout(prefetch, 1500)
+  }
+})
 
 const sidebarCollapsed = ref(false)
 const sidebarWidth = ref(200)

@@ -69,7 +69,7 @@ class DBLPAdapter(RobustAdapter):
 
         # 批量补充摘要（限制前10篇以避免速率限制）
         if self.enrich_abstracts and papers:
-            papers = await self._enrich_abstracts_batch(papers[:10])
+            papers[:10] = await self._enrich_abstracts_batch(papers[:10])
 
         return papers
 

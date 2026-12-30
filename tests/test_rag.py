@@ -48,7 +48,13 @@ class TestEmbeddingService:
         """测试嵌入维度"""
         dim = embedding_service.dimension
         assert dim > 0
-        assert dim == 384  # fallback维度
+        assert len(embedding_service.embed_text("probe")) == dim
+
+    def test_fallback_dimension(self, embedding_service, monkeypatch):
+        import sys
+
+        monkeypatch.setitem(sys.modules, "sentence_transformers", None)
+        assert embedding_service.dimension == 384
 
     def test_embed_text(self, embedding_service):
         """测试文本嵌入"""

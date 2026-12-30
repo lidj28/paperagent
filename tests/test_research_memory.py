@@ -366,7 +366,7 @@ def test_local_discovery_can_surface_unreviewed_papers_without_overriding_exclus
     assert {p["id"] for p in result} == {"match", "later"}
     assert all(p["recommendation_basis"] == "research" for p in result)
     assert all(p["recommendation_signals"]["analysis"] is None and not p["triage"] for p in result)
-    assert "尚未分析" in result[0]["recommendation_reasons"][0]
+    assert "未快筛" in result[0]["recommendation_reasons"][0]
     assert not db.get_paper_triage_batch(["match", "later"])
     ok(client.put(API + "/focus", json={"project_id": None}))
     assert not shortlist(client)
@@ -604,7 +604,6 @@ def test_favorite_preserves_reading_state_even_without_legacy_interactions(libra
         listing = ok(client.get("/api/papers?reading_status=favorite"))
         assert listing["total"] == 1
         assert listing["papers"][0]["reading_status"] == "favorite"
-        assert ok(client.get("/api/stats"))["favorite_papers"] == 1
         assert pid not in [item["id"] for item in shortlist(client)]
         assert ok(client.get(API + "/reading/" + pid))["finished"] == (status == "read")
         visible = {item["paper_id"] for item in ok(client.get(API + "/history"))["items"]}
@@ -617,8 +616,6 @@ def test_favorite_preserves_reading_state_even_without_legacy_interactions(libra
         assert state["reading_status"] == status
         assert bool(state["is_read"]) == (status == "read")
         assert state["notes"] == "keep"
-        if status == "read-later":
-            assert ok(client.get("/api/stats"))["read_later"] == 1
         assert ok(client.get("/api/papers?reading_status=favorite"))["total"] == 0
     with db._connect() as conn:
         assert not conn.execute(
@@ -637,36 +634,3 @@ def test_explicit_keyword_can_trace_an_excerpt_even_when_whole_library_uses_that
     for i in range(22):
         suggestible(db, str(i), f"Table extraction via method {i}")
     assert shortlist(client)[0]["research_match"]["memory_id"] == e["id"]
-
-
-def test_import_reuses_local_pdf_and_keeps_existing_reading_position(library, tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from src.services import pdf_chat
-
-    db, _, client = library
-    path = tmp_path / "paper.pdf"
-    path.write_bytes(b"%PDF-1.7\nexample")
-    db.add_paper({
-        "id": "local", "title": "A cached document",
-        "pdf_local_path": str(path), "pdf_downloaded": True,
-    })
-
-    async def create(content, filename, title):
-        assert content == path.read_bytes()
-        assert db.add_pdf_chat_session({
-            "id": "reader", "title": title, "filename": filename,
-            "pdf_path": str(path), "page_count": 3,
-        })
-        return SimpleNamespace(id="reader")
-
-    reader = SimpleNamespace(create_session=AsyncMock(side_effect=create))
-    monkeypatch.setattr(pdf_chat, "get_pdf_chat_service", lambda: reader)
-    url = "/api/paper/local/import-to-pdf"
-    assert ok(client.post(url))["session_id"] == "reader"
-    ok(client.put(API + "/reading/reader", json={"page": 2}))
-    assert ok(client.post(url))["session_id"] == "reader"
-    assert ok(client.get(API + "/reading/reader"))["page"] == 2
-    assert db.get_pdf_chat_session("reader")["paper_id"] == "local"
-    reader.create_session.assert_awaited_once()

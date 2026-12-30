@@ -1,16 +1,14 @@
 """集成测试套件
 
 测试内容：
-1. Pipeline集成到Coordinator
+1. 深读调度（Coordinator → src.services.analysis 的自主 harness）
 2. Agent错误处理机制
 3. Agent记忆学习增强（quality metrics）
 4. 端到端流程
 
 质量指标命名规范（v2.0）：
-- Reader: extraction_quality（提取完整性）
-- Analyst: analysis_quality（分析深度）
-- Critic: review_quality（评审完整性）
-- Evaluator: evaluation_quality（评估合理性）
+- 各 agent 在 execute_task 里回填自己的 *_quality 分数，
+  供 base.Agent 的记忆学习使用（与深读 harness 无关）
 """
 import pytest
 import asyncio
@@ -18,7 +16,8 @@ from unittest.mock import Mock, AsyncMock, patch, MagicMock
 from datetime import datetime
 
 from src.agents.base import Agent, AgentConfig, AgentRole, AgentState
-from src.agents.coordinator import Coordinator, TaskComplexity
+from src.agents.coordinator import Coordinator
+from src.agents.coordinator_types import TaskComplexity
 from src.models.message import Task, TaskStatus
 from src.models.paper import Paper, PaperSource
 
@@ -61,143 +60,92 @@ class TestAgent(Agent):
 
 
 # =============================================================================
-# Pipeline集成测试
+# 深读调度集成测试
 # =============================================================================
 
-class TestPipelineIntegration:
-    """测试Pipeline集成到Coordinator"""
+class TestDeepReadIntegration:
+    """测试 Coordinator 把深读转交给 src.services.analysis 的自主 harness
+
+    旧的五阶段管线（Reader→Analyst→Critic→Evaluator）连同
+    _get_pipeline / configure_pipeline / determine_complexity 一起删了，
+    这里测的是它的替代物：任务落点、复杂度换算、批量串行。
+    """
 
     def setup_method(self):
         self.coordinator = Coordinator()
 
-    def test_pipeline_lazy_loading(self):
-        """Pipeline应该延迟加载"""
-        assert self.coordinator._pipeline is None
-        pipeline = self.coordinator._get_pipeline()
-        assert pipeline is not None
-        assert self.coordinator._pipeline is not None
+    def test_pipeline_workflows_removed(self):
+        """按阶段编排的两条旧工作流应已移除"""
+        assert "paper_analysis" not in self.coordinator._workflows
+        assert "deep_analysis" not in self.coordinator._workflows
+        assert "daily_digest" in self.coordinator._workflows
 
-    def test_configure_pipeline(self):
-        """应该能配置Pipeline"""
-        from src.services.pipeline import PipelineConfig
+    def test_complexity_maps_to_round_budget(self):
+        """四档复杂度现在只剩「轮次预算起点」这一个含义"""
+        from src.services.agent_profile import budget_for_complexity
 
-        config = PipelineConfig(
-            enable_critic=False,
-            stage_timeout=60.0,
-            max_retries=5,
-        )
-        self.coordinator.configure_pipeline(config)
-        assert self.coordinator._pipeline_config == config
-        assert self.coordinator._pipeline is None  # 应该重置
-
-    def test_determine_complexity_quick(self):
-        """应该正确判断QUICK复杂度"""
-        task = Task(
-            name="analyze",
-            description="Quick analysis",
-            assigned_to="test",
-            assigned_by="test",
-            input_data={"type": "quick_scan"},
-        )
-        complexity = self.coordinator.determine_complexity(task, None)
-        assert complexity == TaskComplexity.QUICK
-
-    def test_determine_complexity_deep(self):
-        """应该正确判断DEEP复杂度"""
-        task = Task(
-            name="analyze",
-            description="Deep analysis",
-            assigned_to="test",
-            assigned_by="test",
-            input_data={"type": "deep_analyze"},
-        )
-        complexity = self.coordinator.determine_complexity(task, None)
-        assert complexity == TaskComplexity.DEEP
-
-    def test_determine_complexity_research(self):
-        """应该正确判断RESEARCH复杂度"""
-        task = Task(
-            name="analyze",
-            description="Research",
-            assigned_to="test",
-            assigned_by="test",
-            input_data={"type": "comparative_study"},
-        )
-        complexity = self.coordinator.determine_complexity(task, None)
-        assert complexity == TaskComplexity.RESEARCH
-
-    def test_determine_complexity_by_paper_count(self):
-        """应该根据论文数量判断为RESEARCH"""
-        task = Task(
-            name="analyze",
-            description="Analysis",
-            assigned_to="test",
-            assigned_by="test",
-            input_data={"papers": [1, 2, 3, 4, 5]},  # 5篇论文
-        )
-        complexity = self.coordinator.determine_complexity(task, {"abstract": ""})
-        assert complexity == TaskComplexity.RESEARCH
-
-    def test_determine_complexity_by_importance(self):
-        """应该根据重要性判断为DEEP"""
-        task = Task(
-            name="analyze",
-            description="Analysis",
-            assigned_to="test",
-            assigned_by="test",
-            input_data={},
-        )
-        paper_data = {
-            "abstract": "A" * 10000,  # 长摘要
-            "importance": 0.9,  # 高重要性
-        }
-        complexity = self.coordinator.determine_complexity(task, paper_data)
-        assert complexity == TaskComplexity.DEEP
-
-    def test_get_pipeline_for_complexity(self):
-        """应该为不同复杂度返回正确的管道"""
-        quick_pipeline = self.coordinator.get_pipeline_for_complexity(TaskComplexity.QUICK)
-        assert len(quick_pipeline) == 3  # Reader, Analyst, Reporter
-
-        deep_pipeline = self.coordinator.get_pipeline_for_complexity(TaskComplexity.DEEP)
-        assert len(deep_pipeline) == 5  # 包含Critic
-
-    def test_complexity_stats_tracking(self):
-        """应该跟踪复杂度统计"""
-        assert self.coordinator._complexity_stats["quick"] == 0
-        assert self.coordinator._complexity_stats["standard"] == 0
+        assert budget_for_complexity(TaskComplexity.QUICK.value) == 12
+        assert budget_for_complexity(TaskComplexity.RESEARCH.value) == 100
+        # 不认识的档位走调用方给的兜底，不要静默返回 None
+        assert budget_for_complexity("nonsense", 30) == 30
 
     @pytest.mark.asyncio
-    async def test_process_task_pipeline_analyze(self):
-        """应该能通过任务处理Pipeline分析"""
+    async def test_process_task_deep_read(self):
+        """三个任务名都应落到 analyze_paper_deep"""
+        for task_type in ("analyze_paper", "deep_analyze_paper", "deep_read"):
+            task = Task(
+                name=task_type,
+                description="Deep read",
+                assigned_to="coordinator",
+                assigned_by="test",
+                input_data={
+                    "type": task_type,
+                    "paper_id": "test:001",
+                    "budget": 5,
+                },
+            )
+            with patch.object(self.coordinator, "analyze_paper_deep") as mock:
+                mock.return_value = {"run_id": "r1", "findings": [], "report": ""}
+                result = await self.coordinator.process_task(task)
+                assert result["status"] == "success"
+                assert result["paper_id"] == "test:001"
+                mock.assert_awaited_once_with("test:001", profile_id=None, budget=5)
+
+    @pytest.mark.asyncio
+    async def test_process_task_deep_read_missing_paper_id(self):
+        """没有 paper_id 时应报错，而不是拿空 id 去跑一轮"""
         task = Task(
-            name="pipeline_analyze",
-            description="Pipeline analysis",
+            name="deep_read",
+            description="Deep read",
+            assigned_to="coordinator",
+            assigned_by="test",
+            input_data={"type": "deep_read"},
+        )
+        result = await self.coordinator.process_task(task)
+        assert result["status"] == "error"
+
+    @pytest.mark.asyncio
+    async def test_process_task_deep_read_batch(self):
+        """批量深读逐篇串行，汇总成功/失败数"""
+        task = Task(
+            name="deep_read_batch",
+            description="Batch deep read",
             assigned_to="coordinator",
             assigned_by="test",
             input_data={
-                "type": "pipeline_analyze",
-                "paper": {
-                    "id": "test:001",
-                    "title": "Test Paper",
-                    "abstract": "Test abstract",
-                    "source": "arxiv",
-                    "source_id": "2401.00001",
-                },
-                "complexity": "quick",
+                "type": "deep_read_batch",
+                "papers": [{"id": "p1"}, {"id": "p2"}],
             },
         )
-
-        # Mock the pipeline execution
-        with patch.object(self.coordinator, "analyze_paper_with_pipeline") as mock:
-            mock.return_value = {
-                "status": "success",
-                "paper_id": "test:001",
-                "final_score": 7.5,
-            }
+        with patch.object(self.coordinator, "analyze_paper_deep") as mock:
+            mock.side_effect = [
+                {"findings": [{"id": "f1"}]},
+                {"error": "no text layer"},
+            ]
             result = await self.coordinator.process_task(task)
-            assert result["status"] == "success"
-            mock.assert_called_once()
+            assert result["total"] == 2
+            assert result["successful"] == 1
+            assert result["failed"] == 1
 
 
 # =============================================================================
@@ -432,100 +380,85 @@ class TestEndToEndFlows:
     def setup_method(self):
         self.coordinator = Coordinator()
 
+    @staticmethod
+    def _fake_run(events, status):
+        """伪造一个 AnalysisRun：只需要 follow() / status() / decline_budget()"""
+        run = MagicMock()
+        run.run_id = "run-1"
+
+        async def _follow(from_index=0):
+            for i, e in enumerate(events[from_index:], start=from_index):
+                yield i, e
+
+        run.follow = _follow
+        run.status = lambda: status
+        return run
+
     @pytest.mark.asyncio
-    async def test_analyze_paper_complexity_auto_detection(self):
-        """应该能自动检测复杂度并分析论文"""
+    async def test_deep_read_streams_events_and_returns_status(self):
+        """深读应把 harness 的事件逐条回调出去，并返回收尾时的 status"""
         paper = Paper(
             id="test:e2e:001",
             title="End-to-End Test Paper",
-            abstract="This is a test abstract for end-to-end testing." * 100,  # Long abstract
+            abstract="This is a test abstract for end-to-end testing." * 100,
             authors=["Test Author"],
             source=PaperSource.ARXIV,
             source_id="2401.00001",
         )
 
-        # Mock Pipeline类（而不是实例方法）
-        with patch("src.services.pipeline.PaperAnalysisPipeline") as mock_class:
-            mock_instance = MagicMock()
-            mock_instance.execute = AsyncMock(return_value=MagicMock(
-                success=True,
-                value=MagicMock(
-                    model_dump=lambda: {"final_score": 7.5},
-                    final_score=7.5,
-                    recommendation=MagicMock(value="recommended"),
-                ),
-            ))
-            mock_instance.get_execution_stats = lambda: {"total_steps": 4}
-            mock_class.return_value = mock_instance
-
-            result = await self.coordinator.analyze_paper_with_pipeline(paper)
-
-            assert result["status"] == "success"
-            assert result["paper_id"] == "test:e2e:001"
-            assert "final_score" in result
-            assert "execution_stats" in result
-
-    @pytest.mark.asyncio
-    async def test_batch_analysis(self):
-        """应该能批量分析论文"""
-        papers = [
-            Paper(
-                id=f"test:batch:{i}",
-                title=f"Paper {i}",
-                abstract=f"Abstract {i}",
-                source=PaperSource.ARXIV,
-                source_id=f"2401.0000{i}",
-            )
-            for i in range(3)
+        events = [
+            {"type": "stage", "stage": "plan"},
+            {"type": "tool_call", "name": "read_pages"},
+            {"type": "finding", "finding": {"id": "f1", "claim": "c", "anchors": ["[p.3]"]}},
         ]
+        final = {
+            "run_id": "run-1",
+            "paper_id": paper.id,
+            "done": True,
+            "rounds_used": 7,
+            "findings": [{"id": "f1", "anchors": ["[p.3]"]}],
+            "report": "# 报告",
+        }
+        run = self._fake_run(events, final)
 
-        with patch.object(self.coordinator, "_get_pipeline") as mock_pipeline:
-            mock_instance = MagicMock()
-            mock_instance.execute_batch = AsyncMock(return_value=[
-                MagicMock(
-                    success=True,
-                    value=MagicMock(model_dump=lambda: {"score": 7.0}),
-                    error=None,
-                )
-                for _ in papers
-            ])
-            mock_pipeline.return_value = mock_instance
+        seen = []
+        with patch("src.services.analysis.intervention.start_run", return_value=run):
+            result = await self.coordinator.analyze_paper_deep(
+                paper.id, on_event=seen.append
+            )
 
-            results = await self.coordinator.analyze_papers_batch_with_pipeline(papers)
-
-            assert len(results) == 3
-            assert all(r["status"] == "success" for r in results)
+        assert result["run_id"] == "run-1"
+        assert result["report"]
+        assert [e["type"] for e in seen] == ["stage", "tool_call", "finding"]
 
     @pytest.mark.asyncio
-    async def test_error_recovery_in_pipeline(self):
-        """Pipeline错误应该正确恢复"""
-        paper = Paper(
-            id="test:error:001",
-            title="Error Test Paper",
-            abstract="Test abstract",
-            source=PaperSource.ARXIV,
-            source_id="2401.99999",
+    async def test_deep_read_declines_budget_when_unattended(self):
+        """命令行/后台没人回答「要不要加轮次」，撞上限时应自动用现有结论收尾"""
+        run = self._fake_run(
+            [{"type": "budget_exhausted", "rounds_used": 30}],
+            {"run_id": "run-1", "done": True, "findings": [], "report": ""},
         )
 
-        with patch.object(self.coordinator, "_get_pipeline") as mock_pipeline:
-            mock_instance = MagicMock()
-            # 模拟失败
-            mock_result = MagicMock()
-            mock_result.success = False
-            mock_result.error = MagicMock(
-                category=MagicMock(value="agent_error"),
-                message="Test error",
-                agent_id="reader",
-            )
-            mock_instance.execute = AsyncMock(return_value=mock_result)
-            mock_instance.get_execution_stats = lambda: {"total_steps": 1}
-            mock_pipeline.return_value = mock_instance
+        with patch("src.services.analysis.intervention.start_run", return_value=run):
+            await self.coordinator.analyze_paper_deep("test:budget:001")
 
-            result = await self.coordinator.analyze_paper_with_pipeline(paper)
+        run.decline_budget.assert_called_once()
 
-            assert result["status"] == "error"
-            assert "error" in result
-            assert result["error"]["category"] == "agent_error"
+    @pytest.mark.asyncio
+    async def test_batch_deep_read_survives_one_failure(self):
+        """一篇炸了不应带塌整批，失败的那篇记 error 继续下一篇"""
+        with patch.object(self.coordinator, "analyze_paper_deep") as mock:
+            mock.side_effect = [
+                {"run_id": "r1", "findings": [{"id": "f1"}]},
+                RuntimeError("PDF 无文本层"),
+                {"run_id": "r3", "findings": []},
+            ]
+            results = await self.coordinator.analyze_papers_deep(["p1", "p2", "p3"])
+
+        assert len(results) == 3
+        assert results[1]["error"] == "PDF 无文本层"
+        assert results[1]["paper_id"] == "p2"
+        assert not results[0].get("error")
 
 
 # =============================================================================

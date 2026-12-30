@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch } from 'vue'
+import { useToast } from '@/composables/useToast'
 import type { MemoryFact, MemoryCategory } from '@/types/assistant'
 import { useMemoryStore } from '@/stores/memory'
 
@@ -8,6 +9,7 @@ const props = defineProps<{
 }>()
 
 const store = useMemoryStore()
+const toast = useToast()
 
 const showAddForm = ref(false)
 const newContent = ref('')
@@ -90,38 +92,41 @@ const groupedFacts = computed(() => store.factsByCategory)
 
 async function handleAdd() {
   if (!newContent.value.trim()) return
-  await store.addFact({
+  const added = await store.addFact({
     content: newContent.value.trim(),
     category: newCategory.value,
     assistantId: props.assistantId,
   })
+  if (!added) return toast.error('保存记忆失败，输入内容已保留')
   newContent.value = ''
   showAddForm.value = false
 }
 
 async function handleAddExample(example: { category: string; content: string }) {
-  await store.addFact({
+  const added = await store.addFact({
     content: example.content,
     category: example.category as MemoryCategory,
     assistantId: props.assistantId,
   })
+  if (!added) toast.error('保存记忆失败')
 }
 
 async function handleDelete(fact: MemoryFact) {
-  if (confirm('Delete this memory fact?')) {
-    await store.deleteFact(fact.id)
+  if (confirm('确定删除这条记忆吗？')) {
+    if (!await store.deleteFact(fact.id)) toast.error('删除记忆失败')
   }
 }
 
 async function handleClearAll() {
-  if (confirm('Clear all memory facts? This cannot be undone.')) {
-    await store.clearFacts(props.assistantId)
+  const scope = props.assistantId ? '当前助手的专属记忆' : '全局记忆'
+  if (confirm(`确定清空${scope}吗？此操作无法撤销。`)) {
+    if (!await store.clearFacts(props.assistantId)) toast.error('清空记忆失败')
   }
 }
 
-onMounted(() => {
-  store.loadFacts(props.assistantId)
-})
+watch(() => props.assistantId, async id => {
+  if (!await store.loadFacts(id)) toast.error('加载记忆失败，请重试')
+}, { immediate: true })
 </script>
 
 <template>
@@ -131,8 +136,8 @@ onMounted(() => {
       <div class="header-info">
         <span class="material-symbols-outlined icon-glow">psychology</span>
         <div class="header-text">
-          <span class="header-title">Cross-Session Memory</span>
-          <span class="header-desc">Auto-extracted preferences and facts</span>
+          <span class="header-title">{{ assistantId ? '助手专属记忆' : '全局记忆' }}</span>
+          <span class="header-desc">{{ assistantId ? '仅当前助手使用。也会读取全局记忆。' : '仅启用记忆的助手会在对话时读取。不会清除助手专属记忆。' }}</span>
         </div>
       </div>
       <div class="header-stats">
@@ -147,11 +152,11 @@ onMounted(() => {
     <div class="actions-bar">
       <button class="btn-action" @click="showAddForm = !showAddForm">
         <span class="material-symbols-outlined">add</span>
-        Add Fact
+        添加记忆
       </button>
       <button v-if="store.factCount > 0" class="btn-action danger" @click="handleClearAll">
         <span class="material-symbols-outlined">delete_sweep</span>
-        Clear All
+        {{ assistantId ? '清空专属记忆' : '清空全局记忆' }}
       </button>
     </div>
 

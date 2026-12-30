@@ -1,6 +1,6 @@
 """Quality Gate Service - 统一质量门控服务
 
-整合 Editor Agent 和 QualityControlMixin 的功能，提供统一的质量控制接口。
+为任务执行和审核提供质量检查。
 
 质量门控点：
 - G1 数据质量：Crawler 输出后

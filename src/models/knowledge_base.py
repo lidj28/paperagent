@@ -1,8 +1,7 @@
 """知识库 Pydantic 模型"""
 
-from datetime import datetime
-from typing import Optional
-from pydantic import BaseModel, Field
+from typing import Literal, Optional
+from pydantic import BaseModel, Field, model_validator
 
 
 # ============================================================================
@@ -34,7 +33,7 @@ class CreateKnowledgeBaseRequest(BaseModel):
     query_rewrite_enabled: bool = Field(default=True, description="是否启用 LLM 查询改写")
     index_type: str = Field(default="auto", description="向量索引类型: flat | hnsw | auto")
     enable_graph_rag: bool = Field(default=False, description="是否启用 Graph RAG 知识图谱增强检索")
-    vector_backend: str = Field(default="faiss", description="向量后端: faiss | qdrant")
+    vector_backend: Literal["faiss", "qdrant"] = "faiss"
     qdrant_url: str = Field(default="", description="Qdrant 服务器地址（空表示嵌入式模式）")
     qdrant_api_key: str = Field(default="", description="Qdrant API Key")
 
@@ -63,14 +62,9 @@ class UpdateKnowledgeBaseRequest(BaseModel):
     query_rewrite_enabled: Optional[bool] = None
     index_type: Optional[str] = None
     enable_graph_rag: Optional[bool] = None
-    vector_backend: Optional[str] = None
+    vector_backend: Optional[Literal["faiss", "qdrant"]] = None
     qdrant_url: Optional[str] = None
     qdrant_api_key: Optional[str] = None
-
-
-class AddDocumentRequest(BaseModel):
-    """添加文档请求（文件上传通过 multipart/form-data）"""
-    pass  # 文件通过 UploadFile 传入
 
 
 class AddUrlRequest(BaseModel):
@@ -112,7 +106,7 @@ class KnowledgeBaseResponse(BaseModel):
     embedding_model_id: str = ""
     embedding_provider_id: str = ""
     embedding_base_url: str = ""
-    embedding_api_key: str = ""
+    embedding_api_key_configured: bool = False
     dimensions: int = 384
     chunk_size: int = 500
     chunk_overlap: int = 50
@@ -125,17 +119,27 @@ class KnowledgeBaseResponse(BaseModel):
     reranker_model_id: str = ""
     reranker_provider_id: str = ""
     reranker_base_url: str = ""
-    reranker_api_key: str = ""
+    reranker_api_key_configured: bool = False
     query_rewrite_enabled: bool = True
     index_type: str = "auto"
     enable_graph_rag: bool = False
     vector_backend: str = "faiss"  # 向量后端：faiss 或 qdrant
     qdrant_url: str = ""  # Qdrant 服务器地址（空表示嵌入式模式）
-    qdrant_api_key: str = ""  # Qdrant API Key
+    qdrant_api_key_configured: bool = False
     document_count: int = 0
     total_chunks: int = 0
     created_at: str
     updated_at: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def key_status(cls, data):
+        if isinstance(data, dict):
+            data = data.copy()
+            for key in ("embedding_api_key", "reranker_api_key", "qdrant_api_key"):
+                if key in data:
+                    data[key + "_configured"] = bool(data.pop(key))
+        return data
 
 
 class KnowledgeItemResponse(BaseModel):
@@ -175,3 +179,4 @@ class SearchResponse(BaseModel):
     query: str
     results: list[SearchResult] = []
     total: int = 0
+    retrieval: dict[str, Literal["qdrant", "faiss", "numpy", "keyword"]] = Field(default_factory=dict)

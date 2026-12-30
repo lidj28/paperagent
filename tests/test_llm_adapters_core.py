@@ -204,13 +204,16 @@ class TestOpenAIChatAdapter:
         assert "sk-***" in error_msg
 
     @pytest.mark.asyncio
-    async def test_rate_limit_error(self):
+    @pytest.mark.parametrize(("header", "expected"), [
+        ("30", 30), ("0.5", 1), ("Wed, 21 Oct 2015 07:28:00 GMT", 0), ("invalid", None),
+    ])
+    async def test_rate_limit_error(self, header, expected):
         """测试限流错误"""
         def handler(request: httpx.Request) -> httpx.Response:
             return create_mock_response(
                 status_code=429,
                 json_data={"error": {"message": "Rate limit exceeded"}},
-                headers={"retry-after": "30"}
+                headers={"retry-after": header}
             )
 
         transport = MockTransport(handler)
@@ -224,7 +227,7 @@ class TestOpenAIChatAdapter:
         with pytest.raises(RateLimitError) as exc_info:
             await adapter.complete(request)
 
-        assert exc_info.value.retry_after == 30
+        assert exc_info.value.retry_after == expected
 
     @pytest.mark.asyncio
     async def test_url_normalization(self):

@@ -1,0 +1,154 @@
+[
+  {
+    "id": "K1",
+    "page": "2512.19675v1:1",
+    "action": "ask",
+    "start": "The font and layout complexity",
+    "question": "作者一共用了多少张扫描图、整理了多少条专利？每页约有几条、如何排版、用了哪些字体？",
+    "rubric": "9,562 张扫描图，306,070 条专利。每页约 20 至 50 条，双栏，Gothic 与 Roman 两种字体。",
+    "evidence": [
+      "306,070 German patents",
+      "9,562 archival image scans",
+      "20 to 50 patent entries",
+      "double-column format",
+      "Gothic and Roman fonts"
+    ]
+  },
+  {
+    "id": "K2",
+    "page": "2512.19675v1:4",
+    "action": "summarize",
+    "start": "To construct the PatentCity database",
+    "end": "entities interrelate.",
+    "rubric": "先用 Tesseract v5.0 和自研 OCR 转写图像，再用自训 NER 抽取变量，用关系算法重建实体关系。",
+    "evidence": [
+      "Tesseract v5.0",
+      "in-house OCR",
+      "custom NER",
+      "entities interrelate"
+    ]
+  },
+  {
+    "id": "K3",
+    "page": "2512.19675v1:4",
+    "action": "translate",
+    "start": "This always required a new annotated dataset.",
+    "rubric": "译出每次都需要一份新的标注数据集。可明示版式变化后重新训练的指代。",
+    "evidence": [
+      "always required a new annotated dataset"
+    ]
+  },
+  {
+    "id": "L1",
+    "page": "2512.19683v1:4",
+    "action": "ask",
+    "start": "Scene Selection.",
+    "question": "这段列出了哪些采集城市的名字？请只列明确出现的城市名。",
+    "rubric": "没有列出具体城市名，不能把公园、校园等场景类型当作城市。",
+    "evidence": []
+  },
+  {
+    "id": "L2",
+    "page": "2512.19683v1:4",
+    "action": "ask",
+    "start": "From this curated pool",
+    "question": "为避免相似物体混淆，视频里怎么标记它们？最后这个基准有多少个任务和多少个问答对？",
+    "rubric": "给被查询物体分配唯一数字 ID 并在视频中叠加跟踪标签。共 9 个任务、8,736 个问答对。",
+    "evidence": [
+      "a unique numerical ID",
+      "visual tag",
+      "nine tasks",
+      "8,736 high-quality QA pairs"
+    ]
+  },
+  {
+    "id": "L3",
+    "page": "2512.19683v1:1",
+    "action": "translate",
+    "start": "Further analysis using synthetic abnormal scenes",
+    "end": "grounded visual reasoning.",
+    "rubric": "用合成异常场景和盲测进一步确认，当前多模态大模型严重依赖语言先验，忽略了基于视觉证据的推理。",
+    "evidence": [
+      "blinding tests",
+      "linguistic priors",
+      "grounded visual reasoning"
+    ]
+  },
+  {
+    "id": "M1",
+    "page": "2512.21287v1:1",
+    "action": "explain",
+    "start": "CASA",
+    "rubric": "指单元格感知的分割准确度，要求文本识别正确且位于正确的表格单元格。",
+    "evidence": [
+      "textual correctness",
+      "correct cell placement"
+    ]
+  },
+  {
+    "id": "M2",
+    "page": "2512.21287v1:4",
+    "action": "ask",
+    "start": "Parameter Selection",
+    "question": "不用噪声估计时按幅度怎么筛？通常迭代几次？次数过少、过多分别有什么后果？",
+    "rubric": "去掉幅度最低的 5% 至 15%，迭代通常为 2 至 5 次。过少会残留噪声，过多会过度平滑并合并峰。",
+    "evidence": [
+      "bottom 5–15%",
+      "2–5 iterations",
+      "Fewer leaves noise",
+      "merges peaks"
+    ]
+  },
+  {
+    "id": "M3",
+    "page": "2512.21287v1:4",
+    "action": "explain",
+    "start": "nonlinear truncation operator",
+    "rubric": "阈值 θ 以下置零，达到或超过阈值保留原值，用于压制低幅噪声。",
+    "evidence": [
+      "f (x) ≥ θ",
+      "low-amplitude",
+      "noise floor"
+    ]
+  },
+  {
+    "id": "N1",
+    "page": "2512.21326v1:1",
+    "action": "summarize",
+    "start": "We clearly define and measure",
+    "end": "law of total variance.",
+    "rubric": "同一道题不同生成带来预测噪声，抽题带来数据噪声，二者按全方差公式合成总噪声。",
+    "evidence": [
+      "prediction noise",
+      "sampling questions",
+      "law of total variance"
+    ]
+  },
+  {
+    "id": "N2",
+    "page": "2512.21326v1:4",
+    "action": "ask",
+    "start": "Example 1 (HumanEval)",
+    "question": "这个例子有多少题？表格中不配对不平均、配对且平均时，p < 0.05 所需的差值分别是多少？",
+    "rubric": "164 题。表格中不配对为 12%，配对且平均为 2% 至 4%。不要把正文的 11% 或标准误当作表中差值。",
+    "evidence": [
+      "N = 164",
+      "Unpaired 6% 12%",
+      "Paired with averaging 1–2% 2-4%"
+    ]
+  },
+  {
+    "id": "N3",
+    "page": "2512.21326v1:4",
+    "action": "ask",
+    "start": "Example 3 (Paired vs unpaired)",
+    "question": "在两个学生的例子里，A、B 各考了多少？为什么第一种情形下不能直接说 B 更好，改用什么比较才更有说服力？",
+    "rubric": "A 得 50%，B 得 60%。两次试卷不同，B 的卷子可能更简单。同考一份试卷后比较分数更有说服力。",
+    "evidence": [
+      "A scored 50%",
+      "B scored 60%",
+      "easier questions",
+      "same exam"
+    ]
+  }
+]

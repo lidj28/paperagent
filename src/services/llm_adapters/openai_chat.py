@@ -21,6 +21,7 @@
 
 import json
 import logging
+import ssl
 import time
 from typing import Any, AsyncIterator, Optional
 
@@ -107,10 +108,20 @@ class OpenAIChatAdapter(LLMAdapter):
             if self.api_key:
                 headers["Authorization"] = f"Bearer {self.api_key}"
 
+            url = httpx.URL(self.base_url)
+            client_options = {}
+            if url.scheme == "http" and url.host in {"localhost", "127.0.0.1", "::1"}:
+                # 本机明文 HTTP 不会握手 TLS。跳过每次流式请求都要加载的代理配置
+                # 和 CA 文件，仍要求校验证书。HTTPS 与远端地址沿用 HTTPX 默认值。
+                client_options = {
+                    "trust_env": False,
+                    "verify": ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT),
+                }
             self._http_client = httpx.AsyncClient(
                 base_url=self.base_url,
                 headers=headers,
                 timeout=self._timeout,
+                **client_options,
             )
         return self._http_client
 
@@ -354,7 +365,7 @@ class OpenAIChatAdapter(LLMAdapter):
             raise RateLimitError(
                 f"Rate limit exceeded: {error_msg}",
                 status_code=status,
-                retry_after=int(retry_after) if retry_after else None,
+                retry_after=retry_after,
                 adapter_type=self.adapter_type
             )
         elif status == 400:

@@ -11,6 +11,115 @@ def client():
     return TestClient(app)
 
 
+class TestMcpSettings:
+    def test_packaged_settings_use_writable_data_directory(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        import src.config as app_config
+        from src.services.mcp import config, permissions
+
+        install = tmp_path / "install" / "_internal"
+        home = tmp_path / "user-data"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(config, "__file__", str(install / "src/services/mcp/config.py"))
+        monkeypatch.setattr(app_config, "_settings", SimpleNamespace(data_dir=home))
+        monkeypatch.setattr(config, "_mcp_settings", None)
+        servers = MCPConfig.load()
+        servers.add_server(MCPServerConfig(name="local", command="example", enabled=False))
+        servers.save()
+        config.MCPSettings(auto_start_enabled=False).save()
+        manager = permissions.MCPPermissionManager()
+        manager.set_tool_permission("local", "read", permissions.ToolPermission.DENY)
+        assert {p.name for p in home.iterdir()} == {
+            "mcp.json", "mcp_settings.json", "mcp_permissions.json",
+        }
+        assert MCPConfig.load().get_server("local").enabled is False
+        assert config.MCPSettings.load().auto_start_enabled is False
+        assert permissions.MCPPermissionManager().get_tool_permission(
+            "local", "read"
+        ) == permissions.ToolPermission.DENY
+        assert not (install / "data").exists()
+        assert not (tmp_path / "data").exists()
+
+    @pytest.fixture
+    def isolated_settings(self, tmp_path, monkeypatch):
+        from src.services.mcp import config, permissions
+
+        path = tmp_path / "mcp_settings.json"
+        path.write_text(
+            '{"trustMode":"never","autoStartEnabled":false,"maxConcurrentCalls":4,"cacheTTL":5}',
+            encoding="utf-8",
+        )
+        settings = config.MCPSettings.load(path)
+        monkeypatch.setattr(config, "_mcp_settings", settings)
+        manager = permissions.MCPPermissionManager(tmp_path / "permissions.json")
+        monkeypatch.setattr(permissions, "_permission_manager", manager)
+        return path, manager
+
+    def test_legacy_file_loads_but_retired_keys_cannot_be_saved(self, client, isolated_settings):
+        path, _ = isolated_settings
+        original = path.read_bytes()
+        assert client.get("/api/mcp/settings").json() == {"trustMode": "never", "autoStartEnabled": False}
+        for key in ("maxConcurrentCalls", "cacheTTL", "trustedServers", "defaultTimeout"):
+            response = client.post("/api/mcp/settings", json={key: 5, "autoStartEnabled": True})
+            assert response.status_code == 422
+        assert path.read_bytes() == original
+        assert client.get("/api/mcp/settings").json()["autoStartEnabled"] is False
+
+    def test_update_and_reset_apply_to_running_manager_and_disk(self, client, isolated_settings):
+        from src.services.mcp.config import MCPSettings
+        from src.services.mcp.permissions import ToolPermission
+
+        path, manager = isolated_settings
+        assert manager.get_tool_permission("demo", "list") == ToolPermission.DENY
+        saved = client.post("/api/mcp/settings", json={"trustMode": "always"}).json()["settings"]
+        assert saved == {"trustMode": "always", "autoStartEnabled": False}
+        assert manager.get_tool_permission("demo", "list") == ToolPermission.AUTO
+        assert MCPSettings.load(path).to_dict() == saved
+        response = client.post("/api/mcp/settings/reset")
+        assert response.json()["settings"] == {"trustMode": "prompt", "autoStartEnabled": True}
+        assert manager.get_tool_permission("demo", "list") == ToolPermission.ASK_FIRST
+        assert MCPSettings.load(path).to_dict() == response.json()["settings"]
+
+    @pytest.mark.asyncio
+    async def test_auto_start_switch_controls_next_initialization(self, client, isolated_settings, tmp_path, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        path = tmp_path / "servers.json"
+        servers = MCPConfig()
+        servers.add_server(MCPServerConfig(name="selected", command="demo", auto_start=True))
+        servers.add_server(MCPServerConfig(name="manual", command="demo", auto_start=False))
+        servers.save(path)
+        for enabled in (False, True, False):
+            response = client.post("/api/mcp/settings", json={"autoStartEnabled": enabled})
+            assert response.status_code == 200
+            manager = MCPServerManager(path)
+            start = AsyncMock()
+            monkeypatch.setattr(manager, "_auto_start_servers", start)
+            await manager.initialize()
+            if enabled:
+                await manager._auto_start_task
+                start.assert_awaited_once_with(["selected"])
+            else:
+                start.assert_not_called()
+
+    def test_save_failure_keeps_live_permissions_and_settings(self, client, isolated_settings, monkeypatch):
+        from src.services.mcp.permissions import ToolPermission
+
+        def fail_write(data, file, **kwargs):
+            file.write("{")
+            raise OSError("read-only")
+
+        path, manager = isolated_settings
+        original = path.read_bytes()
+        monkeypatch.setattr("src.services.mcp.config.json.dump", fail_write)
+        response = client.post("/api/mcp/settings", json={"trustMode": "always", "autoStartEnabled": True})
+        assert response.status_code == 500
+        assert path.read_bytes() == original
+        assert manager.get_tool_permission("demo", "list") == ToolPermission.DENY
+        assert client.get("/api/mcp/settings").json() == {"trustMode": "never", "autoStartEnabled": False}
+
+
 class TestMcpManagerSerialization:
     def test_list_servers_includes_http_fields(self):
         manager = MCPServerManager()

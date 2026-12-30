@@ -20,6 +20,8 @@
 
     --c-primary: #00F2FF;
     --c-primary-dim: rgba(0, 242, 255, 0.15);
+    /* 选中/开启态的浅底（工具按钮、菜单项等） */
+    --c-primary-soft: rgba(0, 242, 255, 0.15);
     --c-primary-bright: #33f5ff;
     --c-tag-bg: rgba(0, 150, 160, 0.8);
     --c-secondary: #00FF9D;
@@ -36,10 +38,15 @@
     --border-accent: 1px solid rgba(0, 242, 255, 0.4);
 
     --grid-opacity: 1;
+
+    /* 原生控件（select 下拉列表 / 滚动条等）跟随主题，避免暗色下白底白字 */
+    color-scheme: dark;
 }
 
 /* --- LIGHT THEME --- */
 [data-theme="light"] {
+    color-scheme: light;
+
     --bg-main: #F3F4F6;
     --bg-panel: rgba(255, 255, 255, 0.85);
     --bg-panel-hover: #FFFFFF;
@@ -48,6 +55,7 @@
 
     --c-primary: #006064;
     --c-primary-dim: rgba(0, 96, 100, 0.08);
+    --c-primary-soft: rgba(0, 96, 100, 0.12);
     --c-primary-bright: #00838f;
     --c-tag-bg: #006064;
     --c-secondary: #00897B;

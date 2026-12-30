@@ -18,6 +18,10 @@ export interface AssistantSettings {
   streamOutput: boolean
   /** 思考强度: off/low/medium/high */
   reasoningEffort?: string
+  /** 是否默认启用联网搜索 */
+  webSearchEnabled?: boolean
+  /** 默认关联的知识库 ID 列表 */
+  knowledgeBaseIds?: string[]
 }
 
 export const DEFAULT_ASSISTANT_SETTINGS: AssistantSettings = {
@@ -26,6 +30,8 @@ export const DEFAULT_ASSISTANT_SETTINGS: AssistantSettings = {
   temperature: 0.7,
   streamOutput: true,
   reasoningEffort: undefined,
+  webSearchEnabled: false,
+  knowledgeBaseIds: [],
 }
 
 export interface Assistant {
@@ -33,8 +39,6 @@ export interface Assistant {
   name: string
   emoji: string
   description: string
-  /** 关联的 Skill ID（配置来源模板） */
-  skillId?: string | null
   systemPrompt: string
   modelProviderId?: string
   modelId?: string
@@ -54,7 +58,6 @@ export interface AssistantCreateRequest {
   name: string
   emoji?: string
   description?: string
-  skillId?: string | null
   systemPrompt?: string
   modelProviderId?: string
   modelId?: string
@@ -69,7 +72,6 @@ export interface AssistantUpdateRequest {
   name?: string
   emoji?: string
   description?: string
-  skillId?: string | null
   systemPrompt?: string
   modelProviderId?: string
   modelId?: string
@@ -92,6 +94,8 @@ export interface Topic {
   messageCount: number
   createdAt: string
   updatedAt?: string
+  /** 最近一条消息时间（话题排序依据） */
+  lastMessageAt?: string | null
 }
 
 export interface TopicCreateRequest {
@@ -111,6 +115,15 @@ export interface TopicMessage {
   id: string
   topicId: string
   role: 'user' | 'assistant' | 'system'
+  content: string
+  blocks: Record<string, unknown>[]
+  timestamp: string
+  /** 重新生成产生的历史版本（content/blocks 始终镜像 activeVersion 指向的版本） */
+  versions?: MessageVersion[]
+  activeVersion?: number
+}
+
+export interface MessageVersion {
   content: string
   blocks: Record<string, unknown>[]
   timestamp: string
@@ -202,11 +215,5 @@ export interface MemoryFactCreateRequest {
   assistantId?: string
   category?: MemoryCategory
   content: string
-  confidence?: number
-}
-
-export interface MemoryFactUpdateRequest {
-  category?: MemoryCategory
-  content?: string
   confidence?: number
 }

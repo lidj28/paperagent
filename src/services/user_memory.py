@@ -9,7 +9,7 @@ import logging
 from datetime import datetime
 from typing import Optional
 
-from src.models.assistant import MemoryFact, generate_memory_id
+from src.models.assistant import generate_memory_id
 from src.services.database import get_database
 
 logger = logging.getLogger(__name__)
@@ -185,6 +185,8 @@ class UserMemoryService:
     def get_memory_context(self, assistant_id: Optional[str] = None) -> str:
         """将记忆事实格式化为系统提示词注入文本"""
         facts = self.db.get_memory_facts(assistant_id)
+        if assistant_id:
+            facts.extend(self.db.get_memory_facts())
         if not facts:
             return ""
 
@@ -271,6 +273,7 @@ class UserMemoryService:
             return {"added": 0, "updated": 0, "skipped": 0}
 
         existing_facts = self.db.get_memory_facts(assistant_id)
+        owned_ids = {fact["id"] for fact in existing_facts}
 
         # 如果没有现有记忆，直接添加所有新事实
         if not existing_facts:
@@ -329,12 +332,12 @@ class UserMemoryService:
                         'confidence': 0.8,
                     })
                     stats['added'] += 1
-                elif act == 'UPDATE' and action.get('existing_id'):
-                    self.update_fact(action['existing_id'], {
-                        'content': action['content'],
-                        'category': action.get('category'),
-                    })
-                    stats['updated'] += 1
+                elif act == 'UPDATE' and action.get('existing_id') in owned_ids:
+                    changes = {'content': action['content']}
+                    if action.get('category'):
+                        changes['category'] = action['category']
+                    updated = self.update_fact(action['existing_id'], changes)
+                    stats['updated' if updated else 'skipped'] += 1
                 else:
                     stats['skipped'] += 1
 

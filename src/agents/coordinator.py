@@ -1,4 +1,4 @@
-"""Coordinator Agent - 协调者，负责任务调度和Agent管理（v2.0）
+"""Coordinator Agent - 协调者，负责任务调度和Agent管理
 
 合并了原 Director 的功能：
 - 报告审批
@@ -7,22 +7,14 @@
 - 异常处理
 - 质量抽检
 
-v2.0增强：
-- 任务复杂度分级（QUICK/STANDARD/DEEP/RESEARCH）
-- 快速路径支持
-- 自动复杂度判断
-- Pipeline集成（单向数据流）
-
-v2.1增强：
-- 批量处理器集成（BatchProcessor）
-- 并发控制和进度回调
-- 结果缓存
+论文深读不再由这里编排阶段：五 agent 管线（Reader→Analyst→Critic→
+Evaluator）已删，深读统一走 src.services.analysis 的自主 harness，
+Coordinator 只负责把它挂进任务队列（analyze_paper_deep）。
 """
 import asyncio
 import logging
 from datetime import datetime
 from typing import Any, Optional, Callable, TYPE_CHECKING
-from enum import Enum
 
 from src.agents.base import Agent, AgentConfig, AgentRole, AgentState
 from src.agents.collaboration import (
@@ -35,30 +27,19 @@ from src.agents.collaboration import (
 )
 from src.agents.coordinator_types import (
     TaskPriority,
-    TaskComplexity,
     WorkflowStep,
-    TASK_PIPELINES,
-    COMPLEXITY_THRESHOLDS,
 )
 from src.models.message import AgentMessage, MessageType, Task, TaskStatus
-from src.services.batch_processor import (
-    BatchProcessor,
-    BatchResult,
-    PaperBatchProcessor,
-    get_paper_processor,
-)
 
 if TYPE_CHECKING:
-    from src.services.pipeline import PaperAnalysisPipeline, PipelineConfig
-    from src.models.paper import Paper
-    from src.models.contracts import FinalEvaluation
+    pass
 
 logger = logging.getLogger(__name__)
 
 
 class Coordinator(Agent):
     """
-    Coordinator Agent - 系统协调中心（v2.0）
+    Coordinator Agent - 系统协调中心
 
     职责：
     1. 管理所有Agent的生命周期
@@ -71,8 +52,7 @@ class Coordinator(Agent):
     8. 报告审批（原Director功能）
     9. 任务优先级管理（原Director功能）
     10. 质量门控调度
-    11. 任务复杂度自动判断（v2.0新增）
-    12. 快速路径执行（v2.0新增）
+    11. 论文深读调度（转交 src.services.analysis 的自主 harness）
     """
 
     def __init__(self, config: Optional[AgentConfig] = None):
@@ -104,79 +84,6 @@ class Coordinator(Agent):
         # v3.0: 简化协作接口
         self._simple_collaboration: SimpleCollaboration = get_simple_collaboration()
 
-        # v2.0: Pipeline服务（延迟加载）
-        self._pipeline: Optional["PaperAnalysisPipeline"] = None
-        self._pipeline_config: Optional["PipelineConfig"] = None
-
-        # v2.0: 任务复杂度统计
-        self._complexity_stats: dict[str, int] = {
-            "quick": 0, "standard": 0, "deep": 0, "research": 0
-        }
-
-    def determine_complexity(
-        self,
-        task: Task,
-        paper_data: Optional[dict] = None
-    ) -> TaskComplexity:
-        """
-        自动判断任务复杂度 (v2.0新增)
-
-        判断依据：
-        1. 用户显式指定
-        2. 论文长度
-        3. 论文数量
-        4. 重要性评分
-        5. 用户偏好设置
-        """
-        # 1. 用户显式指定
-        explicit = task.input_data.get("complexity")
-        if explicit:
-            try:
-                return TaskComplexity(explicit)
-            except ValueError:
-                pass
-
-        # 2. 基于任务类型判断
-        task_type = task.input_data.get("type", "")
-        if task_type in ["quick_scan", "daily_digest_item"]:
-            return TaskComplexity.QUICK
-        if task_type in ["deep_analyze", "research_report"]:
-            return TaskComplexity.DEEP
-        if task_type in ["comparative_study", "literature_review"]:
-            return TaskComplexity.RESEARCH
-
-        # 3. 基于论文数据判断
-        if paper_data:
-            # 多论文 -> RESEARCH
-            papers = task.input_data.get("papers", [])
-            if len(papers) >= COMPLEXITY_THRESHOLDS["multi_paper_threshold"]:
-                return TaskComplexity.RESEARCH
-
-            # 论文长度判断
-            content_length = len(paper_data.get("abstract", ""))
-            if task.input_data.get("pdf_content"):
-                content_length += len(task.input_data.get("pdf_content", ""))
-
-            if content_length < COMPLEXITY_THRESHOLDS["paper_length_quick"]:
-                return TaskComplexity.QUICK
-            elif content_length > COMPLEXITY_THRESHOLDS["paper_length_deep"]:
-                return TaskComplexity.DEEP
-
-            # 重要性判断
-            importance = paper_data.get("importance", 0.5)
-            if importance >= COMPLEXITY_THRESHOLDS["importance_deep_threshold"]:
-                return TaskComplexity.DEEP
-
-        # 4. 默认标准模式
-        return TaskComplexity.STANDARD
-
-    def get_pipeline_for_complexity(
-        self,
-        complexity: TaskComplexity
-    ) -> list[tuple[str, str]]:
-        """获取复杂度对应的处理管道"""
-        return TASK_PIPELINES.get(complexity, TASK_PIPELINES[TaskComplexity.STANDARD])
-
     def _get_quality_gate(self):
         """获取质量门控服务（延迟加载）"""
         if self._quality_gate is None:
@@ -187,263 +94,79 @@ class Coordinator(Agent):
                 pass
         return self._quality_gate
 
-    def _get_pipeline(self) -> "PaperAnalysisPipeline":
-        """获取Pipeline服务（延迟加载）"""
-        if self._pipeline is None:
-            from src.services.pipeline import PaperAnalysisPipeline, PipelineConfig
-            config = self._pipeline_config or PipelineConfig()
-            self._pipeline = PaperAnalysisPipeline(config)
-        return self._pipeline
-
-    def _get_pipeline_for_complexity(
+    async def analyze_paper_deep(
         self,
-        complexity: TaskComplexity
-    ) -> "PaperAnalysisPipeline":
-        """获取特定复杂度的Pipeline（带缓存）
-
-        为不同复杂度使用预配置的Pipeline实例，避免重复创建。
-        使用注册的Agent实例，确保状态追踪正确。
-        """
-        # 使用复杂度作为缓存键
-        cache_key = f"_pipeline_{complexity.value}"
-
-        # 检查缓存（确保缓存的Pipeline有正确的Agent引用）
-        cached = getattr(self, cache_key, None)
-        if cached is not None:
-            # 验证缓存的Pipeline是否有正确的Agent
-            if cached._reader is not None or "reader_main" not in self._agents:
-                return cached
-            # Agent已注册但缓存的Pipeline没有，需要重建
-            logger.debug(f"Rebuilding pipeline cache for {complexity.value} with registered agents")
-
-        # 创建新实例
-        from src.services.pipeline import PaperAnalysisPipeline, PipelineConfig
-
-        if complexity == TaskComplexity.QUICK:
-            config = PipelineConfig(
-                enable_critic=False,
-                stage_timeout=60.0,
-            )
-        elif complexity == TaskComplexity.DEEP:
-            config = PipelineConfig(
-                enable_critic=True,
-                critic_threshold=1.0,  # 总是触发
-                stage_timeout=180.0,
-            )
-        else:
-            # STANDARD 和 RESEARCH 使用默认配置
-            config = self._pipeline_config or PipelineConfig()
-
-        # 从注册的Agent中获取实例（确保状态追踪正确）
-        reader = self._agents.get("reader_main")
-        analyst = self._agents.get("analyst_main")
-        critic = self._agents.get("critic_main")
-        evaluator = self._agents.get("evaluator_main")
-
-        pipeline = PaperAnalysisPipeline(
-            config=config,
-            reader=reader,
-            analyst=analyst,
-            critic=critic,
-            evaluator=evaluator,
-        )
-
-        # 缓存实例
-        setattr(self, cache_key, pipeline)
-        logger.debug(f"Created and cached pipeline for complexity: {complexity.value}")
-
-        return pipeline
-
-    def configure_pipeline(self, config: "PipelineConfig") -> None:
-        """配置Pipeline参数"""
-        self._pipeline_config = config
-        self._pipeline = None  # 重置以使用新配置
-
-    async def analyze_paper_with_pipeline(
-        self,
-        paper: "Paper",
-        pdf_content: Optional[str] = None,
-        pdf_path: Optional[str] = None,
-        user_weights: Optional[dict[str, float]] = None,
-        user_preferences: Optional[dict[str, Any]] = None,
-        complexity: Optional[TaskComplexity] = None,
+        paper_id: str,
+        profile_id: Optional[str] = None,
+        budget: Optional[int] = None,
+        on_event: Optional[Callable[[dict], None]] = None,
     ) -> dict[str, Any]:
-        """使用Pipeline分析论文（v2.0新增）
+        """深读一篇论文（走新的分析 harness）
 
-        这是推荐的论文分析入口，使用Pipeline保证单向数据流。
+        旧的五 agent 管线（Reader→Analyst→Critic→Evaluator）已删：它的结论
+        没有页码锚点，且 Analyst 之后再也碰不到原文。现在统一走
+        src.services.analysis —— 一个 agent 自列待办、按页取证、逐条提交
+        带 [p.N] 锚点的结论，最后写报告。
+
+        这里复用 intervention.start_run 而不是直接调 harness.run，是为了让
+        命令行跑出来的运行和网页端**落进同一批表**（analysis_runs /
+        _events / _todos / _findings），页面上能直接翻到它。
+
+        非交互场景下没人回答「要不要加轮次」，所以撞到预算上限时自动选择
+        「用现有结论收尾」而不是干等 —— 报告照出，只是查得浅一些。
 
         Args:
-            paper: 待分析论文
-            pdf_content: 已提取的PDF文本内容（可选）
-            pdf_path: PDF文件路径（可选，优先于pdf_content）
-            user_weights: 用户自定义评分权重
-            user_preferences: 用户偏好设置
-            complexity: 任务复杂度（可选，不指定则自动判断）
+            paper_id: 论文 ID
+            profile_id: Agent Profile；只提供默认值，budget 参数优先
+            budget: 轮次软上限
+            on_event: 事件回调，用于命令行打印进度
 
         Returns:
-            分析结果，包含FinalEvaluation或错误信息
+            运行结束时的 status()，含 todos / findings / report
         """
-        from src.services.error_handling import Result
+        from src.services.analysis.harness import AnalysisConfig
+        from src.services.analysis.intervention import start_run
 
-        # 自动判断复杂度
-        if complexity is None:
-            dummy_task = Task(
-                name="analyze_paper",
-                description="Paper analysis",
-                assigned_to=self.id,
-                assigned_by=self.id,
-                input_data={
-                    "paper_id": paper.id,
-                    "pdf_content": pdf_content,
-                    "pdf_path": pdf_path,
-                }
-            )
-            paper_data = {
-                "abstract": paper.abstract or "",
-                "importance": getattr(paper, "importance", 0.5),
-            }
-            complexity = self.determine_complexity(dummy_task, paper_data)
+        fields: dict[str, Any] = {}
+        if profile_id:
+            from src.services.agent_profile import get_agent_profile_service
+            fields = get_agent_profile_service().resolve_analysis_defaults(profile_id)
+            fields["profile_id"] = profile_id
+        if budget is not None:
+            fields["budget"] = budget
 
-        # 更新复杂度统计
-        self._complexity_stats[complexity.value] += 1
-        logger.info(f"分析论文 {paper.id}，复杂度: {complexity.value}，PDF: {bool(pdf_path)}")
+        config = AnalysisConfig(paper_id=paper_id, **fields)
+        run = start_run(config)
+        logger.info(f"深读启动 paper={paper_id} run={run.run_id} budget={config.budget}")
 
-        # 获取对应复杂度的Pipeline（使用缓存）
-        pipeline = self._get_pipeline_for_complexity(complexity)
+        async for _index, event in run.follow(0):
+            if on_event:
+                on_event(event)
+            if event.get("type") == "budget_exhausted":
+                run.decline_budget()
 
-        # 执行Pipeline
-        result: Result = await pipeline.execute(
-            paper=paper,
-            pdf_content=pdf_content,
-            pdf_path=pdf_path,
-            user_weights=user_weights,
-            user_preferences=user_preferences,
-        )
+        return run.status()
 
-        if result.success:
-            evaluation = result.value
-
-            # 获取中间结果用于前端显示
-            intermediate_data = {}
-
-            # 从 Pipeline 上下文获取中间结果（如果可用）
-            if hasattr(pipeline, '_last_context') and pipeline._last_context:
-                ctx = pipeline._last_context
-
-                # ReadingNote 数据
-                if ctx.reading_note:
-                    rn = ctx.reading_note
-                    # 从 main_contributions 提取摘要
-                    contributions_text = ""
-                    if hasattr(rn, 'main_contributions') and rn.main_contributions:
-                        contributions_text = "; ".join([
-                            c.claim if hasattr(c, 'claim') else str(c)
-                            for c in rn.main_contributions[:3]
-                        ])
-
-                    # 从 methodology 提取方法论摘要
-                    methodology_summary = ""
-                    if hasattr(rn, 'methodology') and rn.methodology:
-                        m = rn.methodology
-                        methodology_summary = getattr(m, 'approach', '') or getattr(m, 'description', '') or ''
-
-                    intermediate_data["reader_output"] = {
-                        "summary": rn.problem_statement if hasattr(rn, 'problem_statement') else '',
-                        "paper_type": rn.paper_type.value if hasattr(rn.paper_type, 'value') else str(rn.paper_type),
-                        "problem_statement": getattr(rn, 'problem_statement', ''),
-                        "main_contributions": contributions_text,
-                        "methodology_summary": methodology_summary,
-                        "key_references": getattr(rn, 'key_references', []) or [],
-                        "code_available": getattr(rn, 'code_available', False),
-                        "code_url": getattr(rn, 'code_url', ''),
-                    }
-
-                # TechnicalAnalysis 数据
-                if ctx.technical_analysis:
-                    ta = ctx.technical_analysis
-                    intermediate_data["analyst_output"] = {
-                        "summary": ta.technical_depth[:500] if ta.technical_depth else '',
-                        "technical_depth": ta.technical_depth if ta.technical_depth else '',
-                        "key_insights": ta.key_insights or [],
-                        "potential_issues": ta.potential_issues or [],
-                        "innovation": ta.innovation.model_dump() if hasattr(ta.innovation, 'model_dump') else {},
-                        "rigor": ta.rigor.model_dump() if hasattr(ta.rigor, 'model_dump') else {},
-                        "scores": {k: v.model_dump() for k, v in ta.scores.items()} if ta.scores else {},
-                        "analysis_confidence": ta.analysis_confidence,
-                        "compared_to": ta.compared_to if hasattr(ta, 'compared_to') else [],
-                    }
-
-                # CriticReport 数据
-                if ctx.critic_report:
-                    cr = ctx.critic_report
-                    intermediate_data["critic_output"] = {
-                        "summary": getattr(cr, 'summary', '') or '',
-                        "issues": [i.model_dump() for i in getattr(cr, 'issues', [])] if hasattr(cr, 'issues') else [],
-                        "score_adjustments": getattr(cr, 'score_adjustments', {}) or {},
-                    }
-
-            return {
-                "status": "success",
-                "paper_id": paper.id,
-                "complexity": complexity.value,
-                "evaluation": evaluation.model_dump() if hasattr(evaluation, "model_dump") else evaluation,
-                "final_score": evaluation.final_score,
-                "recommendation": evaluation.recommendation.value,
-                "execution_stats": pipeline.get_execution_stats(),
-                # 添加中间结果
-                **intermediate_data,
-            }
-        else:
-            error = result.error
-            return {
-                "status": "error",
-                "paper_id": paper.id,
-                "complexity": complexity.value,
-                "error": {
-                    "category": error.category.value if error else "unknown",
-                    "message": error.message if error else "Unknown error",
-                    "agent_id": error.agent_id if error else "",
-                },
-                "execution_stats": pipeline.get_execution_stats(),
-            }
-
-    async def analyze_papers_batch_with_pipeline(
+    async def analyze_papers_deep(
         self,
-        papers: list["Paper"],
-        pdf_contents: Optional[dict[str, str]] = None,
-        user_weights: Optional[dict[str, float]] = None,
-        user_preferences: Optional[dict[str, Any]] = None,
+        paper_ids: list[str],
+        profile_id: Optional[str] = None,
+        budget: Optional[int] = None,
     ) -> list[dict[str, Any]]:
-        """批量使用Pipeline分析论文
+        """逐篇深读
 
-        Args:
-            papers: 论文列表
-            pdf_contents: 论文ID到PDF内容的映射
-            user_weights: 用户自定义评分权重
-            user_preferences: 用户偏好设置
-
-        Returns:
-            分析结果列表
+        故意串行：一篇深读就是二三十次工具调用，几篇并行会同时打满模型的
+        并发额度，还会让审批弹窗互相盖住。批量的正确入口是快筛
+        （src.services.analysis.triage），深读按需一篇一篇来。
         """
-        pipeline = self._get_pipeline()
-        pdf_contents = pdf_contents or {}
-
-        results = await pipeline.execute_batch(
-            papers=papers,
-            pdf_contents=pdf_contents,
-            user_weights=user_weights,
-            user_preferences=user_preferences,
-        )
-
-        return [
-            {
-                "status": "success" if r.success else "error",
-                "paper_id": papers[i].id,
-                "evaluation": r.value.model_dump() if r.success and hasattr(r.value, "model_dump") else None,
-                "error": r.error.to_dict() if r.error else None,
-            }
-            for i, r in enumerate(results)
-        ]
+        results = []
+        for paper_id in paper_ids:
+            try:
+                results.append(await self.analyze_paper_deep(paper_id, profile_id, budget))
+            except Exception as e:
+                logger.error(f"深读失败 paper={paper_id}: {e}", exc_info=True)
+                results.append({"paper_id": paper_id, "done": True, "error": str(e)})
+        return results
 
     @property
     def system_prompt(self) -> str:
@@ -469,41 +192,28 @@ class Coordinator(Agent):
 """
 
     def _define_workflows(self) -> dict[str, list[WorkflowStep]]:
-        """定义标准工作流（v2.0 - 使用质量门控替代 Director/Editor）"""
+        """定义标准工作流
+
+        原来这里还有 paper_analysis / deep_analysis 两条，按
+        Reader→Analyst→Critic→Evaluator 编排。那四个 agent 已删，单篇深读
+        改由 analyze_paper_deep 交给 src.services.analysis 的自主 harness，
+        不再是「几个 agent 依次传结构体」这种形态，所以两条工作流一并去掉。
+        """
         return {
-            # 论文分析工作流
-            "paper_analysis": [
-                WorkflowStep("read", AgentRole.READER, "read_paper"),
-                WorkflowStep("analyze", AgentRole.ANALYST, "analyze_technical", ["read"]),
-                WorkflowStep("critique", AgentRole.CRITIC, "review_analysis", ["analyze"]),
-                WorkflowStep("evaluate", AgentRole.EVALUATOR, "score_paper", ["analyze"]),
-            ],
-
-            # 深度分析工作流（带讨论模式）
-            "deep_analysis": [
-                WorkflowStep("read", AgentRole.READER, "deep_read"),
-                WorkflowStep("analyze", AgentRole.ANALYST, "technical_analysis", ["read"]),
-                WorkflowStep("critique", AgentRole.CRITIC, "critical_review", ["analyze"]),
-                WorkflowStep("discuss", AgentRole.COORDINATOR, "discussion_mode", ["analyze", "critique"]),
-                WorkflowStep("synthesize", AgentRole.SYNTHESIZER, "synthesize", ["discuss"]),
-                WorkflowStep("evaluate", AgentRole.EVALUATOR, "final_evaluation", ["synthesize"]),
-            ],
-
-            # 报告生成工作流（v2.0 - 移除 EDITOR/DIRECTOR，使用质量门控）
+            # 报告生成工作流（移除 EDITOR/DIRECTOR，使用质量门控）
             "report_generation": [
                 WorkflowStep("write", AgentRole.WRITER, "generate_report"),
                 WorkflowStep("quality_check", AgentRole.COORDINATOR, "report_quality_gate", ["write"]),
                 WorkflowStep("publish", AgentRole.PUBLISHER, "publish_report", ["quality_check"]),
             ],
 
-            # 每日摘要工作流（v2.0 简化版）
+            # 每日摘要工作流
+            # 「筛选 / 批量分析 / 排名 / 趋势」四步原本挂在 Reader/Analyst/
+            # Evaluator/Synthesizer 上。筛选现在是 analysis.triage 的活（一次
+            # 便宜调用定值不值得深读），排名直接用它的结论，不需要再排一次 agent。
             "daily_digest": [
                 WorkflowStep("crawl", AgentRole.COLLECTOR, "crawl_all_sources", parallel=True),
-                WorkflowStep("filter", AgentRole.READER, "quick_filter", ["crawl"]),
-                WorkflowStep("analyze_batch", AgentRole.ANALYST, "batch_analyze", ["filter"], parallel=True),
-                WorkflowStep("rank", AgentRole.EVALUATOR, "rank_papers", ["analyze_batch"]),
-                WorkflowStep("trend", AgentRole.SYNTHESIZER, "identify_trends", ["analyze_batch"]),
-                WorkflowStep("write_digest", AgentRole.WRITER, "write_daily_digest", ["rank", "trend"]),
+                WorkflowStep("write_digest", AgentRole.WRITER, "write_daily_digest", ["crawl"]),
                 WorkflowStep("quality_check", AgentRole.COORDINATOR, "report_quality_gate", ["write_digest"]),
                 WorkflowStep("publish_digest", AgentRole.PUBLISHER, "publish_daily", ["quality_check"]),
             ],
@@ -604,16 +314,18 @@ class Coordinator(Agent):
 
         handlers = {
             "daily_crawl": self._run_daily_crawl,
-            "analyze_paper": self._run_paper_analysis,
-            "deep_analyze_paper": self._run_deep_analysis,
+            # analyze_paper / deep_analyze_paper 是旧管线时代的任务名，
+            # 保留是为了老的调度任务参数还能被认出来，落点已换成新 harness
+            "analyze_paper": self._run_deep_read,
+            "deep_analyze_paper": self._run_deep_read,
+            "deep_read": self._run_deep_read,
+            "deep_read_batch": self._run_deep_read_batch,
             "generate_report": self._run_report_generation,
             "daily_digest": self._run_daily_digest,
             "start_discussion": self._start_discussion,
             "start_review": self._start_review,
             "start_voting": self._start_voting,
             "run_workflow": self._run_workflow,
-            "pipeline_analyze": self._run_pipeline_analysis,
-            "pipeline_analyze_batch": self._run_pipeline_batch_analysis,
         }
 
         handler = handlers.get(task_type)
@@ -622,62 +334,43 @@ class Coordinator(Agent):
 
         return {"status": "unknown_task_type", "type": task_type}
 
-    async def _run_pipeline_analysis(self, task: Task) -> dict[str, Any]:
-        """通过Pipeline执行论文分析"""
-        from src.models.paper import Paper
+    async def _run_deep_read(self, task: Task) -> dict[str, Any]:
+        """任务队列入口：深读一篇（走新的分析 harness）"""
+        paper_id = task.input_data.get("paper_id") or (
+            task.input_data.get("paper") or {}
+        ).get("id")
+        if not paper_id:
+            return {"status": "error", "error": "缺少 paper_id"}
 
-        paper_data = task.input_data.get("paper", {})
-        pdf_content = task.input_data.get("pdf_content")
-        user_weights = task.input_data.get("user_weights")
-        user_preferences = task.input_data.get("user_preferences")
-        complexity_str = task.input_data.get("complexity")
-
-        # 构建Paper对象
-        paper = Paper(**paper_data) if isinstance(paper_data, dict) else paper_data
-
-        # 解析复杂度
-        complexity = None
-        if complexity_str:
-            try:
-                complexity = TaskComplexity(complexity_str)
-            except ValueError:
-                pass
-
-        return await self.analyze_paper_with_pipeline(
-            paper=paper,
-            pdf_content=pdf_content,
-            user_weights=user_weights,
-            user_preferences=user_preferences,
-            complexity=complexity,
+        status = await self.analyze_paper_deep(
+            paper_id,
+            profile_id=task.input_data.get("profile_id"),
+            budget=task.input_data.get("budget"),
         )
+        return {
+            "status": "error" if status.get("error") else "success",
+            "paper_id": paper_id,
+            **status,
+        }
 
-    async def _run_pipeline_batch_analysis(self, task: Task) -> dict[str, Any]:
-        """通过Pipeline批量执行论文分析"""
-        from src.models.paper import Paper
-
-        papers_data = task.input_data.get("papers", [])
-        pdf_contents = task.input_data.get("pdf_contents", {})
-        user_weights = task.input_data.get("user_weights")
-        user_preferences = task.input_data.get("user_preferences")
-
-        # 构建Paper对象列表
-        papers = [
-            Paper(**p) if isinstance(p, dict) else p
-            for p in papers_data
+    async def _run_deep_read_batch(self, task: Task) -> dict[str, Any]:
+        """任务队列入口：逐篇深读一批"""
+        paper_ids = task.input_data.get("paper_ids") or [
+            p.get("id") for p in task.input_data.get("papers", []) if p.get("id")
         ]
+        if not paper_ids:
+            return {"status": "error", "error": "缺少 paper_ids"}
 
-        results = await self.analyze_papers_batch_with_pipeline(
-            papers=papers,
-            pdf_contents=pdf_contents,
-            user_weights=user_weights,
-            user_preferences=user_preferences,
+        results = await self.analyze_papers_deep(
+            paper_ids,
+            profile_id=task.input_data.get("profile_id"),
+            budget=task.input_data.get("budget"),
         )
-
         return {
             "status": "success",
-            "total": len(papers),
-            "successful": sum(1 for r in results if r.get("status") == "success"),
-            "failed": sum(1 for r in results if r.get("status") == "error"),
+            "total": len(results),
+            "successful": sum(1 for r in results if not r.get("error")),
+            "failed": sum(1 for r in results if r.get("error")),
             "results": results,
         }
 
@@ -703,29 +396,6 @@ class Coordinator(Agent):
         await asyncio.gather(*crawl_tasks, return_exceptions=True)
 
         return results
-
-    async def _run_paper_analysis(self, task: Task) -> dict[str, Any]:
-        """Orchestrate paper analysis workflow with quality checks"""
-        paper_id = task.input_data.get("paper_id")
-        depth = task.input_data.get("depth", "standard")
-
-        workflow = self._workflows.get("paper_analysis", [])
-        return await self._execute_workflow(workflow, {
-            "paper_id": paper_id,
-            "depth": depth,
-        })
-
-    async def _run_deep_analysis(self, task: Task) -> dict[str, Any]:
-        """执行深度分析（带讨论模式）"""
-        paper_id = task.input_data.get("paper_id")
-        paper = task.input_data.get("paper", {})
-
-        workflow = self._workflows.get("deep_analysis", [])
-        return await self._execute_workflow(workflow, {
-            "paper_id": paper_id,
-            "paper": paper,
-            "enable_discussion": True,
-        })
 
     async def _run_report_generation(self, task: Task) -> dict[str, Any]:
         """Orchestrate report generation with editor review"""
@@ -1184,10 +854,6 @@ class Coordinator(Agent):
         """获取所有可用工作流名称"""
         return list(self._workflows.keys())
 
-    def get_task_result(self, task_id: str) -> Optional[dict]:
-        """获取任务结果"""
-        return self._task_results.get(task_id)
-
     # ==================== 原 Director 功能迁移 ====================
 
     async def approve_report(
@@ -1457,143 +1123,6 @@ class Coordinator(Agent):
         })
 
         return {"status": "approved" if approved else "rejected", "decision": decision}
-
-    # ==================== 批量处理器集成 (v2.1) ====================
-
-    async def analyze_papers_with_batch_processor(
-        self,
-        papers: list["Paper"],
-        pdf_contents: Optional[dict[str, str]] = None,
-        user_weights: Optional[dict[str, float]] = None,
-        user_preferences: Optional[dict[str, Any]] = None,
-        progress_callback: Optional[Callable[[int, int, str], None]] = None,
-        max_concurrency: int = 5,
-    ) -> BatchResult:
-        """使用批量处理器分析论文（v2.1新增）
-
-        相比 analyze_papers_batch_with_pipeline，提供：
-        - 并发控制（Semaphore）
-        - 进度回调
-        - 结果缓存
-        - 重试和错误处理
-
-        Args:
-            papers: 论文列表
-            pdf_contents: 论文ID到PDF内容的映射
-            user_weights: 用户自定义评分权重
-            user_preferences: 用户偏好设置
-            progress_callback: 进度回调函数 (completed, total, current_paper_id)
-            max_concurrency: 最大并发数
-
-        Returns:
-            BatchResult 包含处理统计和结果
-        """
-        from src.models.paper import Paper as PaperModel
-
-        pdf_contents = pdf_contents or {}
-
-        # 创建批量处理器
-        processor: BatchProcessor[PaperModel, dict] = BatchProcessor(
-            max_concurrency=max_concurrency,
-            batch_size=10,
-            max_retries=2,
-            retry_delay=2.0,
-            timeout=180.0,  # 3分钟超时
-        )
-
-        if progress_callback:
-            processor.set_progress_callback(progress_callback)
-
-        # 定义单篇论文处理函数
-        async def process_single_paper(paper: PaperModel) -> dict:
-            """处理单篇论文"""
-            pdf_content = pdf_contents.get(paper.id)
-
-            result = await self.analyze_paper_with_pipeline(
-                paper=paper,
-                pdf_content=pdf_content,
-                user_weights=user_weights,
-                user_preferences=user_preferences,
-            )
-            return result
-
-        # 执行批量处理
-        logger.info(f"开始批量处理 {len(papers)} 篇论文，最大并发: {max_concurrency}")
-        batch_result = await processor.process(
-            items=papers,
-            processor=process_single_paper,
-            item_id_fn=lambda p: p.id,
-            use_cache=True,
-        )
-
-        logger.info(
-            f"批量处理完成: 成功 {batch_result.successful}/{batch_result.total}, "
-            f"失败 {batch_result.failed}, 耗时 {batch_result.duration:.2f}s, "
-            f"速度 {batch_result.tasks_per_second:.2f}/s"
-        )
-
-        return batch_result
-
-    async def daily_analyze_with_batch_processor(
-        self,
-        papers: list["Paper"],
-        progress_callback: Optional[Callable[[int, int, str], None]] = None,
-    ) -> dict[str, Any]:
-        """每日论文分析（使用批量处理器）
-
-        优化目标：50篇论文 < 5分钟
-
-        Args:
-            papers: 当日论文列表
-            progress_callback: 进度回调
-
-        Returns:
-            分析结果摘要
-        """
-        import time
-        start_time = time.time()
-
-        # 使用批量处理器
-        batch_result = await self.analyze_papers_with_batch_processor(
-            papers=papers,
-            progress_callback=progress_callback,
-            max_concurrency=5,  # 控制并发避免API限流
-        )
-
-        # 按评分排序结果
-        successful_results = [r for r in batch_result.results if r.get("status") == "success"]
-        sorted_results = sorted(
-            successful_results,
-            key=lambda r: r.get("final_score", 0),
-            reverse=True,
-        )
-
-        # 生成摘要
-        total_time = time.time() - start_time
-        return {
-            "status": "success",
-            "summary": {
-                "total_papers": len(papers),
-                "successful": batch_result.successful,
-                "failed": batch_result.failed,
-                "duration_seconds": total_time,
-                "papers_per_second": len(papers) / total_time if total_time > 0 else 0,
-            },
-            "top_papers": sorted_results[:10],  # 前10篇高分论文
-            "errors": batch_result.errors,
-            "performance_stats": {
-                "target_met": total_time < 300,  # 5分钟目标
-                "efficiency": batch_result.tasks_per_second,
-            },
-        }
-
-    def get_batch_processor_stats(self) -> dict:
-        """获取批量处理器统计信息"""
-        paper_processor = get_paper_processor()
-        return {
-            "cache_stats": paper_processor.processor.get_cache_stats(),
-            "complexity_stats": self._complexity_stats,
-        }
 
     # ==================== 简化协作接口 (v3.0) ====================
 

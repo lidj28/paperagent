@@ -9,13 +9,12 @@ const pdfLayout = useLayoutStore()
 
 const navItems = computed(() => [
   { name: '论文分析', icon: 'science', route: '/papers' },
-  { name: 'PDF Reader', icon: 'picture_as_pdf', route: pdfLayout.lastSessionId ? `/pdf-reader/${pdfLayout.lastSessionId}` : '/pdf-reader' },
-  { name: 'Assistants', icon: 'assistant', route: '/assistants', tooltip: 'Assistants — 带记忆的持久对话角色' },
-  { name: 'Agents', icon: 'smart_toy', route: '/agents' },
+  { name: 'PDF 阅读', icon: 'picture_as_pdf', route: pdfLayout.lastSessionId ? `/pdf-reader/${pdfLayout.lastSessionId}` : '/pdf-reader' },
+  { name: '助手', icon: 'assistant', route: '/assistants', tooltip: '助手 — 带记忆的持久对话角色' },
   { name: 'MCP', icon: 'extension', route: '/mcp' },
-  { name: 'Skills', icon: 'psychology', route: '/skills', tooltip: 'Skills — 可分享的行为配置模板' },
-  { name: 'Knowledge', icon: 'menu_book', route: '/knowledge' },
-  { name: 'Settings', icon: 'settings', route: '/settings' },
+  { name: '技能', icon: 'psychology', route: '/skills', tooltip: '技能 — 可分享的行为配置模板' },
+  { name: '知识库', icon: 'menu_book', route: '/knowledge' },
+  { name: '设置', icon: 'settings', route: '/settings' },
 ])
 
 function isActive(path: string): boolean {

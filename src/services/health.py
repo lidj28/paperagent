@@ -75,6 +75,10 @@ class HealthChecker:
         # 注册默认检查
         self._register_default_checks()
 
+    @property
+    def uptime_seconds(self) -> float:
+        return time.time() - self._start_time
+
     def _register_default_checks(self) -> None:
         """注册默认健康检查"""
         self.register("llm", self._check_llm)
@@ -142,7 +146,7 @@ class HealthChecker:
             status=overall_status,
             components=list(components),
             timestamp=datetime.now(),
-            uptime_seconds=time.time() - self._start_time,
+            uptime_seconds=self.uptime_seconds,
         )
 
     def get_last_result(self, name: str) -> Optional[ComponentHealth]:

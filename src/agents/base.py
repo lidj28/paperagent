@@ -20,7 +20,7 @@ from src.models.message import AgentMessage, MessageType, Task, TaskStatus
 if TYPE_CHECKING:
     from src.services.memory_v2 import MemorySystem, MemorySystemV2
     from src.services.rag import HybridRetriever
-    from src.services.error_handling import ErrorHandler, Result
+    from src.services.error_handling import ErrorCategory, ErrorHandler
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,6 @@ class AgentRole(str, Enum):
     # Insight layer
     TREND_WATCHER = "trend_watcher"
     EVALUATOR = "evaluator"        # 质量检验
-    SYNTHESIZER = "synthesizer"
     RECOMMENDER = "recommender"    # 推荐生成
 
     # Output layer
@@ -147,9 +146,6 @@ class Agent(ABC):
         self.last_active_at = datetime.now()
         self.tasks_completed = 0  # 已完成任务计数
 
-        # 上一次 call_with_tools 的 tool call 历史（供 Pipeline 读取后持久化）
-        self._last_tool_calls: list[dict] = []
-
         # 高级记忆系统（支持v1和v2）
         self._memory_system: Optional["MemorySystem"] = None
         self._memory_system_v2: Optional["MemorySystemV2"] = None
@@ -226,124 +222,6 @@ class Agent(ABC):
         """获取RAG检索服务"""
         return self._rag_service
 
-    def get_available_tools(self) -> list[dict]:
-        """获取该Agent可用的工具（Claude API格式）
-
-        子类可以覆盖此方法来自定义可用工具。
-        """
-        try:
-            from src.services.tools import get_tool_executor
-            executor = get_tool_executor()
-            return executor.get_claude_tools_schema(self.role.value)
-        except Exception:
-            return []
-
-    async def call_with_tools(
-        self,
-        prompt: str,
-        system_prompt: Optional[str] = None,
-        max_tool_rounds: int = 3,
-    ) -> tuple[str, list[dict]]:
-        """使用工具增强的LLM调用
-
-        Args:
-            prompt: 用户提示
-            system_prompt: 系统提示（默认使用self.system_prompt）
-            max_tool_rounds: 最大工具调用轮数
-
-        Returns:
-            (response_text, tool_calls_history)
-        """
-        from src.services.llm import get_llm_service
-
-        llm = get_llm_service()
-        tools = self.get_available_tools()
-
-        # 从 config 中取 per-stage 的 provider/model
-        provider_id = self.config.provider_id if self.config else None
-        model_id = self.config.model_id if self.config else None
-        max_tokens = self.config.llm_max_tokens if self.config else None
-        temperature = self.config.llm_temperature if self.config else None
-
-        if not tools:
-            # 没有可用工具，直接调用
-            response = await llm.generate(
-                prompt=prompt,
-                system_prompt=system_prompt or self.system_prompt,
-                provider_id=provider_id,
-                model_id=model_id,
-                max_tokens=max_tokens,
-                temperature=temperature,
-            )
-            return response, []
-
-        result, tool_calls = await llm.generate_with_tools(
-            prompt=prompt,
-            tools=tools,
-            system_prompt=system_prompt or self.system_prompt,
-            max_tool_rounds=max_tool_rounds,
-            provider_id=provider_id,
-            model_id=model_id,
-            max_tokens=max_tokens,
-        )
-        # 记录 tool calls 供 Pipeline 读取
-        self._last_tool_calls.extend(tool_calls)
-        return result, tool_calls
-
-    async def call_with_tools_pdf(
-        self,
-        prompt: str,
-        pdf_path: str,
-        system_prompt: Optional[str] = None,
-        max_tool_rounds: int = 2,
-    ) -> tuple[str, list[dict]]:
-        """PDF分析 + 工具调用
-
-        如果有可用工具，使用 generate_with_tools（支持 pdf_path 参数）；
-        否则回退到纯 analyze_pdf。
-
-        Args:
-            prompt: 分析提示
-            pdf_path: PDF 文件路径
-            system_prompt: 系统提示
-            max_tool_rounds: 最大工具调用轮数
-
-        Returns:
-            (response_text, tool_calls_history)
-        """
-        from pathlib import Path
-        from src.services.llm import get_llm_service
-
-        llm = get_llm_service()
-        tools = self.get_available_tools()
-
-        provider_id = self.config.provider_id if self.config else None
-        model_id = self.config.model_id if self.config else None
-        max_tokens = self.config.llm_max_tokens if self.config else None
-
-        if not tools:
-            # 没有可用工具，用纯 PDF 分析
-            response = await llm.analyze_pdf(
-                pdf_path=Path(pdf_path),
-                prompt=prompt,
-                system_prompt=system_prompt or self.system_prompt,
-                provider_id=provider_id,
-                model_id=model_id,
-            )
-            return response, []
-
-        # 有工具：使用 generate_with_tools + pdf_path
-        return await llm.generate_with_tools(
-            prompt=prompt,
-            tools=tools,
-            system_prompt=system_prompt or self.system_prompt,
-            max_tool_rounds=max_tool_rounds,
-            provider_id=provider_id,
-            model_id=model_id,
-            max_tokens=max_tokens,
-            pdf_path=pdf_path,
-        )
-
     @property
     def system_prompt(self) -> str:
         """Override this to provide agent-specific system prompt"""
@@ -416,7 +294,6 @@ class Agent(ABC):
             self._memory_system.set_working_context("current_task", task.name)
             self._memory_system.set_working_context("task_input", task.input_data)
 
-        success = False
         quality_score = 0.0
         result: dict[str, Any] = {}
 
@@ -433,7 +310,6 @@ class Agent(ABC):
 
             task.status = TaskStatus.COMPLETED
             task.output_data = result
-            success = True
             quality_score = result.get("quality_score", result.get("confidence", 0.8))
 
             # 记录成功经验（v2支持质量评分）
@@ -770,73 +646,3 @@ class Agent(ABC):
         elif self._memory_system:
             return self._memory_system.get_expertise_level(area)
         return 0.5  # 默认中等水平
-
-    def learn_from_feedback(
-        self,
-        pattern_name: str,
-        description: str,
-        trigger_conditions: list[str],
-        recommended_actions: list[str],
-    ) -> Optional[str]:
-        """从反馈中学习新模式"""
-        if self._memory_system:
-            return self._memory_system.learn_pattern(
-                name=pattern_name,
-                description=description,
-                trigger_conditions=trigger_conditions,
-                recommended_actions=recommended_actions,
-                learned_from=[self.current_task.id if self.current_task else "direct"],
-            )
-        return None
-
-
-class QualityControlMixin:
-    """Mixin for agents that perform quality control"""
-
-    async def validate_result(
-        self,
-        result: dict[str, Any],
-        min_confidence: float = 0.7
-    ) -> tuple[bool, str]:
-        """Validate a result meets quality standards"""
-        confidence = result.get("confidence", 0.0)
-
-        if confidence < min_confidence:
-            return False, f"Confidence {confidence} below threshold {min_confidence}"
-
-        # Check completeness
-        required_fields = result.get("_required_fields", [])
-        for field in required_fields:
-            if field not in result or not result[field]:
-                return False, f"Missing required field: {field}"
-
-        return True, "Validation passed"
-
-    async def request_review(
-        self,
-        result: dict[str, Any],
-        reviewer_role: AgentRole
-    ) -> AgentMessage:
-        """Request review from a quality control agent"""
-        return await self.send_message(
-            to_agent=reviewer_role.value,
-            message_type=MessageType.REVIEW_REQUEST,
-            content={"result": result},
-            requires_review=True,
-        )
-
-    def mark_as_reviewed(
-        self,
-        result: dict[str, Any],
-        reviewer_id: str,
-        approved: bool,
-        notes: str = ""
-    ) -> dict[str, Any]:
-        """Mark a result as reviewed"""
-        result["_review"] = {
-            "reviewed_by": reviewer_id,
-            "reviewed_at": datetime.now().isoformat(),
-            "approved": approved,
-            "notes": notes,
-        }
-        return result

@@ -9,7 +9,8 @@ import WebSearchButton from './tools/WebSearchButton.vue'
 import KnowledgeButton from './tools/KnowledgeButton.vue'
 import ThinkingButton from './tools/ThinkingButton.vue'
 import McpToolsButton, { type McpMode } from './tools/McpToolsButton.vue'
-import type { ReasoningEffort } from '@/services/ai'
+import SkillsButton, { type SkillsMode } from './tools/SkillsButton.vue'
+import type { ReasoningEffort } from '@/types/llm'
 
 defineProps<{
   webSearchEnabled?: boolean
@@ -18,6 +19,8 @@ defineProps<{
   selectedKnowledgeBases?: string[]
   mcpMode?: McpMode
   selectedMcpServers?: string[]
+  skillsMode?: SkillsMode
+  selectedSkills?: string[]
   disabled?: boolean
 }>()
 
@@ -28,6 +31,8 @@ const emit = defineEmits<{
   'update:selectedKnowledgeBases': [value: string[]]
   'update:mcpMode': [value: McpMode]
   'update:selectedMcpServers': [value: string[]]
+  'update:skillsMode': [value: SkillsMode]
+  'update:selectedSkills': [value: string[]]
 }>()
 
 // Active menu management - only one menu open at a time
@@ -46,6 +51,7 @@ const showWebSearch = computed(() => true)
 const showKnowledge = computed(() => true)
 const showThinking = computed(() => true)
 const showMcp = computed(() => true)
+const showSkills = computed(() => true)
 </script>
 
 <template>
@@ -84,6 +90,16 @@ const showMcp = computed(() => true)
       :disabled="disabled"
       @update:mode="emit('update:mcpMode', $event)"
       @update:selected-servers="emit('update:selectedMcpServers', $event)"
+    />
+
+    <!-- Skills (.claude/skills/) Scope -->
+    <SkillsButton
+      v-if="showSkills"
+      :mode="skillsMode"
+      :selected-skills="selectedSkills"
+      :disabled="disabled"
+      @update:mode="emit('update:skillsMode', $event)"
+      @update:selected-skills="emit('update:selectedSkills', $event)"
     />
   </div>
 </template>

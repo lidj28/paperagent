@@ -6,15 +6,6 @@ export interface AgentProfile {
   description: string
   icon: string
   complexity_level: 'quick' | 'standard' | 'deep' | 'research'
-  is_default: boolean
-  is_system: boolean
-  model_config: Record<string, { provider_id?: string; model_id?: string }>
-  skill_ids: string[]
-  mcp_server_ids: string[]
-  knowledge_base_ids: string[]
-  pipeline_params: Record<string, any>
-  created_at: string
-  updated_at?: string
 }
 
 export async function getAgentProfiles(): Promise<AgentProfile[]> {
@@ -22,27 +13,11 @@ export async function getAgentProfiles(): Promise<AgentProfile[]> {
   return res.data.profiles
 }
 
-export async function getAgentProfile(id: string): Promise<AgentProfile> {
-  const res = await api.get(`/agent-profiles/${id}`)
-  return res.data.profile
-}
-
-export async function createAgentProfile(data: Partial<AgentProfile>): Promise<AgentProfile> {
-  const res = await api.post('/agent-profiles', data)
-  return res.data.profile
-}
-
-export async function updateAgentProfile(id: string, data: Partial<AgentProfile>): Promise<AgentProfile> {
-  const res = await api.put(`/agent-profiles/${id}`, data)
-  return res.data.profile
-}
-
-export async function deleteAgentProfile(id: string): Promise<boolean> {
-  const res = await api.delete(`/agent-profiles/${id}`)
-  return res.data.success
-}
-
-export async function duplicateAgentProfile(id: string, name: string): Promise<AgentProfile> {
-  const res = await api.post(`/agent-profiles/${id}/duplicate`, { name })
-  return res.data.profile
+/**
+ * 这个 profile 会给深度分析带来的默认值（已按后端 resolve_analysis_defaults 换算）。
+ * 键名与 StartRunOptions 一致；没设置过的键不会出现。
+ */
+export async function getProfileAnalysisDefaults(id: string): Promise<Record<string, any>> {
+  const res = await api.get(`/agent-profiles/${id}/analysis-defaults`)
+  return res.data.defaults || {}
 }

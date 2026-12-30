@@ -7,6 +7,10 @@ __pycache__/
 .venv/
 venv/
 ENV/
+.build-venv/
+
+# Packaging output
+build-out/
 
 # IDE
 .idea/
@@ -31,8 +35,11 @@ dist/
 build/
 *.egg-info/
 
+# Node
+node_modules/
+*.tsbuildinfo
+
 # Testing
-.scratch/
 .pytest_cache/
 .coverage
 htmlcov/
@@ -41,4 +48,12 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-cherry-studio
+
+# Playwright MCP debug artifacts
+.playwright-mcp/
+/.claude/settings.local.json
+/.mcp.json
+/output/
+
+# 本地临时脚本/日志（分析 harness 命令行验收用）
+.scratch/

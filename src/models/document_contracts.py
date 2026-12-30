@@ -4,7 +4,6 @@
 - Document: PDF文档版本实体
 - DocumentElement: 文档元素（段落/表格/图等）
 - Citation: 可回跳的引用
-- Answer: 问答输出契约
 - BBox: 归一化坐标
 
 遵循规范：
@@ -88,15 +87,6 @@ class BBox(BaseModel):
             y1=(page_height - bottom) / page_height
         )
 
-    def to_absolute(self, page_width: float, page_height: float) -> tuple[float, float, float, float]:
-        """转换为绝对坐标 (left, top, right, bottom)"""
-        return (
-            self.x0 * page_width,
-            self.y0 * page_height,
-            self.x1 * page_width,
-            self.y1 * page_height
-        )
-
     @property
     def area(self) -> float:
         """计算面积 (归一化)"""
@@ -106,37 +96,6 @@ class BBox(BaseModel):
     def center(self) -> tuple[float, float]:
         """计算中心点"""
         return ((self.x0 + self.x1) / 2, (self.y0 + self.y1) / 2)
-
-    def iou(self, other: "BBox") -> float:
-        """计算与另一个 bbox 的 IoU (交并比)"""
-        # 计算交集
-        inter_x0 = max(self.x0, other.x0)
-        inter_y0 = max(self.y0, other.y0)
-        inter_x1 = min(self.x1, other.x1)
-        inter_y1 = min(self.y1, other.y1)
-
-        if inter_x0 >= inter_x1 or inter_y0 >= inter_y1:
-            return 0.0
-
-        inter_area = (inter_x1 - inter_x0) * (inter_y1 - inter_y0)
-        union_area = self.area + other.area - inter_area
-
-        return inter_area / union_area if union_area > 0 else 0.0
-
-    def contains(self, other: "BBox") -> bool:
-        """判断是否包含另一个 bbox"""
-        return (
-            self.x0 <= other.x0 and
-            self.y0 <= other.y0 and
-            self.x1 >= other.x1 and
-            self.y1 >= other.y1
-        )
-
-    def distance_to(self, other: "BBox") -> float:
-        """计算与另一个 bbox 中心点的距离"""
-        c1 = self.center
-        c2 = other.center
-        return ((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2) ** 0.5
 
     def to_dict(self) -> dict[str, float]:
         """转换为字典"""
@@ -265,7 +224,6 @@ class DocumentElement(BaseModel):
     """文档元素 (段落/表格/图等)
 
     每个元素必须包含 page_index 和 bbox，用于：
-    - 选区命中 (resolve_selection)
     - 引用回跳高亮
     """
     element_id: str = Field(description="稳定 hash (el_<hash>)")
@@ -397,126 +355,6 @@ class Citation(BaseModel):
 
 
 # =============================================================================
-# Answer 问答输出契约
-# =============================================================================
-
-class ToolUsage(BaseModel):
-    """工具使用记录"""
-    name: str
-    count: int = 1
-
-
-class Answer(BaseModel):
-    """问答输出契约
-
-    强制包含 citations，用于引用回跳。
-    """
-    answer: str = Field(description="回答内容")
-    citations: list[Citation] = Field(default_factory=list, description="引用列表 (必须)")
-    limits: list[str] = Field(default_factory=list, description="局限性说明")
-    confidence: float = Field(ge=0.0, le=1.0, default=0.8, description="回答置信度")
-    used_tools: list[ToolUsage] = Field(default_factory=list, description="使用的工具")
-
-    # 元信息
-    provider: Optional[str] = Field(default=None, description="LLM Provider")
-    model: Optional[str] = Field(default=None, description="模型名称")
-    created_at: datetime = Field(default_factory=datetime.now)
-
-    def to_dict(self) -> dict[str, Any]:
-        """转换为字典 (用于 JSON/SSE 输出)"""
-        return {
-            "answer": self.answer,
-            "citations": [c.to_dict() for c in self.citations],
-            "limits": self.limits,
-            "confidence": self.confidence,
-            "used_tools": [{"name": t.name, "count": t.count} for t in self.used_tools],
-        }
-
-
-# =============================================================================
-# 选区命中相关
-# =============================================================================
-
-class SelectionHit(BaseModel):
-    """选区命中结果"""
-    element: DocumentElement
-    iou: float = Field(description="与选区的 IoU")
-    distance: float = Field(description="与选区的距离")
-    coverage: float = Field(description="选区覆盖元素的比例")
-    score: float = Field(description="综合得分 (考虑 IoU + 类型优先级)")
-
-    @classmethod
-    def compute(cls, element: DocumentElement, selection_bbox: BBox) -> "SelectionHit":
-        """计算选区命中得分"""
-        iou = element.bbox.iou(selection_bbox)
-        distance = element.bbox.distance_to(selection_bbox)
-
-        # 计算覆盖率
-        inter_x0 = max(element.bbox.x0, selection_bbox.x0)
-        inter_y0 = max(element.bbox.y0, selection_bbox.y0)
-        inter_x1 = min(element.bbox.x1, selection_bbox.x1)
-        inter_y1 = min(element.bbox.y1, selection_bbox.y1)
-
-        if inter_x0 < inter_x1 and inter_y0 < inter_y1:
-            inter_area = (inter_x1 - inter_x0) * (inter_y1 - inter_y0)
-            coverage = inter_area / element.bbox.area if element.bbox.area > 0 else 0.0
-        else:
-            coverage = 0.0
-
-        # 综合得分：IoU + 类型优先级加权
-        type_bonus = element.type.priority / 100.0 * 0.3  # 最多加 0.3
-        score = iou * 0.7 + type_bonus + (1.0 - min(distance, 1.0)) * 0.1
-
-        return cls(
-            element=element,
-            iou=iou,
-            distance=distance,
-            coverage=coverage,
-            score=score
-        )
-
-
-def resolve_selection(
-    elements: list[DocumentElement],
-    page_index: int,
-    selection_bbox: BBox,
-    min_iou: float = 0.05,
-    max_candidates: int = 8,
-    min_area: float = 0.0001
-) -> list[SelectionHit]:
-    """解析选区命中的元素
-
-    Args:
-        elements: 文档元素列表
-        page_index: 选区所在页码
-        selection_bbox: 选区 bbox
-        min_iou: 最小 IoU 阈值
-        max_candidates: 最大候选数
-        min_area: 最小选区面积
-
-    Returns:
-        命中结果列表，按得分降序排列
-    """
-    if selection_bbox.area < min_area:
-        return []  # 选区太小
-
-    # 筛选同页元素
-    page_elements = [e for e in elements if e.page_index == page_index]
-
-    # 计算命中得分
-    hits = []
-    for element in page_elements:
-        hit = SelectionHit.compute(element, selection_bbox)
-        if hit.iou >= min_iou or hit.coverage > 0.1:
-            hits.append(hit)
-
-    # 按得分降序排序
-    hits.sort(key=lambda h: h.score, reverse=True)
-
-    return hits[:max_candidates]
-
-
-# =============================================================================
 # 导出
 # =============================================================================
 
@@ -532,9 +370,4 @@ __all__ = [
     "TableMetadata",
     "FigureMetadata",
     "Citation",
-    "Answer",
-    "ToolUsage",
-    # 选区命中
-    "SelectionHit",
-    "resolve_selection",
 ]

@@ -4,7 +4,7 @@
  *
  * VSCode 风格布局：ActivityBar + SplitPane(PDF Viewer | Side Panel)
  */
-import { ref, computed, onMounted, onActivated, onDeactivated, watch } from 'vue'
+import { ref, computed, onMounted, onActivated, onDeactivated, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 defineOptions({ name: 'PdfChatView' })
@@ -14,18 +14,21 @@ import SplitPane from '@/components/pdf-chat/layout/SplitPane.vue'
 import PanelContainer from '@/components/pdf-chat/layout/PanelContainer.vue'
 import PdfViewer from '@/components/pdf/PdfViewer.vue'
 import ChatPanel from '@/components/pdf/ChatPanel.vue'
+import SelectionCompanion from '@/components/pdf/SelectionCompanion.vue'
 import DocumentList from '@/components/pdf-chat/document/DocumentList.vue'
 import PromptTemplatePanel from '@/components/pdf-chat/chat/PromptTemplatePanel.vue'
 import AnalysisPanel from '@/components/pdf-chat/analysis/AnalysisPanel.vue'
 
 import { useLayoutStore, type SidePanel } from '@/stores/pdfChatLayout'
 import { useMessagesStore } from '@/stores/messages'
-import { getSessions, getSession, uploadPdf, renameSession, type SessionInfo, type SessionDetail, type SelectionContext } from '@/api/pdfChat'
+import { useDocumentLibraryStore } from '@/stores/documentLibrary'
+import { getSessions, getSession, uploadPdf, renameSession, type SessionInfo, type SessionDetail, type SelectionContext, type QuickAskAction } from '@/api/pdfChat'
 
 const route = useRoute()
 const router = useRouter()
 const layout = useLayoutStore()
 const messagesStore = useMessagesStore()
+const library = useDocumentLibraryStore()
 
 // ── Data ────────────────────────────────────────────────────────────────────
 const loading = ref(true)
@@ -34,8 +37,12 @@ const sessions = ref<SessionInfo[]>([])
 const currentSession = ref<SessionDetail | null>(null)
 const currentSessionId = computed(() => route.params.sessionId as string | undefined)
 const isViewActive = ref(true)  // KeepAlive 激活状态
+const documentListRef = ref<InstanceType<typeof DocumentList> | null>(null)
 
 const uploading = ref(false)
+const uploadProgress = ref(0)
+const uploadPhase = ref<'uploading' | 'processing' | null>(null)
+const uploadFileName = ref('')
 const isDragOver = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 
@@ -44,9 +51,6 @@ const activityItems = computed<ActivityItem[]>(() => [
   { id: 'documents', icon: 'folder_open', label: '文档库' },
   { id: 'chat', icon: 'chat', label: '对话', disabled: !currentSession.value },
   { id: 'analysis', icon: 'auto_awesome', label: 'Agent 分析', disabled: !currentSession.value },
-  { id: 'tools', icon: 'build', label: '工具', separator: true },
-  { id: 'knowledge', icon: 'library_books', label: '知识库' },
-  { id: 'search', icon: 'travel_explore', label: '网络搜索' },
   { id: 'prompts', icon: 'auto_fix_high', label: '提示模板', separator: true },
 ])
 
@@ -62,9 +66,6 @@ const panelTitle = computed(() => {
     documents: '文档库',
     chat: currentSession.value?.title || '对话',
     analysis: 'Agent 分析',
-    tools: '工具',
-    knowledge: '知识库',
-    search: '网络搜索',
     prompts: '提示模板',
   }
   return titles[layout.sidePanel || ''] || ''
@@ -75,15 +76,15 @@ const panelIcon = computed(() => {
     documents: 'folder_open',
     chat: 'chat',
     analysis: 'auto_awesome',
-    tools: 'build',
-    knowledge: 'library_books',
-    search: 'travel_explore',
     prompts: 'auto_fix_high',
   }
   return icons[layout.sidePanel || ''] || ''
 })
 
-// Wait for the requested PDF to render before restoring an evidence link.
+// ── 证据锚点跳页 ────────────────────────────────────────────────────────────
+// 分析页的结论锚点用 ?page=N 跳过来。本视图被 AppShell 的 KeepAlive 缓存着，
+// 一次启动只 mount 一次 —— 跳页逻辑只写在 onMounted 里的话，第二次点锚点会
+// 静默失效。所以拆成「捕获 + 兑现」两步，四个入口都走一遍。
 const pendingJump = ref<{ page: number; sessionId: string; excerpt?: string } | null>(null)
 
 /** 把 query.page 收下并清掉：不清的话再次激活会跳回旧页，连点同一锚点也不触发 watch */
@@ -102,6 +103,10 @@ watch(() => route.query.page, captureQueryPage)
 
 // ── Lifecycle ───────────────────────────────────────────────────────────────
 onMounted(async () => {
+  // 先把旧版存在 localStorage 的标签/置顶/归档导入后端（幂等，之后是空跑），
+  // 再拉列表，避免第一次进入看到的还是"没有标签"的旧状态
+  await library.migrateFromLocalStorage()
+  library.ensureLoaded()
   await loadSessions()
   if (currentSessionId.value) {
     captureQueryPage()
@@ -126,6 +131,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   isViewActive.value = false
+  companion.value = null
 })
 
 watch(currentSessionId, async (newId, oldId) => {
@@ -135,6 +141,7 @@ watch(currentSessionId, async (newId, oldId) => {
 
   // 切换 session 时保存/恢复引用（每个 session 独立）
   if (newId !== oldId) {
+    companion.value = null
     // Save current quotes to cache before switching
     if (oldId && selectionContexts.value.length > 0) {
       selectionContextsCache.set(oldId, [...selectionContexts.value])
@@ -148,7 +155,6 @@ watch(currentSessionId, async (newId, oldId) => {
   }
 
   if (newId) {
-    captureQueryPage()
     // 如果已经是同一个 session，不重复加载
     if (currentSession.value?.id === newId) return
     await loadSession(newId)
@@ -162,6 +168,8 @@ async function loadSessions() {
   try {
     const result = await getSessions(50)
     sessions.value = result.sessions
+    // 同步文档库归属信息（folder_id/tags/pinned/archived 随列表接口一起返回）
+    library.syncSessions(result.sessions)
   } catch (e) {
     console.error('Failed to load sessions:', e)
   }
@@ -170,17 +178,24 @@ async function loadSessions() {
 async function loadSession(sessionId: string) {
   try {
     const result = await getSession(sessionId)
+    if (currentSessionId.value !== sessionId) return
     currentSession.value = result.session
     layout.lastSessionId = sessionId
     // 自动切换到 chat 面板
     layout.sidePanel = 'chat'
   } catch (e) {
+    if (currentSessionId.value !== sessionId) return
     error.value = 'Session not found'
     currentSession.value = null
   }
 }
 
 function selectSession(session: SessionInfo) {
+  // 点击当前文档：从文档库模式回到阅读（重新挂载 PDF + 切回对话面板）
+  if (session.id === currentSessionId.value) {
+    layout.sidePanel = 'chat'
+    return
+  }
   router.push(`/pdf-reader/${session.id}`)
 }
 
@@ -238,8 +253,15 @@ async function processUpload(file: File) {
   }
 
   uploading.value = true
+  uploadFileName.value = file.name
+  uploadProgress.value = 0
+  uploadPhase.value = 'uploading'
   try {
-    const result = await uploadPdf(file)
+    const result = await uploadPdf(file, undefined, (percent) => {
+      uploadProgress.value = percent
+      // 网络上传完成后进入服务端解析阶段（提取文本/建索引）
+      if (percent >= 100) uploadPhase.value = 'processing'
+    })
     // Navigate immediately to new session for faster UX
     router.push(`/pdf-reader/${result.session_id}`)
     // Refresh sessions list in background (non-blocking)
@@ -248,6 +270,8 @@ async function processUpload(file: File) {
     error.value = e instanceof Error ? e.message : 'Upload failed'
   } finally {
     uploading.value = false
+    uploadPhase.value = null
+    uploadProgress.value = 0
   }
 }
 
@@ -287,11 +311,42 @@ function handleQuickAction(_type: string, prompt?: string) {
   pendingPrompt.value = prompt
 }
 
+// ── 选区速答伴随窗口 ────────────────────────────────────────────────────────
+const chatPanelRef = ref<InstanceType<typeof ChatPanel> | null>(null)
+const companion = ref<{
+  action: QuickAskAction
+  selection: SelectionContext
+  anchor: { left: number; top: number; right: number; bottom: number } | null
+} | null>(null)
+
+const companionThreadId = computed<string | null>(
+  () => (chatPanelRef.value as unknown as { currentThreadId?: string | null })?.currentThreadId ?? null
+)
+
+function handleQuickAsk(payload: {
+  action: QuickAskAction
+  selection: SelectionContext
+  anchor: { left: number; top: number; right: number; bottom: number } | null
+}) {
+  if (currentSession.value?.id !== currentSessionId.value) return
+  companion.value = payload
+}
+
+/** 浮窗问答已落成正式对话：切到对话面板并打开那条对话 */
+async function handleCompanionAttached(payload: { threadId: string; created: boolean }) {
+  companion.value = null
+  layout.sidePanel = 'chat'
+  await nextTick()
+  await (chatPanelRef.value as unknown as { openThread?: (id: string) => Promise<void> })
+    ?.openThread?.(payload.threadId)
+}
+
 function handleSelectionChange(selection: SelectionContext | null) {
   if (selection) {
-    // Deduplicate: skip if same text on same page already quoted
     const isDuplicate = selectionContexts.value.some(
       ctx => ctx.text === selection.text && ctx.page === selection.page
+        && ctx.context?.before === selection.context?.before
+        && ctx.context?.after === selection.context?.after
     )
     if (!isDuplicate) {
       selectionContexts.value = [...selectionContexts.value, selection]
@@ -326,7 +381,7 @@ function handleClearSelections() {
 function handleUpdateSelection(index: number, text: string) {
   const updated = [...selectionContexts.value]
   if (updated[index]) {
-    updated[index] = { ...updated[index], text }
+    updated[index] = { ...updated[index], text, context: undefined }
     selectionContexts.value = updated
     // Update cache for current session
     if (currentSessionId.value) {
@@ -451,8 +506,8 @@ function handlePromptTemplateUse(prompt: string) {
               <p class="text-muted">加载中...</p>
             </div>
 
-            <!-- No session -->
-            <div v-else-if="!currentSession" class="center-placeholder">
+            <!-- No session, or 文档库模式（停止渲染 PDF，显示上传入口） -->
+            <div v-else-if="!currentSession || layout.sidePanel === 'documents'" class="center-placeholder">
               <span class="material-symbols-outlined" style="font-size: 56px; opacity: 0.3;">picture_as_pdf</span>
               <h2>PDF 阅读器</h2>
               <p class="text-muted">拖放 PDF 文件或点击上传</p>
@@ -460,13 +515,16 @@ function handlePromptTemplateUse(prompt: string) {
                 <span class="material-symbols-outlined">upload_file</span>
                 上传 PDF
               </button>
+              <p v-if="currentSession" class="text-muted" style="font-size: 0.78rem; margin-top: 4px;">
+                在右侧文档库选择文档继续阅读
+              </p>
             </div>
 
             <!-- PDF Viewer -->
             <PdfViewer ref="pdfViewerRef" v-else :key="currentSession.id" :session="currentSession"
               :jump-page="pendingJump?.sessionId === currentSession.id ? pendingJump.page : undefined"
               :jump-excerpt="pendingJump?.sessionId === currentSession.id ? pendingJump.excerpt : undefined"
-              @jumped="pendingJump = null" :selection-contexts="selectionContexts" :history-highlights="historyHighlights" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
+              @jumped="pendingJump = null" :selection-contexts="selectionContexts" :history-highlights="historyHighlights" @quick-action="handleQuickAction" @quick-ask="handleQuickAsk" @selection-change="handleSelectionChange" />
           </div>
         </template>
 
@@ -485,6 +543,14 @@ function handlePromptTemplateUse(prompt: string) {
               <button
                 v-if="layout.sidePanel === 'documents'"
                 class="hdr-btn"
+                title="新建文件夹"
+                @click="documentListRef?.startCreateRootFolder()"
+              >
+                <span class="material-symbols-outlined">create_new_folder</span>
+              </button>
+              <button
+                v-if="layout.sidePanel === 'documents'"
+                class="hdr-btn"
                 title="上传 PDF"
                 @click="triggerUpload"
               >
@@ -495,6 +561,7 @@ function handlePromptTemplateUse(prompt: string) {
             <!-- Documents Panel (文件管理) -->
             <DocumentList
               v-if="layout.sidePanel === 'documents'"
+              ref="documentListRef"
               :documents="sessions"
               :current-document-id="currentSessionId"
               @select="selectSession"
@@ -505,7 +572,9 @@ function handlePromptTemplateUse(prompt: string) {
             <!-- Chat Panel -->
             <ChatPanel
               v-else-if="layout.sidePanel === 'chat' && currentSession"
+              ref="chatPanelRef"
               :session-id="currentSession.id"
+              :page-count="currentSession.page_count"
               :pending-prompt="pendingPrompt"
               :selection-contexts="selectionContexts"
               :show-history-highlights="showHistoryHighlights"
@@ -523,27 +592,6 @@ function handlePromptTemplateUse(prompt: string) {
               v-else-if="layout.sidePanel === 'analysis'"
               :session-id="currentSessionId"
             />
-
-            <!-- Tools Panel (placeholder) -->
-            <div v-else-if="layout.sidePanel === 'tools'" class="placeholder-panel">
-              <span class="material-symbols-outlined" style="font-size: 40px; opacity: 0.3;">build</span>
-              <p class="text-muted">MCP 服务器 & 技能</p>
-              <p class="text-muted" style="font-size: 0.8rem;">即将推出</p>
-            </div>
-
-            <!-- Knowledge Panel (placeholder) -->
-            <div v-else-if="layout.sidePanel === 'knowledge'" class="placeholder-panel">
-              <span class="material-symbols-outlined" style="font-size: 40px; opacity: 0.3;">library_books</span>
-              <p class="text-muted">知识库</p>
-              <p class="text-muted" style="font-size: 0.8rem;">即将推出</p>
-            </div>
-
-            <!-- Search Panel (placeholder) -->
-            <div v-else-if="layout.sidePanel === 'search'" class="placeholder-panel">
-              <span class="material-symbols-outlined" style="font-size: 40px; opacity: 0.3;">travel_explore</span>
-              <p class="text-muted">网络搜索</p>
-              <p class="text-muted" style="font-size: 0.8rem;">即将推出</p>
-            </div>
 
             <!-- Prompts Panel -->
             <PromptTemplatePanel
@@ -580,9 +628,31 @@ function handlePromptTemplateUse(prompt: string) {
         <PdfViewer ref="pdfViewerRef" v-else :key="currentSession.id" :session="currentSession"
               :jump-page="pendingJump?.sessionId === currentSession.id ? pendingJump.page : undefined"
               :jump-excerpt="pendingJump?.sessionId === currentSession.id ? pendingJump.excerpt : undefined"
-              @jumped="pendingJump = null" @quick-action="handleQuickAction" @selection-change="handleSelectionChange" />
+              @jumped="pendingJump = null" @quick-action="handleQuickAction" @quick-ask="handleQuickAsk" @selection-change="handleSelectionChange" />
       </div>
     </div>
+
+    <!-- Upload Progress Card -->
+    <Transition name="toast">
+      <div v-if="uploadPhase" class="upload-card">
+        <span class="material-symbols-outlined upload-card-icon" :class="{ spinning: uploadPhase === 'processing' }">
+          {{ uploadPhase === 'uploading' ? 'upload_file' : 'sync' }}
+        </span>
+        <div class="upload-card-body">
+          <div class="upload-card-name" :title="uploadFileName">{{ uploadFileName }}</div>
+          <div class="upload-card-bar">
+            <div
+              class="upload-card-bar-fill"
+              :class="{ indeterminate: uploadPhase === 'processing' }"
+              :style="uploadPhase === 'uploading' ? { width: uploadProgress + '%' } : {}"
+            ></div>
+          </div>
+          <div class="upload-card-status">
+            {{ uploadPhase === 'uploading' ? `上传中 ${uploadProgress}%` : '正在解析文档（提取文本并建立索引）...' }}
+          </div>
+        </div>
+      </div>
+    </Transition>
 
     <!-- Error Toast -->
     <Transition name="toast">
@@ -591,6 +661,18 @@ function handlePromptTemplateUse(prompt: string) {
         {{ error }}
       </div>
     </Transition>
+
+    <!-- 选区速答伴随窗口 -->
+    <SelectionCompanion
+      v-if="companion && currentSession && currentSession.id === currentSessionId"
+      :session-id="currentSession.id"
+      :selection="companion.selection"
+      :anchor="companion.anchor"
+      :action="companion.action"
+      :current-thread-id="companionThreadId"
+      @close="companion = null"
+      @attached="handleCompanionAttached"
+    />
   </div>
 </template>
 
@@ -724,18 +806,6 @@ function handlePromptTemplateUse(prompt: string) {
   color: var(--c-primary, #00f2ff);
 }
 
-/* Placeholder panels */
-.placeholder-panel {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  height: 100%;
-  gap: 8px;
-  text-align: center;
-  padding: 20px;
-}
-
 /* Header button (used in PanelContainer slot) */
 .hdr-btn {
   width: 24px;
@@ -758,6 +828,74 @@ function handlePromptTemplateUse(prompt: string) {
 
 .hdr-btn .material-symbols-outlined {
   font-size: 16px;
+}
+
+/* Upload progress card */
+.upload-card {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 320px;
+  padding: 12px 14px;
+  background: var(--bg-panel, #10151d);
+  border: 1px solid rgba(0, 242, 255, 0.25);
+  border-radius: 10px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+  z-index: 1000;
+}
+
+.upload-card-icon {
+  font-size: 22px;
+  color: var(--c-primary, #00f2ff);
+  margin-top: 2px;
+}
+
+.upload-card-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.upload-card-name {
+  font-size: 0.82rem;
+  color: var(--c-text-main, #e6e6e6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-bottom: 8px;
+}
+
+.upload-card-bar {
+  position: relative;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.upload-card-bar-fill {
+  height: 100%;
+  background: var(--c-primary, #00f2ff);
+  border-radius: 2px;
+  transition: width 0.2s ease;
+}
+
+.upload-card-bar-fill.indeterminate {
+  width: 35%;
+  animation: bar-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes bar-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+.upload-card-status {
+  margin-top: 6px;
+  font-size: 0.75rem;
+  color: var(--c-text-muted, #6b7280);
 }
 
 /* Error toast */

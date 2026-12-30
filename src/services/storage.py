@@ -113,30 +113,6 @@ class StorageService:
         data = self.db.find_paper_by_title(title, threshold)
         return StoredPaper(**data) if data else None
 
-    def find_paper_by_arxiv_id(self, arxiv_id: str) -> Optional[StoredPaper]:
-        """根据arXiv ID查找论文"""
-        data = self.db.find_paper_by_arxiv_id(arxiv_id)
-        return StoredPaper(**data) if data else None
-
-    def find_duplicate(self, title: str, arxiv_id: str = None) -> Optional[StoredPaper]:
-        """查找重复论文
-
-        Args:
-            title: 论文标题
-            arxiv_id: arXiv ID（可选）
-
-        Returns:
-            如果找到重复论文，返回已存在的论文；否则返回None
-        """
-        # 优先使用arXiv ID查找（更精确）
-        if arxiv_id:
-            paper = self.find_paper_by_arxiv_id(arxiv_id)
-            if paper:
-                return paper
-
-        # 回退到标题匹配
-        return self.find_paper_by_title(title)
-
     def get_papers(self, limit: int = 50, offset: int = 0, filter_type: str = "all") -> list[StoredPaper]:
         """获取论文列表"""
         papers_data = self.db.get_papers(limit=limit, offset=offset, filter_type=filter_type)
@@ -159,19 +135,6 @@ class StorageService:
         """获取论文总数"""
         return self.db.get_paper_count(filter_type)
 
-    def get_analyzed_count(self) -> int:
-        """获取已分析论文数"""
-        return self.db.get_paper_count("analyzed")
-
-    def get_unanalyzed_count(self) -> int:
-        """获取未分析论文数"""
-        return self.db.get_paper_count("unanalyzed")
-
-    def get_today_count(self) -> int:
-        """获取今日新增论文数"""
-        stats = self.db.get_stats()
-        return stats.get("today_papers", 0)
-
     # 报告操作
 
     def add_report(self, report: StoredReport) -> bool:
@@ -191,10 +154,6 @@ class StorageService:
         """获取报告列表"""
         reports_data = self.db.get_reports(limit=limit)
         return [StoredReport(**data) for data in reports_data]
-
-    def get_report_count(self) -> int:
-        """获取报告总数"""
-        return len(self.db.get_reports(limit=1000))
 
     # 统计
 

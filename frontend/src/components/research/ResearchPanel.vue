@@ -367,7 +367,7 @@ onDeactivated(() => {
             <span class="material-symbols-outlined" aria-hidden="true">note_add</span>
             <h2>{{ kind || search ? '没有匹配的记录' : '还没有研究记录' }}</h2>
             <p v-if="!kind && !search">
-              在 PDF 中选中文字，点击「摘录到课题」，或在推荐预览中点击「记到课题」。
+              在 PDF 中选中文字，点击「摘录到课题」，或在论文详情里把阅读笔记存入这里。
             </p>
             <button v-if="kind || search || linked" class="pw-btn" @click="showProject(current.id)">
               清除筛选
@@ -410,9 +410,21 @@ onDeactivated(() => {
                   定位原文
                 </button>
                 <button
+                  v-if="m.run_id && m.paper_id && m.source_status !== 'missing'"
+                  class="pw-link"
+                  @click="
+                    router.push({
+                      name: 'analysisRun',
+                      params: { paperId: m.paper_id, runId: m.run_id },
+                    })
+                  "
+                >
+                  查看分析
+                </button>
+                <button
                   v-if="m.paper_id && m.source_status !== 'missing'"
                   class="pw-link"
-                  @click="router.push({ name: 'paperAnalysis', params: { paperId: m.paper_id } })"
+                  @click="router.push({ name: 'paperDetail', params: { paperId: m.paper_id } })"
                 >
                   论文详情
                 </button>

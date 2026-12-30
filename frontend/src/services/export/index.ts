@@ -174,33 +174,6 @@ export function getCitationContent(message: Message): Citation[] {
   return citationBlocks.flatMap((b) => b.citations)
 }
 
-/**
- * 获取消息的代码块
- */
-export function getCodeBlocks(message: Message): CodeBlock[] {
-  return message.blocks.filter(
-    (b): b is CodeBlock => b.type === ('code' as MessageBlockType)
-  )
-}
-
-/**
- * 获取消息的工具调用
- */
-export function getToolCalls(message: Message): ToolCallBlock[] {
-  return message.blocks.filter(
-    (b): b is ToolCallBlock => b.type === ('tool_call' as MessageBlockType)
-  )
-}
-
-/**
- * 获取消息的工具结果
- */
-export function getToolResults(message: Message): ToolResultBlock[] {
-  return message.blocks.filter(
-    (b): b is ToolResultBlock => b.type === ('tool_result' as MessageBlockType)
-  )
-}
-
 // ==================== Message to Markdown ====================
 
 /**
@@ -755,52 +728,4 @@ function formatTimestamp(date: Date): string {
     .replace(/[:.]/g, '-')
     .replace('T', '_')
     .slice(0, 19)
-}
-
-/**
- * 移除文件名中的特殊字符
- */
-export function sanitizeFilename(filename: string): string {
-  return filename
-    .replace(/[<>:"/\\|?*]/g, '')
-    .replace(/\s+/g, '_')
-    .slice(0, 200)
-}
-
-// ==================== Export State Management ====================
-
-let isExporting = false
-
-/**
- * 获取导出状态
- */
-export function getExportState(): boolean {
-  return isExporting
-}
-
-/**
- * 设置导出状态
- */
-export function setExportState(state: boolean): void {
-  isExporting = state
-}
-
-/**
- * 带状态管理的导出
- */
-export async function exportWithState(
-  messages: Message[],
-  options: Partial<ExportOptions> = {}
-): Promise<ExportResult> {
-  if (isExporting) {
-    throw new Error('Export already in progress')
-  }
-
-  try {
-    setExportState(true)
-    const result = exportMessages(messages, options)
-    return result
-  } finally {
-    setExportState(false)
-  }
 }

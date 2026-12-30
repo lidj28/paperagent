@@ -1,219 +1,53 @@
-"""Windows Desktop Notification Service"""
-import os
+"""桌面通知和调度任务的可选通知渠道。"""
+
+import asyncio
+import logging
+import smtplib
+import ssl
 import sys
-from datetime import datetime
-from enum import Enum
+from email.message import EmailMessage
 from pathlib import Path
-from typing import Optional, Callable
-from dataclasses import dataclass
-
-from pydantic import BaseModel
-
-
-class NotificationType(str, Enum):
-    """通知类型"""
-    INFO = "info"
-    SUCCESS = "success"
-    WARNING = "warning"
-    ERROR = "error"
-    PAPER = "paper"      # 新论文通知
-    REPORT = "report"    # 报告生成通知
-
-
-@dataclass
-class NotificationConfig:
-    """通知配置"""
-    enabled: bool = True
-    sound: bool = True
-    duration: str = "short"  # "short" or "long"
-
-    # 各类型通知开关
-    paper_notifications: bool = True
-    report_notifications: bool = True
-    error_notifications: bool = True
+from typing import Optional
 
 
 class NotificationService:
-    """Windows桌面通知服务"""
+    """向可用的 Windows 桌面通知组件提交消息。"""
 
     def __init__(self, app_name: str = "PaperAgent"):
         self.app_name = app_name
-        self.config = NotificationConfig()
-        self._notifier = None
+        self._notification = None
+        self._toast = None
         self._init_notifier()
 
     def _init_notifier(self):
-        """初始化通知器"""
         if sys.platform != "win32":
             return
-
         try:
-            # 尝试使用 winotify (Windows 10/11)
-            from winotify import Notification, audio
-            self._notifier = "winotify"
-            self._audio = audio
+            from winotify import Notification
+
+            self._notification = Notification
         except ImportError:
             try:
-                # 回退到 win10toast
                 from win10toast import ToastNotifier
-                self._toast = ToastNotifier()
-                self._notifier = "win10toast"
             except ImportError:
-                # 无可用通知库
-                self._notifier = None
+                return
+            self._toast = ToastNotifier()
 
-    def _get_icon_path(self) -> Optional[str]:
-        """获取图标路径"""
-        icon_path = Path(__file__).parent.parent / "assets" / "icon.ico"
-        if icon_path.exists():
-            return str(icon_path)
-        return None
-
-    def notify(
-        self,
-        title: str,
-        message: str,
-        notification_type: NotificationType = NotificationType.INFO,
-        duration: Optional[str] = None,
-        on_click: Optional[Callable] = None,
-    ) -> bool:
-        """发送通知"""
-        if not self.config.enabled:
-            return False
-
-        if sys.platform != "win32":
-            # 非Windows平台，打印到控制台
-            print(f"[{notification_type.value.upper()}] {title}: {message}")
-            return True
-
-        if self._notifier == "winotify":
-            return self._notify_winotify(title, message, notification_type, duration)
-        elif self._notifier == "win10toast":
-            return self._notify_win10toast(title, message, duration)
-        else:
-            # 无通知库，使用控制台
-            print(f"[{notification_type.value.upper()}] {title}: {message}")
-            return True
-
-    def _notify_winotify(
-        self,
-        title: str,
-        message: str,
-        notification_type: NotificationType,
-        duration: Optional[str] = None,
-    ) -> bool:
-        """使用winotify发送通知"""
+    def notify(self, title: str, message: str) -> bool:
         try:
-            from winotify import Notification, audio
-
-            toast = Notification(
-                app_id=self.app_name,
-                title=title,
-                msg=message,
-                duration=duration or self.config.duration,
-            )
-
-            # 设置图标
-            icon = self._get_icon_path()
-            if icon:
-                toast.set_audio(audio.Default, loop=False)
-
-            # 根据类型添加按钮
-            if notification_type == NotificationType.PAPER:
-                toast.add_actions(label="查看论文", launch="http://127.0.0.1:8000/papers")
-            elif notification_type == NotificationType.REPORT:
-                toast.add_actions(label="查看报告", launch="http://127.0.0.1:8000/reports")
-
-            toast.show()
-            return True
-
-        except Exception as e:
-            print(f"Notification error: {e}")
-            return False
-
-    def _notify_win10toast(
-        self,
-        title: str,
-        message: str,
-        duration: Optional[str] = None,
-    ) -> bool:
-        """使用win10toast发送通知"""
-        try:
-            icon = self._get_icon_path()
-            dur = 5 if (duration or self.config.duration) == "short" else 10
-
-            self._toast.show_toast(
-                title=title,
-                msg=message,
-                icon_path=icon,
-                duration=dur,
-                threaded=True,
-            )
-            return True
-
-        except Exception as e:
-            print(f"Notification error: {e}")
-            return False
-
-    # 便捷方法
-
-    def notify_new_papers(self, count: int, source: str = "多个来源"):
-        """通知发现新论文"""
-        if not self.config.paper_notifications:
-            return
-
-        self.notify(
-            title="发现新论文",
-            message=f"从{source}发现 {count} 篇新论文",
-            notification_type=NotificationType.PAPER,
-        )
-
-    def notify_paper_highlight(self, title: str, score: float):
-        """通知高分论文"""
-        if not self.config.paper_notifications:
-            return
-
-        self.notify(
-            title="推荐阅读",
-            message=f"[{score:.1f}分] {title[:50]}...",
-            notification_type=NotificationType.PAPER,
-        )
-
-    def notify_report_ready(self, report_type: str, title: str):
-        """通知报告生成完成"""
-        if not self.config.report_notifications:
-            return
-
-        type_names = {
-            "daily": "日报",
-            "weekly": "周报",
-            "topic": "专题报告",
-        }
-
-        self.notify(
-            title=f"{type_names.get(report_type, '报告')}已生成",
-            message=title,
-            notification_type=NotificationType.REPORT,
-        )
-
-    def notify_error(self, error_message: str):
-        """通知错误"""
-        if not self.config.error_notifications:
-            return
-
-        self.notify(
-            title="PaperAgent 错误",
-            message=error_message[:100],
-            notification_type=NotificationType.ERROR,
-        )
-
-    def notify_task_complete(self, task_name: str, result: str = "成功"):
-        """通知任务完成"""
-        self.notify(
-            title=f"任务完成: {task_name}",
-            message=result,
-            notification_type=NotificationType.SUCCESS,
-        )
+            if self._notification is not None:
+                self._notification(app_id=self.app_name, title=title, msg=message, duration="short").show()
+                return True
+            if self._toast is not None:
+                icon = Path(__file__).parent.parent / "assets" / "icon.ico"
+                self._toast.show_toast(
+                    title=title, msg=message, icon_path=str(icon) if icon.is_file() else None,
+                    duration=5, threaded=True,
+                )
+                return True
+        except Exception as exc:
+            logging.getLogger(__name__).warning("桌面通知发送失败 (%s)", type(exc).__name__)
+        return False
 
 
 # 全局通知服务实例
@@ -228,6 +62,51 @@ def get_notification_service() -> NotificationService:
     return _notification_service
 
 
-def notify(title: str, message: str, notification_type: NotificationType = NotificationType.INFO) -> bool:
-    """快捷通知函数"""
-    return get_notification_service().notify(title, message, notification_type)
+def _send_task_email(config: dict, title: str, message: str):
+    mail = EmailMessage()
+    mail["Subject"] = title
+    mail["From"] = config["username"]
+    mail["To"] = ", ".join(config["recipients"])
+    mail.set_content(message)
+    port = int(config.get("smtp_port", 587))
+    context = ssl.create_default_context()
+    if port == 465:
+        connection = smtplib.SMTP_SSL(config["smtp_server"], port, timeout=10, context=context)
+    else:
+        connection = smtplib.SMTP(config["smtp_server"], port, timeout=10)
+    with connection as server:
+        if port != 465:
+            server.starttls(context=context)
+        server.login(config["username"], config["password"])
+        server.send_message(mail)
+
+
+async def notify_task(db, task: dict, success: bool) -> None:
+    """仅发送任务名称和状态。通知异常不能改变任务本身的执行结果。"""
+    if task.get("taskType") == "cleanup":
+        return
+    logger = logging.getLogger(__name__)
+    try:
+        channels = db.general_settings().get("notifications", {})
+    except Exception as exc:
+        logger.warning("无法读取通知设置 (%s)", type(exc).__name__)
+        return
+    title = "PaperAgent 任务已完成" if success else "PaperAgent 任务失败"
+    message = task.get("name") or task["id"]
+    for channel in ("desktop", "email", "webhook"):
+        if not channels.get(channel):
+            continue
+        try:
+            if channel == "desktop":
+                sent = await asyncio.to_thread(get_notification_service().notify, title, message)
+                if not sent:
+                    logger.warning("系统桌面通知不可用")
+            elif channel == "email":
+                await asyncio.to_thread(_send_task_email, db.settings.output.email, title, message)
+            else:
+                import httpx
+                async with httpx.AsyncClient(timeout=10) as client:
+                    response = await client.post(channels["webhook"], json={"text": f"{title} · {message}"})
+                    response.raise_for_status()
+        except Exception as exc:
+            logger.warning("%s 通知发送失败 (%s)", channel, type(exc).__name__)

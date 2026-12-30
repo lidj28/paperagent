@@ -4,6 +4,7 @@
 """
 
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
 from typing import Optional
 
 from src.models.assistant import (
@@ -205,3 +206,18 @@ async def delete_messages_from(topic_id: str, message_id: str):
     service = get_assistant_service()
     deleted = service.delete_messages_from(topic_id, message_id)
     return {"success": True, "deleted": deleted}
+
+
+class MessageVersionRequest(BaseModel):
+    """切换回答版本"""
+    index: int
+
+
+@topics_router.put("/{topic_id}/messages/{message_id}/version")
+async def set_message_version(topic_id: str, message_id: str, request: MessageVersionRequest):
+    """切换某条回复展示的版本（重新生成产生的多版本之间左右切换）"""
+    from src.services.database import get_database
+    updated = get_database().set_active_message_version(message_id, request.index)
+    if not updated:
+        raise HTTPException(status_code=404, detail="消息或版本不存在")
+    return {"success": True, "message": updated}

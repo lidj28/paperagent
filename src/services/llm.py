@@ -30,8 +30,6 @@ from src.services.resilience import (
     RetryConfig,
     RetryExhaustedError,
     retry_async,
-    with_timeout,
-    TimeoutError as ResilienceTimeoutError,
 )
 
 # 导入 Provider 和审计服务
@@ -40,14 +38,11 @@ from src.services.llm_provider import (
     ProviderCapability,
     BudgetConfig,
     BudgetManager,
-    CallContext,
-    Message,
-    ContentBlock,
-    ContentType,
     get_provider_manager,
     estimate_tokens,
 )
 from src.services.llm_audit import get_llm_audit_service
+from src.services.model_runtime import ModelLimits, ModelSettingsError, selected_model
 
 # 设置日志
 logger = logging.getLogger(__name__)
@@ -58,6 +53,40 @@ CHUNK_SIZE_CHARS = 100000  # ~100K chars per text chunk
 
 # 使用 CLI 模式（推荐，自动处理代理和认证）
 USE_CLI_MODE = True
+
+# 流式调用刚建立就被对端掐断时的重试次数。本地 newapi 代理在长 prompt 下
+# 会直接 reset 连接（httpcore.ReadError），一次失败就等于整轮没有输出 ——
+# 上层 agent 会把它当成「模型没干活」，连续几次就误判成空转并终止分析。
+STREAM_RETRY_ATTEMPTS = 3
+STREAM_RETRY_BACKOFF = (1.0, 3.0)  # 第 1/2 次重试前分别等多久
+
+
+def _is_transient_stream_error(exc: BaseException) -> bool:
+    """连接类瞬时故障？（对端 reset / 读超时 / 连不上）
+
+    按异常链上的类名判断，不 import httpcore/httpx —— 适配器可能是
+    anthropic / gemini SDK，各自包着不同的底层异常，类名反倒是共通的。
+    """
+    transient = {
+        "ReadError",
+        "WriteError",
+        "ConnectError",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "PoolTimeout",
+        "RemoteProtocolError",
+        "IncompleteRead",
+        "ConnectionResetError",
+        "ServerDisconnectedError",
+    }
+    seen = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ in transient:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 class ModelTier(str, Enum):
@@ -279,7 +308,7 @@ class LLMService:
         优先级：
         1. 显式传入的 provider_id + model_id
         2. 数据库中的 active model 设置
-        3. 返回 None（调用方使用默认值）
+        3. 旧数据库中已保存的 Anthropic 备用密钥，最后才由调用方使用环境默认值
 
         Returns:
             {"provider_id": ..., "model_id": ..., "provider_type": ...,
@@ -303,6 +332,13 @@ class LLMService:
                     actual_model_id = active_model.get("modelId")
 
         if not actual_provider_id:
+            prefs = db.general_settings()
+            if prefs.get("api_key"):
+                return {
+                    "provider_id": None, "provider_type": "anthropic", "endpoint_type": None,
+                    "model_id": model_id or prefs.get("llm_model"),
+                    "api_host": "https://api.anthropic.com", "api_key": prefs["api_key"],
+                }
             return None
 
         # 查找 provider 配置
@@ -312,7 +348,6 @@ class LLMService:
 
         # 从 provider 的 models 列表中查找对应模型的 endpointType
         models = provider_config.get("models") or []
-        model_endpoint_type = None
 
         # 如果还没有 model_id，使用 provider 的第一个模型
         if not actual_model_id:
@@ -322,18 +357,14 @@ class LLMService:
         if not actual_model_id:
             return None
 
-        # 查找当前模型的 endpointType（如 "openai-response"）
-        for m in models:
-            mid = m.get("id") or m.get("name")
-            if mid == actual_model_id:
-                model_endpoint_type = m.get("endpointType")
-                break
+        model = selected_model(provider_config, actual_model_id)
 
         return {
             "provider_id": actual_provider_id,
             "model_id": actual_model_id,
             "provider_type": provider_config.get("type"),   # 原始 provider type
-            "endpoint_type": model_endpoint_type,            # model endpointType
+            "endpoint_type": model.get("endpointType"),
+            "limits": ModelLimits.from_model(model),
             "api_host": provider_config.get("apiHost"),
             "api_key": provider_config.get("apiKey"),
         }
@@ -350,6 +381,8 @@ class LLMService:
         - 只有直连 openai.com 时才使用 Responses API
         - 第三方代理统一用 Chat Completions（代理内部自动转换）
         """
+        if endpoint_type and endpoint_type.lower() in {"openai", "anthropic", "gemini", "ollama"}:
+            return endpoint_type.lower()
         if not endpoint_type or endpoint_type.lower() not in (
             "openai-response",
             "openai-responses",
@@ -360,10 +393,9 @@ class LLMService:
         if not api_host:
             return endpoint_type  # 无自定义主机 → 默认 OpenAI
 
-        from urllib.parse import urlparse
+        from src.services.llm_adapters.url_utils import is_openai_host
 
-        hostname = urlparse(api_host.strip()).hostname or ""
-        if hostname.endswith("openai.com"):
+        if is_openai_host(api_host):
             return endpoint_type  # 官方 OpenAI → Responses API
 
         # 第三方代理 → 降级为 Chat Completions
@@ -463,7 +495,6 @@ class LLMService:
             print(f"    [LLM] 等待响应...{retry_info}", end="", flush=True)
 
             # 设置非阻塞读取
-            import io
 
             while True:
                 # 检查进程是否结束
@@ -604,6 +635,10 @@ class LLMService:
         """
         # 解析 provider 配置
         resolved = self._resolve_provider_config(provider_id, model_id)
+        if provider_id and not resolved:
+            raise ModelSettingsError("模型服务不存在或已停用，请重新选择")
+        limits = (resolved or {}).get("limits", ModelLimits())
+        max_tokens = limits.limit(max_tokens, system_prompt, prompt)
         actual_model = model_id or (resolved or {}).get("model_id")
         actual_provider_type = self._effective_provider_type(
             (resolved or {}).get("provider_type", ""),
@@ -901,6 +936,8 @@ class LLMService:
 
         # 解析 provider 配置（与 generate() 一致）
         resolved = self._resolve_provider_config(provider_id=provider_id, model_id=model_id)
+        if provider_id and not resolved:
+            raise ModelSettingsError("模型服务不存在或已停用，请重新选择")
         actual_provider_type = self._effective_provider_type(
             (resolved or {}).get("provider_type", ""),
             (resolved or {}).get("endpoint_type"),
@@ -924,7 +961,6 @@ class LLMService:
             return await self._call_cli_with_file(pdf_path, prompt, system_prompt)
 
         # Anthropic SDK 模式（传入 resolved 的 api_host/api_key）
-        import base64
 
         pdf_content = pdf_path.read_bytes()
         pdf_size = len(pdf_content)
@@ -1207,102 +1243,6 @@ class LLMService:
                 new_doc.save(output)
                 return output.getvalue()
 
-    async def analyze_image(
-        self,
-        image_path: Path,
-        prompt: str,
-        tier: ModelTier = ModelTier.SONNET,
-        job_id: str | None = None,
-        document_id: str | None = None,
-    ) -> str:
-        """分析图像
-
-        集成 vision 预算管理和审计服务。
-        """
-        if not image_path.exists():
-            return f"Error: Image not found: {image_path}"
-
-        # 检查图片预算
-        image_size = image_path.stat().st_size
-        if not self._budget_manager.check_image_budget(1, image_size):
-            logger.warning(f"Image budget warning: {self._budget_manager.get_warnings()}")
-            # 继续执行但记录警告
-
-        # 开始审计
-        provider_tier = ProviderModelTier(tier.value)
-        audit_context = self._audit_service.start_call(
-            provider="cli" if self.use_cli else "anthropic",
-            model=self._get_model_name(tier),
-            tier=provider_tier,
-            capability=ProviderCapability.VISION,
-            job_id=job_id,
-            document_id=document_id,
-        )
-        audit_context.image_count = 1
-
-        try:
-            if self.use_cli:
-                # CLI 模式：让 Claude 读取图像文件
-                result = await self._call_cli_with_file(image_path, prompt)
-            else:
-                # SDK 模式
-                import base64
-                import anthropic
-
-                # 读取图像并转换为 base64
-                image_content = image_path.read_bytes()
-                image_base64 = base64.standard_b64encode(image_content).decode("utf-8")
-
-                # 确定媒体类型
-                suffix = image_path.suffix.lower()
-                media_type_map = {
-                    ".png": "image/png",
-                    ".jpg": "image/jpeg",
-                    ".jpeg": "image/jpeg",
-                    ".gif": "image/gif",
-                    ".webp": "image/webp",
-                }
-                media_type = media_type_map.get(suffix, "image/png")
-
-                client = anthropic.Anthropic()
-                model = self._get_model_name(tier)
-
-                response = client.messages.create(
-                    model=model,
-                    max_tokens=4096,
-                    messages=[{
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": media_type,
-                                    "data": image_base64,
-                                },
-                            },
-                            {"type": "text", "text": prompt}
-                        ],
-                    }],
-                )
-
-                result = response.content[0].text if response.content else ""
-
-            # 记录使用
-            output_tokens = estimate_tokens(result)
-            audit_context.output_tokens = output_tokens
-            self._budget_manager.record_images(1)
-            self._budget_manager.record_output_tokens(output_tokens)
-
-            # 结束审计
-            self._audit_service.end_call(audit_context, success=True)
-
-            return result
-
-        except Exception as e:
-            self._audit_service.end_call(audit_context, success=False, error=str(e))
-            raise
-
     async def chat(
         self,
         messages: list[dict[str, str]],
@@ -1387,6 +1327,9 @@ class LLMService:
 
         # 解析 provider 配置
         resolved = self._resolve_provider_config(provider_id, model_id)
+        if provider_id and not resolved:
+            raise ModelSettingsError("模型服务不存在或已停用，请重新选择")
+        limits = (resolved or {}).get("limits", ModelLimits())
         actual_model = (resolved or {}).get("model_id") if not model_id else model_id
         actual_provider_type = self._effective_provider_type(
             (resolved or {}).get("provider_type", ""),
@@ -1444,6 +1387,7 @@ class LLMService:
                     audit_context=audit_context,
                     estimated_tokens=estimated_tokens,
                     pdf_path=pdf_path,
+                    limits=limits,
                 )
 
             tool_executor = get_tool_executor()
@@ -1484,7 +1428,7 @@ class LLMService:
 
                 response = client.messages.create(
                     model=actual_model,
-                    max_tokens=max_tokens or 8192,
+                    max_tokens=limits.limit(max_tokens or 8192, system_prompt or self.settings.llm.default_system_prompt, messages, tools),
                     system=system_prompt or self.settings.llm.default_system_prompt,
                     tools=tools,
                     messages=messages,
@@ -1585,6 +1529,7 @@ class LLMService:
         audit_context,
         estimated_tokens: int,
         pdf_path: str | None = None,
+        limits: ModelLimits = ModelLimits(),
     ) -> tuple[str, list[dict]]:
         """使用 OpenAI 兼容 adapter 进行带工具的生成
 
@@ -1680,14 +1625,11 @@ class LLMService:
             for round_num in range(max_tool_rounds):
                 request = CompletionRequest(
                     messages=messages,
-                    max_tokens=max_tokens or 8192,
+                    max_tokens=limits.limit(max_tokens or 8192, messages, openai_tools),
                     tools=openai_tools if openai_tools else None,
                     model=model_id,
                 )
-                try:
-                    response = await _stream_collect(request)
-                except Exception as err:
-                    raise
+                response = await _stream_collect(request)
 
                 # 检查是否有工具调用
                 if not response.tool_calls:
@@ -1769,6 +1711,9 @@ class LLMService:
         provider_type: str | None = None,
         api_host: str | None = None,
         api_key: str | None = None,
+        disable_thinking: bool = False,
+        temperature: float | None = None,
+        stream_output: bool = True,
     ) -> AsyncGenerator[str, None]:
         """流式生成文本 - 支持多种 LLM 提供商
 
@@ -1807,26 +1752,18 @@ class LLMService:
         actual_api_key = api_key
         actual_model = model_id
 
-        # 如果提供了 provider_id，尝试从数据库查找提供方配置
-        if provider_id and not provider_type:
-            try:
-                from src.services.database import get_database
-                db = get_database()
-                provider_config = db.get_llm_provider(provider_id)
-                if provider_config:
-                    actual_provider_type = provider_config.get("type") or actual_provider_type
-                    actual_api_host = provider_config.get("apiHost") or actual_api_host
-                    actual_api_key = provider_config.get("apiKey") or actual_api_key
-                    if not actual_model:
-                        active_model = db.get_active_model()
-                        if active_model and active_model.get("providerId") == provider_id:
-                            actual_model = active_model.get("modelId")
-                        else:
-                            models = provider_config.get("models") or []
-                            if models:
-                                actual_model = models[0].get("id") or models[0].get("name")
-            except Exception as e:
-                logger.warning(f"Failed to lookup provider {provider_id}: {e}")
+        if not provider_type and (provider_id or not (api_host or api_key)):
+            resolved = self._resolve_provider_config(provider_id=provider_id, model_id=model_id)
+            if provider_id and not resolved:
+                raise ModelSettingsError("模型服务不存在或已停用，请重新选择")
+            if resolved:
+                actual_api_host = resolved["api_host"] or api_host
+                actual_api_key = resolved["api_key"] or api_key
+                actual_model = resolved["model_id"] or self._get_model_name(tier)
+                actual_provider_type = self._effective_provider_type(
+                    resolved["provider_type"], resolved.get("endpoint_type"), actual_api_host,
+                )
+                max_tokens = resolved.get("limits", ModelLimits()).limit(max_tokens, system_prompt, prompt)
 
         # 开始审计
         provider_tier = ProviderModelTier(tier.value)
@@ -1848,10 +1785,14 @@ class LLMService:
 
             # 如果有自定义 provider 配置，使用 llm_adapters
             # Ollama 不需要 API key，所以特殊处理
-            use_adapter = actual_provider_type and (
-                actual_api_key or actual_provider_type.lower() == "ollama"
+            use_adapter = bool(
+                actual_provider_type
+                and (actual_api_key or actual_provider_type.lower() == "ollama")
             )
-            logger.info(f"[LLM Stream] use_adapter={use_adapter}, actual_provider_type={actual_provider_type}")
+            logger.info(
+                f"[LLM Stream] use_adapter={use_adapter}, "
+                f"actual_provider_type={actual_provider_type}"
+            )
 
             if use_adapter:
                 async for chunk in self._stream_with_adapter(
@@ -1862,6 +1803,9 @@ class LLMService:
                     provider_type=actual_provider_type,
                     api_host=actual_api_host,
                     api_key=actual_api_key,
+                    disable_thinking=disable_thinking,
+                    temperature=temperature,
+                    stream_output=stream_output,
                 ):
                     full_response += chunk
                     yield chunk
@@ -1914,6 +1858,9 @@ class LLMService:
         provider_type: str,
         api_host: str | None,
         api_key: str,
+        disable_thinking: bool = False,
+        temperature: float | None = None,
+        stream_output: bool = True,
     ) -> AsyncGenerator[str, None]:
         """使用 llm_adapters 进行流式生成
 
@@ -1965,13 +1912,45 @@ class LLMService:
                 messages=messages,
                 model=model_id,
                 max_tokens=max_tokens or 8192,
-                stream=True,
+                temperature=temperature,
+                stream=stream_output,
+                extra={"thinking": {"type": "disabled"}} if disable_thinking else {},
             )
 
             # 流式生成
-            async for chunk in adapter.stream(request):
-                if chunk.text:
-                    yield chunk.text
+            #
+            # 只在「一个字都还没吐出来」时重试：已经流出去的内容收不回来，
+            # 重试会让调用方拿到重复的前半段。掐在开头的那种失败（本地代理
+            # 对长 prompt 直接 reset）恰好都落在这个可重试的窗口里。
+            for attempt in range(STREAM_RETRY_ATTEMPTS):
+                emitted = False
+                try:
+                    if not stream_output:
+                        result = await adapter.complete(request)
+                        if result.text:
+                            yield result.text
+                        return
+                    async for chunk in adapter.stream(request):
+                        if chunk.text:
+                            emitted = True
+                            yield chunk.text
+                    break
+                except Exception as e:
+                    last = attempt == STREAM_RETRY_ATTEMPTS - 1
+                    # 部分兼容网关拒绝 thinking 参数。仅在开始输出前明确被拒时去掉一次。
+                    if (not emitted and not last and "thinking" in request.extra
+                            and isinstance(e, AdapterError) and e.status_code in (400, 422)
+                            and "thinking" in str(e).lower()):
+                        request.extra.pop("thinking")
+                        continue
+                    if emitted or last or not _is_transient_stream_error(e):
+                        raise
+                    delay = STREAM_RETRY_BACKOFF[min(attempt, len(STREAM_RETRY_BACKOFF) - 1)]
+                    logger.warning(
+                        f"LLM 流在建立阶段被掐断（{type(e).__name__}），"
+                        f"{delay}s 后重试 {attempt + 2}/{STREAM_RETRY_ATTEMPTS}"
+                    )
+                    await asyncio.sleep(delay)
 
         except AuthenticationError as e:
             logger.error(f"LLM 认证失败 (provider={provider_type}): {e}")

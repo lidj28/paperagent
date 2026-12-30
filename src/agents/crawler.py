@@ -5,7 +5,6 @@ Unified Crawler Agent (v2.0)
 替代原有的 Scout/Collector/Archivist 角色。
 """
 import asyncio
-import warnings
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Any
@@ -84,7 +83,7 @@ class SourceAdapter(ABC):
 class CrawlerConfig(BaseModel):
     """Crawler配置"""
     default_sources: list[str] = Field(
-        default_factory=lambda: ["arxiv", "semantic_scholar", "dblp", "openreview", "acl_anthology", "cvf"]
+        default_factory=lambda: ["arxiv", "semantic_scholar", "dblp", "openreview", "acl_anthology"]
     )
     default_limit: int = 50
     parallel_fetch: bool = True
@@ -578,12 +577,6 @@ def create_default_crawler() -> Crawler:
         pass
 
     try:
-        from src.agents.crawlers.papers_with_code import PapersWithCodeAdapter
-        crawler.register_adapter(PapersWithCodeAdapter())
-    except ImportError:
-        pass
-
-    try:
         from src.agents.crawlers.dblp import DBLPAdapter
         crawler.register_adapter(DBLPAdapter())
     except ImportError:
@@ -602,43 +595,4 @@ def create_default_crawler() -> Crawler:
     except ImportError:
         pass
 
-    try:
-        from src.agents.crawlers.cvf import CVFAdapter
-        crawler.register_adapter(CVFAdapter())
-    except ImportError:
-        pass
-
     return crawler
-
-
-# ==================== 向后兼容 ====================
-
-class BaseCrawlerAdapter(SourceAdapter):
-    """
-    将旧版 BaseCrawler 子类包装为 SourceAdapter
-
-    用于向后兼容，允许现有的爬虫类作为适配器使用。
-    """
-
-    def __init__(self, legacy_crawler: Any):
-        """
-        Args:
-            legacy_crawler: 旧版 BaseCrawler 实例
-        """
-        warnings.warn(
-            f"使用 BaseCrawlerAdapter 包装 {type(legacy_crawler).__name__} 已废弃。"
-            "请将爬虫迁移为 SourceAdapter 实现。",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        self._crawler = legacy_crawler
-
-    @property
-    def source_name(self) -> str:
-        return self._crawler.source_name
-
-    async def fetch_latest(self, max_results: int = 100) -> list[Paper]:
-        return await self._crawler.fetch_latest(max_results)
-
-    async def search(self, query: str, max_results: int = 50) -> list[Paper]:
-        return await self._crawler.search(query, max_results)

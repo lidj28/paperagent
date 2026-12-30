@@ -10,7 +10,7 @@ v2.0增强:
 
 from datetime import datetime
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 import uuid
 
@@ -42,12 +42,24 @@ class QueryIntent(str, Enum):
     GENERAL = "general"             # 一般问答
 
 
+QUOTE_RADIUS = 360
+MAX_SELECTION_RADIUS = 720
+
+
+class SelectionWindow(BaseModel):
+    """PDF.js 给出的同页相邻文本，不含选中原文。空窗口表示选区已覆盖整页。"""
+
+    before: str = Field("", max_length=MAX_SELECTION_RADIUS)
+    after: str = Field("", max_length=MAX_SELECTION_RADIUS)
+
+
 class SelectionContext(BaseModel):
     """选区上下文"""
     model_config = {"extra": "ignore"}
 
     type: SelectionType = Field(..., description="选区类型")
     text: Optional[str] = Field(None, description="选中的文本")
+    context: SelectionWindow | None = None
     page_index: Optional[int] = Field(None, description="页码 (0-indexed)")
     page: Optional[int] = Field(None, description="页码 (0-indexed, frontend alias)")
     bbox: Optional[Any] = Field(None, description="边界框，支持 dict {x0,y0,x1,y1} 或 list [x0,y0,x1,y1]")
@@ -83,7 +95,7 @@ class AttachmentData(BaseModel):
 class AnswerCitation(BaseModel):
     """回答引用 - 支持回跳高亮"""
     element_id: str = Field(..., description="元素ID")
-    page_index: int = Field(0, description="页码 (0-indexed)")
+    page_index: int | None = Field(None, description="页码 (0-indexed)，未定位时为空")
     bbox: Optional[dict] = Field(None, description="边界框 {x0, y0, x1, y1}")
     snippet: Optional[str] = Field(None, description="引用片段")
     confidence: float = Field(1.0, description="置信度 0-1")
@@ -123,6 +135,9 @@ class PDFChatMessage(BaseModel):
     references: list[str] = Field(default_factory=list, description="引用的文档片段 (legacy)")
     blocks: list[dict] = Field(default_factory=list, description="工具调用块")
     selections: Optional[list[dict]] = Field(None, description="引用选区列表")
+    versions: list[dict] = Field(default_factory=list, description="回答历史版本 [{content, blocks, timestamp}]")
+    activeVersion: int = Field(0, description="当前展示的版本下标")
+    kbCitations: list[dict] = Field(default_factory=list, description="知识库引用 [{source, kb_name, page, score, snippet}]")
     timestamp: datetime = Field(default_factory=datetime.now)
 
     class Config:
@@ -139,6 +154,11 @@ class PDFChatSessionInfo(BaseModel):
     message_count: int = 0
     last_message_at: Optional[datetime] = None
     created_at: datetime
+    # 文档库分级分类
+    folder_id: Optional[str] = None
+    tags: list[str] = Field(default_factory=list)
+    pinned: bool = False
+    archived: bool = False
 
     class Config:
         json_encoders = {datetime: lambda v: v.isoformat()}
@@ -147,7 +167,8 @@ class PDFChatSessionInfo(BaseModel):
 class ChatRequest(BaseModel):
     """聊天请求 (v2.0)"""
 
-    message: str = Field(..., min_length=1, description="用户消息")
+    # 允许空消息：只引用不提问也能发送（路由层校验"引用/附件至少有一个"）
+    message: str = Field("", description="用户消息")
     selection: Optional[SelectionContext] = Field(None, description="选区上下文")
     provider_id: Optional[str] = Field(None, description="LLM提供商ID")
     model_id: Optional[str] = Field(None, description="模型ID")
@@ -163,11 +184,10 @@ class ChatRequest(BaseModel):
     mcp_servers: Optional[list[str]] = Field(None, description="选中的MCP服务器列表（manual模式）")
     # Regenerate support
     regenerate: bool = Field(False, description="是否为重新生成（跳过创建用户消息）")
+    regenerate_message_id: Optional[str] = Field(None, description="重新生成时复用的助手消息ID（原地覆盖，旧回答存为历史版本）")
     # Thinking/reasoning support
     reasoning_effort: Optional[str] = Field(None, description="Thinking effort: off/low/medium/high")
     # Assistant context management
-    skill_id: Optional[str] = Field(None, description="临时 Skill ID（行为配置）")
-    assistant_id: Optional[str] = Field(None, description="持久 Assistant ID（记忆 + 对话管理）")
     context_count: Optional[int] = Field(None, description="上下文消息轮数（覆盖默认值）")
     # PDF context control
     enable_pdf_context: bool = Field(True, description="是否启用PDF上下文检索（RAG）")
@@ -176,19 +196,53 @@ class ChatRequest(BaseModel):
     # Selections (quoted text contexts from PDF viewer)
     selections: Optional[list[dict]] = Field(None, description="引用选区列表 [{text, type, page, bbox, ...}]")
     # Context range around quoted selections
-    context_range: Optional[int] = Field(None, description="引用上下文范围: 0=仅引用, 1/2/3/5=±N页, -1=全文")
+    context_range: Optional[int] = Field(None, description="默认自适应, N>=0 为引用页±N页, -1=全文, -3=RAG")
     # Knowledge base integration
     knowledge_base_ids: Optional[list[str]] = Field(None, description="关联的知识库ID列表（用于跨文档检索）")
+    # Web search
+    web_search_enabled: Optional[bool] = Field(None, description="启用内置联网搜索工具，省略时继承助手设置")
+    assistant_id: Optional[str] = Field(None, description="启用的助手 ID（人格/模型/记忆/能力生效）")
+    # 技能包（.claude/skills/）：默认常驻，这两个字段只用来缩小范围或关闭
+    skills_enabled: bool = Field(True, description="是否注入技能包加载工具（load_skill/read_skill_file）")
+    skill_names: Optional[list[str]] = Field(None, description="限定技能目录范围；None=全部技能")
 
 
-class ChatResponse(BaseModel):
-    """聊天响应 (v2.0)"""
-
-    message_id: str
+class QuickAskTurn(BaseModel):
+    role: Literal["user", "assistant"]
     content: str
-    citations: list[AnswerCitation] = Field(default_factory=list)
-    intent: Optional[QueryIntent] = None
-    references: list[str] = []  # Legacy support
+
+
+class QuickAskRequest(BaseModel):
+    """选区速答请求。临时消息不存档，自动方向可使用本地主题词指纹。"""
+
+    action: Literal["explain", "translate", "summarize", "search", "ask"] = "explain"
+    text: str = Field(..., max_length=12000, description="选中的原文")
+    page: int | None = Field(None, ge=1, description="选区页码（1-indexed）")
+    context: SelectionWindow | None = None
+    message: str | None = Field(None, max_length=2000, description="追问内容")
+    history: list[QuickAskTurn] | None = None
+    provider_id: Optional[str] = Field(None, description="LLM提供商ID")
+    model_id: Optional[str] = Field(None, description="模型ID")
+    provider_type: Optional[str] = Field(None, description="Provider类型")
+    api_host: Optional[str] = Field(None, description="API Host URL")
+    api_key: Optional[str] = Field(None, description="API Key")
+    reasoning_effort: Optional[str] = Field(None, description="Thinking effort: off/low/medium/high")
+    web_search: bool = Field(False, description="启用联网搜索（action=search 时自动开启）")
+
+
+class QuickAskPair(BaseModel):
+    question: str = Field(pattern=r"\S", description="用户侧问题（含动作说明）")
+    answer: str = Field(pattern=r"\S", description="助手回答正文")
+    blocks: Optional[list[dict]] = Field(None, description="助手消息块（思考/工具调用）")
+
+
+class QuickAskAttachRequest(QuickAskPair):
+    """把伴随窗口的问答转入正式对话"""
+
+    followups: list[QuickAskPair] = Field(default_factory=list)
+    selection: Optional[dict] = Field(None, description="引用选区 {text, page, ...}")
+    thread_id: Optional[str] = Field(None, description="追加到该对话；为空则新建对话")
+    title: Optional[str] = Field(None, description="新建对话的标题（默认取问题片段）")
 
 
 class SSEEvent(BaseModel):

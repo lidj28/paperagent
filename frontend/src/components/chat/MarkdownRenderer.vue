@@ -14,7 +14,7 @@
  */
 import { computed, ref, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { marked } from 'marked'
-import hljs from 'highlight.js'
+import hljs from '@/utils/hljs'
 import katex from 'katex'
 import { parseAnsi, hasAnsiCodes } from '@/utils/ansi'
 
@@ -56,6 +56,11 @@ renderer.code = function (code: string, infostring?: string): string {
     } catch {
       return `<div class="math-error">Math error: ${escapeHtml(code)}</div>`
     }
+  }
+
+  // Handle 电子单词书卡片（```wordcard，逐行 `字段: 值`，流式友好）
+  if (['wordcard', 'word-card', 'vocab', 'wordbook'].includes(langLower)) {
+    return renderWordCard(code)
   }
 
   // Handle Mermaid diagrams
@@ -497,9 +502,22 @@ function processMath(text: string): string {
 }
 
 // Process citation references [1], [2], etc.
+// 代码内容里的 [1]（如 sys.argv[1]）不是引用，先挖坑保护再还原
 function processCitations(text: string): string {
-  return text.replace(/\[(\d+)\]/g, (_, num) => {
+  const protectedBlocks: string[] = []
+  const stash = (match: string) => {
+    protectedBlocks.push(match)
+    return `${PLACEHOLDER_PREFIX}${protectedBlocks.length - 1}__`
+  }
+
+  let processed = text.replace(/```[\s\S]*?```/g, stash).replace(/`[^`\n]+`/g, stash)
+
+  processed = processed.replace(/\[(\d+)\]/g, (_, num) => {
     return `<span class="citation-ref" data-citation="${num}" title="来源 ${num}">[${num}]</span>`
+  })
+
+  return processed.replace(new RegExp(`${PLACEHOLDER_PREFIX}(\\d+)__`, 'g'), (_, index) => {
+    return protectedBlocks[parseInt(index, 10)] || ''
   })
 }
 
@@ -539,23 +557,76 @@ function postProcessInlineCodeMath(html: string): string {
 
 // ==================== Rendering ====================
 
+/** 完整渲染管线（math + citations + marked + 后处理）——非流式路径，与历史行为一致 */
+function renderFull(src: string): string {
+  let processed = processMath(src)
+  processed = processCitations(processed)
+  let html = marked.parse(processed) as string
+  return postProcessInlineCodeMath(html)
+}
+
+/**
+ * 流式分段缓存：按空行把 markdown 切成块级段，已完成段的 HTML 按源文本缓存，
+ * 每个 chunk 只重新解析最后一个"活动段"。围栏代码块/$$数学块内的空行不切分。
+ */
+const segmentCache = new Map<string, string>()
+
+function splitSegments(src: string): string[] {
+  const lines = src.split('\n')
+  const segments: string[] = []
+  let cur: string[] = []
+  let inFence = false
+  let inMath = false
+
+  for (const line of lines) {
+    if (!inMath && /^\s*(```|~~~)/.test(line)) {
+      inFence = !inFence
+    }
+    if (!inFence) {
+      const dollarPairs = (line.match(/\$\$/g) || []).length
+      if (dollarPairs % 2 === 1) inMath = !inMath
+    }
+    if (!inFence && !inMath && line.trim() === '') {
+      if (cur.length) { segments.push(cur.join('\n')); cur = [] }
+      continue
+    }
+    cur.push(line)
+  }
+  if (cur.length) segments.push(cur.join('\n'))
+  return segments
+}
+
+function renderSegmentCached(seg: string): string {
+  let html = segmentCache.get(seg)
+  if (html === undefined) {
+    html = renderFull(seg)
+    if (segmentCache.size > 500) segmentCache.clear()
+    segmentCache.set(seg, html)
+  }
+  return html
+}
+
 const renderedContent = computed(() => {
   if (!props.content) return ''
 
   try {
-    // 1. Process math first (with code block protection)
-    let processed = processMath(props.content)
+    if (!props.isStreaming) {
+      // 最终/历史渲染：整篇单次解析，输出与改动前完全一致
+      return renderFull(props.content)
+    }
 
-    // 2. Process citations
-    processed = processCitations(processed)
-
-    // 3. Render markdown
-    let html = marked.parse(processed) as string
-
-    // 4. Post-process: fix inline math inside backtick code spans
-    html = postProcessInlineCodeMath(html)
-
-    return html
+    // 流式渲染：已完成段走缓存（含 KaTeX），活动尾段跳过 KaTeX 避免半截公式抖动
+    const segs = splitSegments(props.content)
+    if (segs.length === 0) return ''
+    const head = segs.slice(0, -1).map(renderSegmentCached).join('\n')
+    const tail = segs[segs.length - 1]
+    let tailHtml: string
+    try {
+      tailHtml = marked.parse(processCitations(tail)) as string
+    } catch {
+      tailHtml = escapeHtml(tail)
+    }
+    return head ? head + '\n' + tailHtml : tailHtml
   } catch (e) {
     console.error('Markdown render error:', e)
     return escapeHtml(props.content)
@@ -1031,6 +1102,7 @@ watch(
   () => props.isStreaming,
   async (streaming, wasStreaming) => {
     if (wasStreaming && !streaming) {
+      segmentCache.clear() // 流式段缓存只在流式期间有用
       await nextTick()
       initMermaid()
       initPlantUML()
@@ -1275,6 +1347,181 @@ function escapeAttr(text: string): string {
     .replace(/'/g, '&#39;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+}
+
+/**
+ * 电子单词书卡片：```wordcard 代码块 → 词卡 HTML
+ *
+ * 块内逐行 `字段: 值`，字段可重复（sense / tag / example / example_zh）；
+ * 一个块里可以放多张卡片，遇到新的 `word:` 就切一张。
+ * 之所以用行格式而不是 JSON，是为了流式期间半截内容也能正常渲染。
+ * 支持字段：word / phonetic(ipa) / pos / sense / tag / example / example_zh / note / related
+ */
+interface WordCard {
+  word: string
+  phonetic: string
+  note: string
+  senses: Array<{ pos: string; text: string }>
+  tags: string[]
+  examples: Array<{ en: string; zh: string }>
+  related: string[]
+}
+
+function newWordCard(): WordCard {
+  return { word: '', phonetic: '', note: '', senses: [], tags: [], examples: [], related: [] }
+}
+
+function isEmptyWordCard(c: WordCard): boolean {
+  return !c.word && !c.senses.length && !c.examples.length && !c.note &&
+    !c.phonetic && !c.tags.length && !c.related.length
+}
+
+function renderWordCard(raw: string): string {
+  const cards: WordCard[] = []
+  let card = newWordCard()
+  let currentPos = ''
+
+  for (const line of (raw || '').split('\n')) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*[:：]\s*(.*)$/)
+    if (!m) continue
+    const key = m[1].toLowerCase()
+    const value = m[2].trim()
+    if (!value) continue
+
+    switch (key) {
+      case 'word':
+      case 'term':
+        // 同一个块里的第二张卡：先收掉上一张
+        if (!isEmptyWordCard(card)) {
+          cards.push(card)
+          card = newWordCard()
+          currentPos = ''
+        }
+        card.word = value
+        break
+      case 'phonetic':
+      case 'ipa':
+      case 'pronunciation':
+        card.phonetic = /^[/[]/.test(value) ? value : `/${value}/`
+        break
+      case 'pos':
+      case 'part_of_speech':
+        currentPos = value
+        break
+      case 'sense':
+      case 'meaning':
+      case 'definition':
+        card.senses.push({ pos: currentPos, text: value })
+        break
+      case 'tag':
+      case 'domain':
+        card.tags.push(...value.split(/[|、,，/]/).map(s => s.trim()).filter(Boolean))
+        break
+      case 'example':
+      case 'example_en':
+        card.examples.push({ en: value, zh: '' })
+        break
+      case 'example_zh':
+      case 'example_cn':
+        if (card.examples.length && !card.examples[card.examples.length - 1].zh) {
+          card.examples[card.examples.length - 1].zh = value
+        } else {
+          card.examples.push({ en: '', zh: value })
+        }
+        break
+      case 'note':
+      case 'context':
+        card.note = value
+        break
+      case 'related':
+      case 'synonym':
+      case 'synonyms':
+      case 'antonym':
+      case 'antonyms':
+        card.related.push(...value.split(/[|、,，;；]/).map(s => s.trim()).filter(Boolean))
+        break
+      default:
+        break
+    }
+  }
+  if (!isEmptyWordCard(card)) cards.push(card)
+
+  // 一个字段都没解析出来（模型没按格式走）：退回纯文本，别丢内容
+  if (!cards.length) {
+    return `<pre class="wordcard-raw">${escapeHtml(raw)}</pre>`
+  }
+
+  return cards.map(renderOneWordCard).join('')
+}
+
+function renderOneWordCard(card: WordCard): string {
+  const parts: string[] = []
+  parts.push('<div class="wordcard">')
+
+  parts.push('<div class="wc-head">')
+  parts.push(`<span class="wc-word">${escapeHtml(card.word || '—')}</span>`)
+  if (card.phonetic) parts.push(`<span class="wc-phonetic">${escapeHtml(card.phonetic)}</span>`)
+  for (const tag of card.tags.slice(0, 2)) {
+    parts.push(`<span class="wc-tag">${escapeHtml(tag)}</span>`)
+  }
+  parts.push('<span class="wc-spacer"></span>')
+  parts.push(
+    `<button class="copy-btn wc-copy" data-code="${escapeAttr(wordCardPlainText(card))}" title="复制词卡">` +
+    '<span class="material-symbols-outlined">content_copy</span></button>'
+  )
+  parts.push('</div>')
+
+  if (card.senses.length) {
+    parts.push('<ol class="wc-senses">')
+    for (const s of card.senses) {
+      parts.push('<li class="wc-sense">')
+      if (s.pos) parts.push(`<span class="wc-pos">${escapeHtml(s.pos)}</span>`)
+      parts.push(`<span class="wc-sense-text">${escapeHtml(s.text)}</span>`)
+      parts.push('</li>')
+    }
+    parts.push('</ol>')
+  }
+
+  if (card.note) {
+    parts.push(
+      '<div class="wc-note"><span class="material-symbols-outlined">bookmark</span>' +
+      `<span>${escapeHtml(card.note)}</span></div>`
+    )
+  }
+
+  for (const ex of card.examples) {
+    parts.push('<div class="wc-example">')
+    if (ex.en) parts.push(`<div class="wc-ex-en">${escapeHtml(ex.en)}</div>`)
+    if (ex.zh) parts.push(`<div class="wc-ex-zh">${escapeHtml(ex.zh)}</div>`)
+    parts.push('</div>')
+  }
+
+  if (card.related.length) {
+    parts.push('<div class="wc-related">')
+    for (const r of card.related.slice(0, 8)) {
+      parts.push(`<span class="wc-chip">${escapeHtml(r)}</span>`)
+    }
+    parts.push('</div>')
+  }
+
+  parts.push('</div>')
+  return parts.join('')
+}
+
+/** 词卡复制出去的纯文本形态 */
+function wordCardPlainText(card: WordCard): string {
+
+  const lines: string[] = []
+  lines.push([card.word, card.phonetic].filter(Boolean).join('  '))
+  if (card.tags.length) lines.push(`[${card.tags.join(' / ')}]`)
+  card.senses.forEach((s, i) => lines.push(`${i + 1}. ${s.pos ? s.pos + ' ' : ''}${s.text}`))
+  if (card.note) lines.push(`本文中：${card.note}`)
+  for (const ex of card.examples) {
+    if (ex.en) lines.push(`例：${ex.en}`)
+    if (ex.zh) lines.push(`　　${ex.zh}`)
+  }
+  if (card.related.length) lines.push(`相关：${card.related.join(' | ')}`)
+  return lines.join('\n')
 }
 
 /**
@@ -2693,6 +2940,151 @@ function handleClick(e: MouseEvent) {
   word-wrap: break-word;
   font-size: 0.95rem;
   color: var(--c-text-main);
+}
+
+/* ==================== 电子单词书词卡 ==================== */
+.markdown-renderer :deep(.wordcard) {
+  position: relative;
+  margin: 0.8em 0;
+  padding: 12px 40px 14px 14px;
+  border: 1px solid var(--c-border);
+  border-left: 3px solid var(--c-primary);
+  border-radius: 10px;
+  background: var(--bg-panel);
+}
+
+.markdown-renderer :deep(.wc-head) {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.markdown-renderer :deep(.wc-word) {
+  font-size: 1.12em;
+  font-weight: 700;
+  color: var(--c-text-main);
+  letter-spacing: 0.01em;
+}
+
+.markdown-renderer :deep(.wc-phonetic) {
+  font-family: 'Consolas', 'Menlo', monospace;
+  font-size: 0.85em;
+  color: var(--c-text-muted);
+}
+
+.markdown-renderer :deep(.wc-tag) {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.72em;
+  color: var(--c-primary);
+  background: var(--c-primary-soft);
+  border: 1px solid var(--c-primary-dim);
+  white-space: nowrap;
+}
+
+.markdown-renderer :deep(.wc-spacer) {
+  flex: 1;
+}
+
+.markdown-renderer :deep(.wc-copy) {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 24px;
+  height: 24px;
+  opacity: 0.45;
+}
+
+.markdown-renderer :deep(.wc-copy:hover) {
+  opacity: 1;
+}
+
+.markdown-renderer :deep(.wc-copy .material-symbols-outlined) {
+  font-size: 15px;
+}
+
+.markdown-renderer :deep(.wc-senses) {
+  margin: 8px 0 0 0;
+  padding-left: 1.2em;
+}
+
+.markdown-renderer :deep(.wc-sense) {
+  margin: 3px 0;
+  line-height: 1.6;
+}
+
+.markdown-renderer :deep(.wc-pos) {
+  display: inline-block;
+  margin-right: 6px;
+  font-style: italic;
+  font-size: 0.85em;
+  color: var(--c-secondary);
+}
+
+.markdown-renderer :deep(.wc-note) {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 9px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  font-size: 0.88em;
+  line-height: 1.6;
+  color: var(--c-text-main);
+  background: rgba(127, 127, 127, 0.08);
+}
+
+.markdown-renderer :deep(.wc-note .material-symbols-outlined) {
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--c-primary);
+}
+
+.markdown-renderer :deep(.wc-example) {
+  margin-top: 9px;
+  padding-left: 9px;
+  border-left: 2px solid var(--c-border);
+}
+
+.markdown-renderer :deep(.wc-ex-en) {
+  font-size: 0.9em;
+  line-height: 1.6;
+  color: var(--c-text-main);
+}
+
+.markdown-renderer :deep(.wc-ex-zh) {
+  margin-top: 2px;
+  font-size: 0.85em;
+  line-height: 1.6;
+  color: var(--c-text-muted);
+}
+
+.markdown-renderer :deep(.wc-related) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--c-border);
+}
+
+.markdown-renderer :deep(.wc-chip) {
+  padding: 2px 8px;
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  font-size: 0.78em;
+  color: var(--c-text-muted);
+}
+
+.markdown-renderer :deep(.wordcard-raw) {
+  margin: 0.8em 0;
+  padding: 10px 12px;
+  border: 1px dashed var(--c-border);
+  border-radius: 8px;
+  font-size: 0.85em;
+  white-space: pre-wrap;
+  color: var(--c-text-muted);
 }
 
 /* Paragraphs */

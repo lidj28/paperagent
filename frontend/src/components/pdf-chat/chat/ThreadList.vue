@@ -60,6 +60,14 @@ async function loadThreads() {
   }
 }
 
+/** 后端首轮自动命名后就地更新标题（由 ChatPanel 在 thread_updated 事件时调用） */
+function applyRename(threadId: string, title: string) {
+  const t = threads.value.find(x => x.id === threadId)
+  if (t) t.title = title
+}
+
+defineExpose({ applyRename, reload: loadThreads })
+
 // Create new thread
 async function handleCreateThread() {
   if (!props.sessionId || creating.value) return

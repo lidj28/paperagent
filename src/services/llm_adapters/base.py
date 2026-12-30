@@ -10,9 +10,12 @@
 """
 
 import logging
+import math
 import re
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from enum import Enum
 from typing import Any, AsyncIterator, Optional, Union
 
@@ -224,9 +227,23 @@ class AuthenticationError(AdapterError):
 class RateLimitError(AdapterError):
     """限流错误"""
 
-    def __init__(self, message: str, retry_after: Optional[int] = None, **kwargs):
+    def __init__(self, message: str, retry_after: int | str | None = None, **kwargs):
         super().__init__(message, **kwargs)
-        self.retry_after = retry_after
+        self.retry_after = self._seconds(retry_after)
+
+    @staticmethod
+    def _seconds(value: int | str | None) -> int | None:
+        if value is None:
+            return None
+        try:
+            return max(0, math.ceil(float(value)))
+        except (ValueError, OverflowError):
+            try:
+                deadline = parsedate_to_datetime(str(value))
+                return max(0, math.ceil(deadline.timestamp() - time.time()))
+            except (ValueError, TypeError, OverflowError, OSError):
+                # An invalid timing hint must not mask the 429 itself.
+                return None
 
 
 class InvalidRequestError(AdapterError):
@@ -336,11 +353,6 @@ class LLMAdapter(ABC):
     def _get_default_model(self) -> str:
         """获取默认模型（子类实现）"""
         pass
-
-    def _create_error(self, message: str, status_code: Optional[int] = None) -> AdapterError:
-        """创建适配器错误"""
-        return AdapterError(message, status_code=status_code, adapter_type=self.adapter_type)
-
 
 # =============================================================================
 # 辅助函数

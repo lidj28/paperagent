@@ -7,7 +7,7 @@
  * Supports Ctrl+scroll zoom, PDF outline/TOC sidebar.
  */
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
-import { getPdfUrl, type SessionDetail, type SelectionContext, fetchRegionImageBase64 } from '@/api/pdfChat'
+import { getPdfUrl, quoteWindow, type SessionDetail, type SelectionContext, fetchRegionImageBase64 } from '@/api/pdfChat'
 import { usePdfRenderer, type PdfOutlineItem } from '@/composables/usePdfRenderer'
 import { getParseMethodLabel, usePdfRegions, type Region as StructuredRegion } from '@/composables/usePdfRegions'
 import { useResearchProgress } from '@/composables/useResearchProgress'
@@ -29,6 +29,12 @@ const props = defineProps<{
 const emit = defineEmits<{
   jumped: []
   quickAction: [type: string, prompt?: string]
+  /** 选区速答：交给伴随窗口就地回答（不进主对话） */
+  quickAsk: [payload: {
+    action: 'explain' | 'translate' | 'summarize' | 'search'
+    selection: SelectionContext
+    anchor: { left: number; top: number; right: number; bottom: number } | null
+  }]
   selectionChange: [selection: SelectionContext | null]
 }>()
 
@@ -43,6 +49,7 @@ const {
   pages,
   loadDocument,
   renderPage,
+  releasePage,
   invalidateRenders,
   zoomIn,
   zoomOut,
@@ -60,7 +67,10 @@ const showPopup = ref(false)
 const popupPos = ref({ x: 0, y: 0 })
 const selectedText = ref('')
 const selectedPage = ref(0)
+const selectedContext = ref<SelectionContext['context']>()
 const popupBelow = ref(false)
+/** 选区在视口中的矩形：伴随窗口据此贴着选区弹出（popupPos 是容器相对坐标，不能直接用） */
+const selectionViewportRect = ref<{ left: number; top: number; right: number; bottom: number } | null>(null)
 
 // Highlight regions for quoted text (temporary, before quote is confirmed)
 interface HighlightRegion {
@@ -231,7 +241,8 @@ function setPageRef(pageNum: number, el: HTMLDivElement | null) {
 }
 
 /**
- * Render pages that are visible in the scroll viewport
+ * Render pages that are visible in the scroll viewport,
+ * and release bitmaps of pages far outside it (P2-1 内存回收)
  */
 function renderVisiblePages() {
   if (!viewerContainer.value) return
@@ -239,6 +250,11 @@ function renderVisiblePages() {
   const scrollTop = container.scrollTop
   const viewHeight = container.clientHeight
   const viewBottom = scrollTop + viewHeight
+  // 回收阈值：视口外 3 屏
+  const releaseMargin = viewHeight * 3
+
+  // 每轮扫描前构建 rendered 状态索引，避免循环内 O(n) find
+  const renderedMap = new Map(pages.value.map(p => [p.pageNumber, p.rendered]))
 
   // Find visible pages by checking each page element position
   for (const [pageNum, refs] of pageRefs.value.entries()) {
@@ -252,21 +268,32 @@ function renderVisiblePages() {
     const isVisible = pageBottom > (scrollTop - 500) && pageTop < (viewBottom + 500)
 
     if (isVisible) {
-      const pageInfo = pages.value.find(p => p.pageNumber === pageNum)
-      if (!pageInfo?.rendered) {
+      if (!renderedMap.get(pageNum)) {
         renderPage(pageNum, refs.canvas, refs.textLayer)
+      }
+    } else {
+      // 远离视口的已渲染页面：释放位图，滚回来时再渲染
+      const isFar = pageBottom < (scrollTop - releaseMargin) || pageTop > (viewBottom + releaseMargin)
+      if (isFar && renderedMap.get(pageNum)) {
+        releasePage(pageNum, refs.canvas, refs.textLayer)
       }
     }
   }
 }
 
 /**
- * Handle scroll for lazy rendering and current page tracking
+ * Handle scroll for lazy rendering and current page tracking (rAF 合帧)
  */
+let scrollRafPending = false
 function handleScroll() {
   hoveredRegion.value = null
-  renderVisiblePages()
-  updateCurrentPage()
+  if (scrollRafPending) return
+  scrollRafPending = true
+  requestAnimationFrame(() => {
+    scrollRafPending = false
+    renderVisiblePages()
+    updateCurrentPage()
+  })
 }
 
 /**
@@ -337,35 +364,90 @@ function handleOutlineClick(item: PdfOutlineItem) {
 /**
  * Handle text selection in the text layer
  */
+function cleanPdfText(text: string) {
+  return text.replace(/[\u00ad\u200B\uFEFF]/g, '')
+    .replace(/([A-Za-z]{2})-[ \t]*\r?\n\s*(?=[a-z])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+// 快速问答保留一份候选范围，具体发给模型的句子由后端按本轮动作裁剪。
+const QUICK_RADIUS = 720
+
+/** 以原生 Range 两端为准，沿 PDF.js 文本层截取同页原文，保留换行分隔。 */
+function readPdfSelection(layer: Element, range: Range, selection: Selection): {
+  text: string
+  context?: SelectionContext['context']
+} {
+  if (!layer.contains(range.endContainer)) {
+    return { text: cleanPdfText(selection.toString()), context: { before: '', after: '' } }
+  }
+  if (range.startContainer.nodeType !== Node.TEXT_NODE ||
+      range.endContainer.nodeType !== Node.TEXT_NODE) {
+    return { text: cleanPdfText(selection.toString()) }
+  }
+
+  const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+    acceptNode: node => (node.nodeType === Node.TEXT_NODE || node.nodeName === 'BR')
+      ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP,
+  })
+  const piece = (node: Node) => node.nodeName === 'BR' ? '\n' : (node.nodeValue || '')
+  // Chrome 的 Selection.toString() 会丢掉 PDF.js 文本行之间的 BR，导致
+  // 相邻单词粘在一起，也会让换行断词保留多余的连字符。
+  function selected() {
+    const { startContainer, endContainer, startOffset, endOffset } = range
+    if (startContainer === endContainer) return piece(startContainer).slice(startOffset, endOffset)
+    const parts = [piece(startContainer).slice(startOffset)]
+    walker.currentNode = startContainer
+    while (walker.nextNode() && walker.currentNode !== endContainer) {
+      parts.push(piece(walker.currentNode))
+    }
+    parts.push(piece(endContainer).slice(0, endOffset))
+    return parts.join('')
+  }
+
+  function read(before: boolean) {
+    walker.currentNode = before ? range.startContainer : range.endContainer
+    const anchor = walker.currentNode.nodeValue || ''
+    let text = before ? anchor.slice(0, range.startOffset) : anchor.slice(range.endOffset)
+    while (text.length < QUICK_RADIUS) {
+      const node = before ? walker.previousNode() : walker.nextNode()
+      if (!node) break
+      text = before ? piece(node) + text : text + piece(node)
+    }
+    // 避免截断非 BMP 数学符号的一半，导致后端无法解析请求。
+    return cleanPdfText(before
+      ? text.slice(-QUICK_RADIUS).replace(/^[\uDC00-\uDFFF]/, '')
+      : text.slice(0, QUICK_RADIUS).replace(/[\uD800-\uDBFF]$/, ''))
+  }
+  return { text: cleanPdfText(selected()), context: { before: read(true), after: read(false) } }
+}
+
 function handleMouseUp(_event: MouseEvent) {
   const selection = window.getSelection()
-  if (!selection || selection.isCollapsed || !selection.toString().trim()) {
-    return
-  }
+  if (!selection?.rangeCount || selection.isCollapsed) return
 
-  const text = selection.toString().trim()
-  if (!text) return
-
-  // Clean up text: remove zero-width chars, fix hyphenated breaks, collapse whitespace
-  selectedText.value = text
-    .replace(/[\u200B\u200C\u200D\uFEFF]/g, '')     // zero-width chars from PDF.js
-    .replace(/(\w)-\s*\n\s*(\w)/g, '$1$2')           // hyphenated line breaks
-    .replace(/([^\n])\n([^\n])/g, '$1 $2')            // single newline → space
-    .replace(/\s{2,}/g, ' ')                          // collapse runs of spaces
-    .trim()
-
-  // Determine which page the selection is on
-  const anchorNode = selection.anchorNode
-  const pageEl = (anchorNode as Element)?.closest?.('[data-page]') ||
-                 (anchorNode?.parentElement)?.closest?.('[data-page]')
-  if (pageEl) {
-    selectedPage.value = parseInt(pageEl.getAttribute('data-page') || '1')
-  }
-
-  // Position popup near selection — capture geometry before clearing native selection
   const range = selection.getRangeAt(0)
+  const start = range.startContainer
+  const element = start instanceof Element ? start : start.parentElement
+  const layer = element?.closest('.textLayer')
+  const pageEl = layer?.closest<HTMLElement>('[data-page]')
+  if (!layer || !pageEl || !viewerContainer.value?.contains(pageEl)) return
+  const { text, context } = readPdfSelection(layer, range, selection)
+  if (!text) return
+  selectedText.value = text
+  selectedPage.value = Number(pageEl.dataset.page)
+  selectedContext.value = context
+  pendingHighlight.value = null
+
   const rect = range.getBoundingClientRect()
   const containerRect = viewerContainer.value?.getBoundingClientRect()
+  selectionViewportRect.value = {
+    left: rect.left,
+    top: rect.top,
+    right: rect.right,
+    bottom: rect.bottom,
+  }
 
   // Save highlight rects from current selection before clearing
   saveSelectionHighlight()
@@ -374,7 +456,7 @@ function handleMouseUp(_event: MouseEvent) {
   window.getSelection()?.removeAllRanges()
 
   if (containerRect) {
-    const x = rect.left - containerRect.left + rect.width / 2
+    const x = Math.max(120, Math.min(containerRect.width - 120, rect.left - containerRect.left + rect.width / 2))
     const y = rect.top - containerRect.top
     // Show above selection if enough room, otherwise below
     const popupHeight = 40 // approximate popup height
@@ -402,6 +484,7 @@ function handleQuote() {
     text: selectedText.value,
     type: 'text',
     page: selectedPage.value - 1, // 0-indexed
+    context: quoteWindow(selectedContext.value),
     highlightRects: hl ? hl.rects : undefined,
     captureScale: hl ? scale.value : undefined,
   })
@@ -409,25 +492,25 @@ function handleQuote() {
   showPopup.value = false
 }
 
-function handleQuickActionFromPopup(action: string) {
+/**
+ * 选区速答：不进主对话输入框，交给伴随窗口就地回答。
+ * 临时高亮保留（不 clear pendingHighlight），让用户知道浮窗在讲哪一段。
+ */
+function handleQuickAsk(action: 'explain' | 'translate' | 'summarize' | 'search') {
   if (!selectedText.value) return
-  // First set the selection context with highlight rects
   const hl = pendingHighlight.value
-  emit('selectionChange', {
-    text: selectedText.value,
-    type: 'text',
-    page: selectedPage.value - 1,
-    highlightRects: hl ? hl.rects : undefined,
-    captureScale: hl ? scale.value : undefined,
+  emit('quickAsk', {
+    action,
+    selection: {
+      text: selectedText.value,
+      type: 'text',
+      page: selectedPage.value - 1,
+      context: selectedContext.value,
+      highlightRects: hl ? hl.rects : undefined,
+      captureScale: hl ? scale.value : undefined,
+    },
+    anchor: selectionViewportRect.value,
   })
-  pendingHighlight.value = null
-  // Then emit the quick action
-  const prompts: Record<string, string> = {
-    explain: `请解释以下内容：\n"${selectedText.value}"`,
-    translate: `请将以下内容翻译为中文：\n"${selectedText.value}"`,
-    summarize: `请总结以下内容的要点：\n"${selectedText.value}"`,
-  }
-  emit('quickAction', action, prompts[action] || selectedText.value)
   showPopup.value = false
 }
 
@@ -778,8 +861,10 @@ function scrollToHighlight(page: number, rects?: { left: number; top: number; wi
 defineExpose({ scrollToHighlight })
 
 const cancelModelButton = ref<HTMLButtonElement | null>(null)
+const skipNextWarning = ref(false)
 watch(pendingParseMethod, async method => {
   if (method) {
+    skipNextWarning.value = false
     await nextTick()
     cancelModelButton.value?.focus()
   }
@@ -981,14 +1066,17 @@ function handleContainerClick(event: MouseEvent) {
         <button class="popup-btn" title="引用到对话" @click="handleQuote">
           <span class="material-symbols-outlined">format_quote</span>
         </button>
-        <button class="popup-btn" title="解释" @click="handleQuickActionFromPopup('explain')">
+        <button class="popup-btn" title="解释（浮窗速答）" @click="handleQuickAsk('explain')">
           <span class="material-symbols-outlined">psychology</span>
         </button>
-        <button class="popup-btn" title="翻译" @click="handleQuickActionFromPopup('translate')">
+        <button class="popup-btn" title="翻译（浮窗速答）" @click="handleQuickAsk('translate')">
           <span class="material-symbols-outlined">translate</span>
         </button>
-        <button class="popup-btn" title="总结" @click="handleQuickActionFromPopup('summarize')">
+        <button class="popup-btn" title="总结（浮窗速答）" @click="handleQuickAsk('summarize')">
           <span class="material-symbols-outlined">summarize</span>
+        </button>
+        <button class="popup-btn" title="搜索相关资料（联网）" @click="handleQuickAsk('search')">
+          <span class="material-symbols-outlined">travel_explore</span>
         </button>
         <button class="popup-btn" title="摘录到课题" aria-label="摘录到课题" @click="rememberPage(true)">
           <span class="material-symbols-outlined">bookmark_add</span>
@@ -1023,9 +1111,12 @@ function handleContainerClick(event: MouseEvent) {
             <template v-else>Pix2Text 会从第 {{ currentPage }} 页开始，逐页识别整份 PDF，共 {{ totalPages }} 页。可随时停止后续页面。</template>
             首次使用可能需要下载模型。识别会占用更多内存或显存，处理时间取决于页数和设备。
           </p>
+          <label class="dw-remember"><input v-model="skipNextWarning" type="checkbox" />
+            此设备下次使用 {{ getParseMethodLabel(pendingParseMethod) }} 时不再提醒
+          </label>
           <div class="dw-actions">
             <button ref="cancelModelButton" class="dw-btn dw-cancel" @click="pendingParseMethod = null">取消</button>
-            <button class="dw-btn dw-confirm" @click="confirmDurationWarning">确认使用</button>
+            <button class="dw-btn dw-confirm" @click="confirmDurationWarning(skipNextWarning)">确认使用</button>
           </div>
         </div>
       </div>
@@ -1189,6 +1280,11 @@ function handleContainerClick(event: MouseEvent) {
 </template>
 
 <style scoped>
+.dw-remember {
+  display: block;
+  margin: 0 0 16px;
+  font-size: 13px;
+}
 .structure-empty-hint {
   position: fixed;
   top: 50%;
@@ -1213,7 +1309,6 @@ function handleContainerClick(event: MouseEvent) {
 }
 
 .pdf-viewer {
-  container-type: inline-size;
   width: 100%;
   height: 100%;
   position: relative;
@@ -1847,7 +1942,8 @@ function handleContainerClick(event: MouseEvent) {
   border: var(--border-accent);
   border-radius: 8px;
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
-  z-index: 100;
+  /* 新选区的工具栏需要能盖住仍然打开的伴随窗口。 */
+  z-index: 3001;
 }
 
 .selection-popup.below {
@@ -1882,10 +1978,12 @@ function handleContainerClick(event: MouseEvent) {
 /* Bottom Bar */
 .pdf-bottom-bar {
   display: flex;
+  container-type: inline-size;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 0 10px;
-  height: 32px;
+  padding: 4px 10px;
+  min-height: 32px;
   background: var(--bg-panel);
   border-top: var(--border-base);
   font-size: 0.7rem;

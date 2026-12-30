@@ -29,13 +29,6 @@ from src.services.resilience import (
     resilient,
     get_circuit_registry,
 )
-from src.services.batch_processor import (
-    BatchProcessor,
-    BatchResult,
-    PaperBatchProcessor,
-    get_paper_processor,
-    parallel_map,
-)
 from src.services.health import (
     HealthChecker,
     HealthStatus,
@@ -43,16 +36,6 @@ from src.services.health import (
     SystemHealth,
     get_health_checker,
     get_health_endpoint,
-)
-from src.services.tracing import (
-    TracingService,
-    MetricsCollector,
-    get_tracing_service,
-    get_metrics_collector,
-    init_observability,
-    traced,
-    async_traced,
-    timed,
 )
 from src.services.document_parser import (
     DocumentParser,
@@ -70,7 +53,6 @@ from src.services.llm_provider import (
     BudgetConfig,
     BudgetManager,
     BudgetUsage,
-    BudgetExceededError,
     CallContext,
     Message,
     ContentBlock,
@@ -84,20 +66,6 @@ from src.services.llm_provider import (
 from src.services.llm_audit import (
     LLMAuditService,
     get_llm_audit_service,
-)
-# Module C: 采集管道服务
-from src.services.collection_pipeline import (
-    SourcePriority,
-    SourceConfig,
-    CollectionConfig,
-    CollectionResult,
-    CollectionPipeline,
-    CleanupResult,
-    StorageCleanupService,
-    get_collection_pipeline,
-    get_cleanup_service,
-    get_enabled_sources,
-    DEFAULT_SOURCE_CONFIGS,
 )
 
 __all__ = [
@@ -134,12 +102,6 @@ __all__ = [
     "timeout",
     "resilient",
     "get_circuit_registry",
-    # Batch Processor
-    "BatchProcessor",
-    "BatchResult",
-    "PaperBatchProcessor",
-    "get_paper_processor",
-    "parallel_map",
     # Health
     "HealthChecker",
     "HealthStatus",
@@ -147,15 +109,6 @@ __all__ = [
     "SystemHealth",
     "get_health_checker",
     "get_health_endpoint",
-    # Tracing (v2.0)
-    "TracingService",
-    "MetricsCollector",
-    "get_tracing_service",
-    "get_metrics_collector",
-    "init_observability",
-    "traced",
-    "async_traced",
-    "timed",
     # Document Parser (Unstructured)
     "DocumentParser",
     "DocumentParserConfig",
@@ -170,7 +123,6 @@ __all__ = [
     "BudgetConfig",
     "BudgetManager",
     "BudgetUsage",
-    "BudgetExceededError",
     "CallContext",
     "Message",
     "ContentBlock",
@@ -182,16 +134,4 @@ __all__ = [
     # Module B: LLM 审计服务
     "LLMAuditService",
     "get_llm_audit_service",
-    # Module C: 采集管道服务
-    "SourcePriority",
-    "SourceConfig",
-    "CollectionConfig",
-    "CollectionResult",
-    "CollectionPipeline",
-    "CleanupResult",
-    "StorageCleanupService",
-    "get_collection_pipeline",
-    "get_cleanup_service",
-    "get_enabled_sources",
-    "DEFAULT_SOURCE_CONFIGS",
 ]

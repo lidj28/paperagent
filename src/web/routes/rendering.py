@@ -5,7 +5,7 @@
 import json
 import logging
 from urllib.parse import quote
-from fastapi import APIRouter, HTTPException, Query, UploadFile, File
+from fastapi import APIRouter, HTTPException, UploadFile, File
 from fastapi.responses import Response
 from pydantic import BaseModel
 from typing import Literal, Optional
@@ -271,64 +271,11 @@ async def set_preference(req: SetPreferenceRequest):
 
 
 # ==================== Code Execution Routes ====================
-
-class CodeExecutionRequest(BaseModel):
-    code: str
-    language: Literal["python", "javascript", "shell"] = "python"
-    timeout_seconds: int = 30
-    stdin: Optional[str] = None
-    session_id: Optional[str] = None
-    message_id: Optional[str] = None
-
-
-def _get_code_executor():
-    from src.services.code_executor import CodeExecutorService
-    return CodeExecutorService()
-
-
-@router.post("/code/execute")
-async def execute_code(req: CodeExecutionRequest):
-    """执行代码"""
-    from src.services.code_executor import CodeExecutionRequest as ExecRequest
-
-    executor = _get_code_executor()
-    exec_req = ExecRequest(
-        code=req.code,
-        language=req.language,
-        timeout_seconds=req.timeout_seconds,
-        stdin=req.stdin,
-        session_id=req.session_id,
-        message_id=req.message_id,
-    )
-    result = await executor.execute(exec_req)
-    return result.model_dump()
-
-
-@router.get("/code/execute/{job_id}")
-async def get_code_execution(job_id: str):
-    """获取代码执行结果"""
-    executor = _get_code_executor()
-    result = executor.get_job(job_id)
-    if not result:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return result.model_dump()
-
-
-@router.get("/code/session/{session_id}")
-async def list_code_executions(session_id: str, limit: int = 50):
-    """按会话列出代码执行历史"""
-    executor = _get_code_executor()
-    return executor.list_by_session(session_id, limit=limit)
-
-
-@router.delete("/code/execute/{job_id}")
-async def cleanup_code_execution(job_id: str):
-    """清理代码执行任务文件"""
-    executor = _get_code_executor()
-    success = executor.cleanup_job(job_id)
-    if not success:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return {"status": "cleaned"}
+#
+# 已移除。这里曾有四条**无鉴权**的任意代码执行端点（POST /code/execute 等），
+# 前端从未调用过 —— 死 API，活 RCE。代码执行现在统一收口到
+# src/services/sandbox，且只能经由 LLM 工具（execute_code / run_skill_script）
+# 触发，每次都要用户批准。不再对外暴露任何 HTTP 执行入口。
 
 
 # ==================== PlantUML Routes ====================
@@ -442,14 +389,6 @@ async def delete_export(filename: str):
 
 # ==================== Image Processing Routes ====================
 
-class ImageResizeRequest(BaseModel):
-    width: Optional[int] = None
-    height: Optional[int] = None
-    maintain_aspect: bool = True
-    output_format: Optional[str] = None
-    quality: int = 85
-
-
 def _get_image_processor():
     from src.services.image_processor import ImageProcessorService
     return ImageProcessorService()
@@ -496,4 +435,3 @@ async def get_image_info(file: UploadFile = File(...)):
     except Exception as e:
         logger.exception("Failed to get image info")
         raise HTTPException(status_code=500, detail=str(e))
-

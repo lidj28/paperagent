@@ -6,6 +6,7 @@
 import asyncio
 import json
 import logging
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
@@ -23,11 +24,19 @@ from src.models.knowledge_base import (
     SearchResult,
     UpdateKnowledgeBaseRequest,
 )
-from src.services.knowledge_base import get_knowledge_base_service
+from src.services.knowledge_base import close_knowledge_base_service, get_knowledge_base_service
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/kb", tags=["knowledge-base"])
+@asynccontextmanager
+async def _lifespan(app):
+    try:
+        yield
+    finally:
+        close_knowledge_base_service()
+
+
+router = APIRouter(prefix="/api/kb", tags=["knowledge-base"], lifespan=_lifespan)
 
 
 # =============================================================================
@@ -97,7 +106,8 @@ async def update_knowledge_base(base_id: str, request: UpdateKnowledgeBaseReques
         ok = service.update_knowledge_base(base_id, updates)
         if not ok:
             raise HTTPException(status_code=404, detail="知识库不存在")
-        return {"success": True, "message": "知识库已更新"}
+        return {"success": True, "message": "知识库已更新",
+                "base": KnowledgeBaseResponse(**service.get_knowledge_base(base_id))}
     except HTTPException:
         raise
     except Exception as e:
@@ -399,6 +409,7 @@ async def search(request: SearchRequest):
         service = get_knowledge_base_service()
 
         all_results = []
+        retrieval = {}
 
         for bid in request.base_ids:
             results = await service.search(
@@ -406,6 +417,7 @@ async def search(request: SearchRequest):
                 query=request.query,
                 top_k=request.top_k,
                 threshold=request.threshold,
+                retrieval=retrieval,
             )
             all_results.extend(results)
 
@@ -418,6 +430,7 @@ async def search(request: SearchRequest):
             query=request.query,
             results=[SearchResult(**r) for r in all_results],
             total=len(all_results),
+            retrieval=retrieval,
         )
     except HTTPException:
         raise

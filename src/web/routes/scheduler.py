@@ -6,31 +6,54 @@
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 router = APIRouter(prefix="/api/scheduler", tags=["scheduler"])
 
 
 # ==================== Request Models ====================
 
-class CreateTaskRequest(BaseModel):
+class TaskTiming(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cron: Optional[str] = None
+    intervalHours: Optional[int] = Field(None, ge=1, le=8760, strict=True)
+
+    @field_validator("cron")
+    @classmethod
+    def valid_schedule(cls, value):
+        if value is not None:
+            from apscheduler.triggers.cron import CronTrigger
+            CronTrigger.from_crontab(value)
+        return value
+
+    @field_validator("params", check_fields=False)
+    @classmethod
+    def bounded_triage(cls, value):
+        if value and "max_papers" in value:
+            count = value["max_papers"]
+            if type(count) is not int or not 1 <= count <= 100:
+                raise ValueError("每次快筛上限为 1 至 100 篇")
+        if value and "concurrency" in value:
+            concurrency = value["concurrency"]
+            if type(concurrency) is not int or not 1 <= concurrency <= 4:
+                raise ValueError("快筛并发数为 1 到 4 的整数")
+        return value
+
+
+class CreateTaskRequest(TaskTiming):
     name: str
     description: str = ""
     taskType: str = "crawl"
-    cron: Optional[str] = None
-    intervalHours: Optional[int] = None
     enabled: bool = True
     params: dict = {}
     subscriptionId: Optional[str] = None
     profileId: Optional[str] = None
 
 
-class UpdateTaskRequest(BaseModel):
+class UpdateTaskRequest(TaskTiming):
     name: Optional[str] = None
     description: Optional[str] = None
     taskType: Optional[str] = None
-    cron: Optional[str] = None
-    intervalHours: Optional[int] = None
     enabled: Optional[bool] = None
     params: Optional[dict] = None
     subscriptionId: Optional[str] = None
@@ -52,9 +75,7 @@ async def start_scheduler():
     """启动调度器"""
     from src.services.scheduler import get_scheduler
     scheduler = get_scheduler()
-    if scheduler.is_running:
-        return {"success": True, "message": "调度器已在运行"}
-    scheduler.start()
+    await scheduler.set_enabled(True)
     return {"success": True, "message": "调度器已启动"}
 
 
@@ -63,9 +84,7 @@ async def stop_scheduler():
     """停止调度器"""
     from src.services.scheduler import get_scheduler
     scheduler = get_scheduler()
-    if not scheduler.is_running:
-        return {"success": True, "message": "调度器未运行"}
-    scheduler.stop()
+    await scheduler.set_enabled(False)
     return {"success": True, "message": "调度器已停止"}
 
 
@@ -85,7 +104,10 @@ async def create_task(req: CreateTaskRequest):
     """创建新任务"""
     from src.services.scheduler import get_scheduler
     scheduler = get_scheduler()
-    task = scheduler.create_task(req.model_dump())
+    try:
+        task = scheduler.create_task(req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not task:
         raise HTTPException(status_code=500, detail="创建任务失败")
     return {"task": scheduler._format_task_for_frontend(task)}
@@ -96,8 +118,14 @@ async def update_task(task_id: str, req: UpdateTaskRequest):
     """更新任务"""
     from src.services.scheduler import get_scheduler
     scheduler = get_scheduler()
-    updates = {k: v for k, v in req.model_dump().items() if v is not None}
-    task = scheduler.update_task(task_id, updates)
+    updates = req.model_dump(exclude_unset=True)
+    nullable = {"cron", "intervalHours", "subscriptionId", "profileId"}
+    if not updates or any(v is None and k not in nullable for k, v in updates.items()):
+        raise HTTPException(status_code=422, detail="请提供有效的任务设置")
+    try:
+        task = scheduler.update_task(task_id, updates)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     return {"task": scheduler._format_task_for_frontend(task)}
@@ -118,6 +146,8 @@ async def run_task(task_id: str):
     """立即执行指定任务"""
     from src.services.scheduler import get_scheduler
     scheduler = get_scheduler()
+    if not scheduler.get_task(task_id):
+        raise HTTPException(status_code=404, detail="任务不存在")
     result = await scheduler.execute_task(task_id)
     return {"task_id": task_id, "result": result}
 
@@ -127,7 +157,12 @@ async def enable_task(task_id: str):
     """启用任务"""
     from src.services.scheduler import get_scheduler
     scheduler = get_scheduler()
-    success = scheduler.enable_task(task_id)
+    try:
+        success = scheduler.update_task(task_id, {"enabled": True}) is not None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not success:
+        raise HTTPException(status_code=404, detail="任务不存在")
     return {"task_id": task_id, "enabled": success}
 
 
@@ -137,10 +172,20 @@ async def disable_task(task_id: str):
     from src.services.scheduler import get_scheduler
     scheduler = get_scheduler()
     success = scheduler.disable_task(task_id)
+    if not success:
+        raise HTTPException(status_code=404, detail="任务不存在")
     return {"task_id": task_id, "disabled": success}
 
 
 # ==================== Logs ====================
+
+@router.get("/digests/{report_id}")
+async def get_digest(report_id: str):
+    from src.services.scheduler import get_scheduler
+    report = get_scheduler().db.get_report(report_id)
+    if not report or report["report_type"] != "daily_digest":
+        raise HTTPException(status_code=404, detail="摘要不存在或已删除")
+    return {key: report[key] for key in ("id", "title", "content", "paper_count", "created_at")}
 
 @router.get("/logs")
 async def get_logs(
@@ -157,8 +202,10 @@ async def get_logs(
     actual_limit = page_size
     offset = (page - 1) * page_size
 
+    if status == "success":
+        status = "completed"
     logs = scheduler.get_logs(task_id=task_id, status=status, limit=actual_limit, offset=offset)
-    total = scheduler.get_log_count(task_id)
+    total = scheduler.get_log_count(task_id, status)
 
     return {
         "logs": logs,

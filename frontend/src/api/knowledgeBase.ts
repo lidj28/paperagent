@@ -22,10 +22,17 @@ export interface KBBaseResponse {
   reranker_model_id?: string
   reranker_provider_id?: string
   reranker_base_url?: string
-  reranker_api_key?: string
+  reranker_api_key_configured?: boolean
   query_rewrite_enabled?: boolean
   index_type?: string
-  enable_graph_rag?: boolean
+  embedding_provider_id?: string
+  embedding_model_id?: string
+  embedding_base_url?: string
+  embedding_api_key_configured?: boolean
+  dimensions?: number
+  vector_backend?: string
+  qdrant_url?: string
+  qdrant_api_key_configured?: boolean
   document_count: number
   created_at: string
   updated_at: string
@@ -76,15 +83,7 @@ export async function listBases(limit = 50, offset = 0): Promise<{
 /**
  * 创建知识库
  */
-export async function createBase(data: {
-  name: string
-  description?: string
-  chunk_size?: number
-  chunk_overlap?: number
-  chunk_method?: string
-  top_k?: number
-  threshold?: number
-}): Promise<{ success: boolean; base: KBBaseResponse }> {
+export async function createBase(data: KBSettings & { name: string }): Promise<{ success: boolean; base: KBBaseResponse }> {
   const response = await api.post('/kb/bases', data)
   return response.data
 }
@@ -104,7 +103,15 @@ export async function getBase(baseId: string): Promise<{
 /**
  * 更新知识库
  */
-export async function updateBase(baseId: string, data: {
+export interface KBSettings {
+  vector_backend?: string
+  qdrant_url?: string
+  qdrant_api_key?: string
+  embedding_provider_id?: string
+  embedding_model_id?: string
+  embedding_base_url?: string
+  embedding_api_key?: string
+  dimensions?: number
   name?: string
   description?: string
   chunk_size?: number
@@ -121,8 +128,11 @@ export async function updateBase(baseId: string, data: {
   reranker_api_key?: string
   query_rewrite_enabled?: boolean
   index_type?: string
-  enable_graph_rag?: boolean
-}): Promise<{ success: boolean; message: string }> {
+}
+
+export async function updateBase(baseId: string, data: KBSettings): Promise<{
+  success: boolean; message: string; base: KBBaseResponse
+}> {
   const response = await api.patch(`/kb/bases/${baseId}`, data)
   return response.data
 }
@@ -193,32 +203,6 @@ export async function importDirectory(
   recursive: boolean = true,
 ): Promise<{ success: boolean; queued: number; skipped: number; files: any[] }> {
   const response = await api.post(`/kb/bases/${baseId}/directory`, { path, recursive })
-  return response.data
-}
-
-/**
- * 列出知识库条目
- */
-export async function listItems(baseId: string): Promise<{
-  success: boolean
-  items: KBItemResponse[]
-  total: number
-}> {
-  const response = await api.get(`/kb/bases/${baseId}/items`)
-  return response.data
-}
-
-/**
- * 查询条目处理状态
- */
-export async function getItemStatus(baseId: string, itemId: string): Promise<{
-  success: boolean
-  status: string
-  progress: number
-  error?: string
-  chunk_count?: number
-}> {
-  const response = await api.get(`/kb/bases/${baseId}/items/${itemId}/status`)
   return response.data
 }
 
@@ -306,6 +290,7 @@ export async function search(
   query: string
   results: KBSearchResult[]
   total: number
+  retrieval?: Record<string, 'qdrant' | 'faiss' | 'numpy' | 'keyword'>
 }> {
   const response = await api.post('/kb/search', {
     query,
@@ -313,45 +298,5 @@ export async function search(
     top_k: topK,
     threshold,
   })
-  return response.data
-}
-
-// ==================== Graph RAG ====================
-
-export interface GraphNode {
-  id: string
-  name: string
-  type: string
-  chunkCount: number
-  properties?: Record<string, unknown>
-}
-
-export interface GraphEdge {
-  id: string
-  source: string
-  target: string
-  relation: string
-}
-
-/**
- * 获取知识图谱可视化数据
- */
-export async function getGraph(baseId: string, limit = 500): Promise<{
-  success: boolean
-  nodes: GraphNode[]
-  edges: GraphEdge[]
-}> {
-  const response = await api.get(`/kb/bases/${baseId}/graph`, { params: { limit } })
-  return response.data
-}
-
-/**
- * 获取实体关联的 chunks
- */
-export async function getEntityChunks(baseId: string, entityId: string): Promise<{
-  success: boolean
-  chunks: Array<{ chunk_id: string; content: string; item_id: string; page?: number }>
-}> {
-  const response = await api.get(`/kb/bases/${baseId}/graph/entity/${entityId}/chunks`)
   return response.data
 }

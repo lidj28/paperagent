@@ -5,36 +5,39 @@
  * Supports multiple conversation threads per PDF document
  */
 import { ref, computed, onMounted, onUnmounted, nextTick, watch, shallowRef, toRef } from 'vue'
-import type { ReasoningEffort } from '@/services/ai'
+import type { ReasoningEffort } from '@/types/llm'
 import { useAttachments } from '@/composables/useAttachments'
 import { usePdfChatSystemPrompt } from '@/composables/usePdfChatSystemPrompt'
+import { createChatStream } from '@/composables/useChatStream'
+import type { ChatStreamEvent } from '@/composables/useChatStream'
 import { useProvidersStore } from '@/stores/providers'
 import { useMessagesStore } from '@/stores/messages'
-import { useSettingsStore } from '@/stores/settings'
+import { useSettingsStore, type MCPMode } from '@/stores/settings'
+import { useAssistantsStore } from '@/stores/assistants'
 import {
-  getSessionText,
-  getSession,
   getThreads,
   createThread,
   getThreadMessages,
   clearThreadMessages,
   deleteMessage,
+  deleteMessagesFrom,
   updateMessageBlocks,
+  setMessageVersion,
   streamChat,
   type ThreadInfo,
 } from '@/api/pdfChat'
 import * as mcpApi from '@/api/mcp'
 import ModelSelector from '@/components/chat/ModelSelector.vue'
-import SkillSelector from '@/components/skills/SkillSelector.vue'
-import AssistantSelector from '@/components/assistant/AssistantSelector.vue'
-import VariableInputDialog from '@/components/skills/VariableInputDialog.vue'
-import { useSkillsStore } from '@/stores/skills'
-import AttachmentBar from '@/components/pdf-chat/chat/AttachmentBar.vue'
-import BlockRenderer from '@/components/chat/blocks/BlockRenderer.vue'
+import AssistantSelector from '@/components/chat/AssistantSelector.vue'
+import ChatInputbar from '@/components/chat/ChatInputbar.vue'
+import { useSkillCommand, parseSkillCommand } from '@/composables/useSkillCommand'
+import MessageContent from '@/components/chat/message/MessageContent.vue'
+import MessageVersions from '@/components/chat/message/MessageVersions.vue'
 import MarkdownRenderer from '@/components/chat/MarkdownRenderer.vue'
 import MessageActions from '@/components/chat/message/MessageActions.vue'
 import MessageEditor from '@/components/chat/message/MessageEditor.vue'
 import InputbarTools from '@/components/chat/InputbarTools.vue'
+import type { SkillsMode } from '@/components/chat/tools/SkillsButton.vue'
 import ExportDialog from '@/components/chat/ExportDialog.vue'
 import ThreadList from '@/components/pdf-chat/chat/ThreadList.vue'
 import ToolApprovalDialog from '@/components/mcp/ToolApprovalDialog.vue'
@@ -72,6 +75,7 @@ function reconstructBlocks(rawBlocks: any[]): MessageBlock[] {
 
 const props = defineProps<{
   sessionId: string
+  pageCount: number
   /** Prompt injected from external source (e.g. quick action toolbar) */
   pendingPrompt?: string | null
   /** Selection contexts from PDF viewer (quoted texts, supports multiple) */
@@ -94,27 +98,31 @@ const emit = defineEmits<{
 const threads = ref<ThreadInfo[]>([])
 const currentThreadId = ref<string | null>(null)
 const showThreadSidebar = ref(false)
+const threadListRef = ref<InstanceType<typeof ThreadList> | null>(null)
 const threadsLoading = ref(false)
 
 const providersStore = useProvidersStore()
 const messagesStore = useMessagesStore()
 const settingsStore = useSettingsStore()
-const skillsStore = useSkillsStore()
 const { systemPrompt } = usePdfChatSystemPrompt(toRef(props, 'sessionId'))
 
-// Skill selection state
-const selectedSkillId = ref<string | null>(null)
-const selectedSkill = computed(() =>
-  selectedSkillId.value
-    ? skillsStore.getSkill(selectedSkillId.value) ?? null
-    : null
-)
-
-// Assistant selection state (persistent role with memory)
-const selectedAssistantId = ref<string | null>(null)
-// Prompt variable values (for {{variable}} substitution)
-const skillVariableValues = ref<Record<string, string>>({})
-const showVariablePanel = ref(false)
+/**
+ * 启用的助手（按会话记忆选择）。
+ * 选中后由后端应用其人格提示词 / 绑定模型 / 记忆 / 联网·知识库·MCP 能力。
+ */
+function getStoredAssistantId(sid: string): string | null {
+  try { return localStorage.getItem(`pdf-assistant-${sid}`) || null } catch { return null }
+}
+const selectedAssistantId = ref<string | null>(getStoredAssistantId(props.sessionId))
+watch(selectedAssistantId, (v) => {
+  try {
+    if (v) localStorage.setItem(`pdf-assistant-${props.sessionId}`, v)
+    else localStorage.removeItem(`pdf-assistant-${props.sessionId}`)
+  } catch {}
+})
+watch(() => props.sessionId, (sid) => {
+  selectedAssistantId.value = getStoredAssistantId(sid)
+})
 
 // --- Header overflow menu ---
 const headerLeftRef = ref<HTMLElement | null>(null)
@@ -153,58 +161,19 @@ function onOverflowOutsideClick(e: MouseEvent) {
   showOverflowMenu.value = false
 }
 
-// Whether the active skill has variables
-const hasSkillVariables = computed(() =>
-  selectedSkill.value?.promptVariables && selectedSkill.value.promptVariables.length > 0
-)
+// 会话级系统提示词
+const effectiveSystemPrompt = computed(() => systemPrompt.value)
 
-// When skill changes, load default variable values
-watch(selectedSkillId, (newId) => {
-  if (newId) {
-    skillVariableValues.value = skillsStore.getDefaultVariables(newId)
-    // Auto-show the panel if the new skill has variables
-    const skill = skillsStore.getSkill(newId)
-    showVariablePanel.value = !!(skill?.promptVariables?.length)
-  } else {
-    skillVariableValues.value = {}
-    showVariablePanel.value = false
-  }
-})
-
-// Effective system prompt: skill prompt (with variable substitution) overrides per-session prompt
-const effectiveSystemPrompt = computed(() => {
-  if (selectedSkill.value) {
-    return skillsStore.buildSystemPrompt(selectedSkill.value.id, skillVariableValues.value)
-  }
-  return systemPrompt.value
-})
-
-// Effective knowledge base IDs: skill bindings + user manual selection (deduplicated)
+// 用户手选的知识库
 const effectiveKnowledgeBaseIds = computed(() => {
-  const skillKBs = selectedSkill.value?.knowledgeBaseIds ?? []
   const userKBs = knowledgeEnabled.value ? selectedKnowledgeBases.value : []
-  const merged = [...new Set([...skillKBs, ...userKBs])]
-  return merged.length > 0 ? merged : undefined
+  return userKBs
 })
 
-// Effective MCP mode: skill overrides user toggle
-const effectiveMcpMode = computed(() =>
-  selectedSkill.value?.mcpMode && selectedSkill.value.mcpMode !== 'off'
-    ? selectedSkill.value.mcpMode
-    : mcpMode.value
-)
+const effectiveMcpMode = computed(() => mcpMode.value)
 
-// Effective MCP servers: skill binding or user selection
-const effectiveMcpServers = computed(() => {
-  if (selectedSkill.value?.mcpServerIds?.length) {
-    return selectedSkill.value.mcpServerIds
-  }
-  return effectiveMcpMode.value === 'manual' ? selectedMcpServers.value : undefined
-})
-
-// Effective context count: skill overrides assistant
-const effectiveContextCount = computed(() =>
-  selectedSkill.value?.maxContextMessages ?? undefined
+const effectiveMcpServers = computed(() =>
+  effectiveMcpMode.value === 'manual' ? selectedMcpServers.value : undefined
 )
 
 // Chat state (streaming + error)
@@ -218,14 +187,31 @@ const canSend = computed(() => !state.value.isStreaming)
 
 // AbortController for cancelling streaming
 const abortController = shallowRef<AbortController | null>(null)
+/**
+ * 当前占用界面的这一次生成。切换对话时旧连接被丢弃（detached），它的 finally
+ * 不再回写 isStreaming/abortController，否则会锁死或清空新对话的连接。
+ */
+type StreamRun = { detached: boolean; threadId: string | null }
+let activeRun: StreamRun | null = null
+
+/**
+ * 脱离当前本地连接并立刻释放界面（切换对话/换 PDF 时用）。
+ * 默认不中断后端生成：它会继续把回答写进原对话，切回去时能看到完整结果。
+ * abort=true 用于"这条回答已经不该存在"的场景（清空对话）。
+ */
+function detachStream(abort = false) {
+  if (activeRun) activeRun.detached = true
+  activeRun = null
+  if (abort) {
+    abortController.value?.abort()
+    abortController.value = null
+  }
+  state.value.isStreaming = false
+  stopApprovalPolling()
+}
 
 const inputText = ref('')
 const messagesContainer = ref<HTMLDivElement | null>(null)
-const fileInputRef = ref<HTMLInputElement | null>(null)
-const documentText = ref<string>('')
-const documentTextLoading = ref(false)
-const sessionPageCount = ref<number>(0)
-
 // Message editing state
 const editingMessageId = ref<string | null>(null)
 
@@ -234,40 +220,6 @@ const expandedCitations = ref<Set<string>>(new Set())
 
 // Image lightbox for user message thumbnails
 const expandedImageUrl = ref<string | null>(null)
-
-// File icon helpers for user message attachments
-function getFileIcon(mimeType?: string, filename?: string): string {
-  const mime = (mimeType || '').toLowerCase()
-  const ext = filename?.split('.').pop()?.toLowerCase() || ''
-  if (mime.includes('pdf') || ext === 'pdf') return 'picture_as_pdf'
-  if (['py'].includes(ext)) return 'terminal'
-  if (['js', 'jsx', 'ts', 'tsx'].includes(ext)) return 'javascript'
-  if (['json'].includes(ext)) return 'data_object'
-  if (['sql'].includes(ext)) return 'database'
-  if (['md'].includes(ext)) return 'article'
-  if (['csv'].includes(ext)) return 'table_chart'
-  if (['html', 'htm', 'css', 'scss', 'xml'].includes(ext)) return 'code'
-  if (['c', 'cpp', 'h', 'java', 'go', 'rs', 'rb', 'php'].includes(ext)) return 'code'
-  if (['sh', 'bash', 'bat', 'cmd'].includes(ext)) return 'terminal'
-  if (['yaml', 'yml', 'toml', 'ini', 'conf', 'env'].includes(ext)) return 'settings'
-  if (['log'].includes(ext)) return 'receipt_long'
-  if (mime.includes('text')) return 'description'
-  return 'attach_file'
-}
-
-function getFileIconClass(mimeType?: string): string {
-  const mime = (mimeType || '').toLowerCase()
-  if (mime.includes('pdf')) return 'icon-pdf'
-  if (mime.includes('image')) return 'icon-image'
-  if (mime.includes('text') || mime.includes('json') || mime.includes('xml') || mime.includes('javascript')) return 'icon-code'
-  return 'icon-default'
-}
-
-function formatAttSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`
-}
 
 function toggleCitationExpand(msgId: string) {
   if (expandedCitations.value.has(msgId)) {
@@ -308,6 +260,7 @@ const pendingApproval = ref<{
   requestId: string
   toolName: string
   serverName: string
+  permissionTool: string
   arguments: Record<string, unknown>
   callId: string
 } | null>(null)
@@ -328,6 +281,8 @@ function startApprovalPolling() {
           requestId: req.id,
           toolName: req.tool_name,
           serverName: req.server_name,
+          // 轮询接口返回的 tool_name 本身就是权限键
+          permissionTool: req.tool_name,
           arguments: req.arguments || {},
           callId: '',
         }
@@ -353,11 +308,13 @@ const sidebarDragStartWidth = ref(0)
 
 // Load threads for current session
 async function loadThreads() {
-  if (!props.sessionId) return
+  const sid = props.sessionId
+  if (!sid) return
 
   threadsLoading.value = true
   try {
-    const result = await getThreads(props.sessionId)
+    const result = await getThreads(sid)
+    if (props.sessionId !== sid) return
     threads.value = result.threads
 
     // Auto-select first thread or create one if none exist
@@ -369,7 +326,7 @@ async function loadThreads() {
   } catch (e) {
     console.error('Failed to load threads:', e)
   } finally {
-    threadsLoading.value = false
+    if (props.sessionId === sid) threadsLoading.value = false
   }
 }
 
@@ -377,11 +334,43 @@ async function loadThreads() {
 async function selectThread(thread: ThreadInfo) {
   if (currentThreadId.value === thread.id) return
 
+  // 切走时只脱离本地连接（后端继续生成并落库），不打断生成；
+  // 否则未完成的旧对话会一直占用发送按钮，或者回答被中途丢弃
+  detachStream()
   currentThreadId.value = thread.id
+  state.value.error = null
   messagesStore.clearSessionMessages(props.sessionId) // Clear current messages from store
+  await loadThreadMessages(thread.id)
+}
 
+/**
+ * 打开指定对话（伴随窗口"转入对话"后由页面调用）。
+ * 线程列表可能还没这条新建的对话，先刷新再切。
+ */
+async function openThread(threadId: string) {
+  if (!threadId) return
   try {
-    const result = await getThreadMessages(thread.id)
+    const result = await getThreads(props.sessionId)
+    threads.value = result.threads
+  } catch (e) {
+    console.error('Failed to reload threads:', e)
+  }
+  const target = threads.value.find(t => t.id === threadId)
+  if (!target) return
+  if (currentThreadId.value === threadId) {
+    // 已在这条对话里：重载消息，让刚落库的问答显示出来
+    messagesStore.clearSessionMessages(props.sessionId)
+    await loadThreadMessages(threadId)
+    return
+  }
+  await selectThread(target)
+}
+
+/** 从后端拉取该对话的历史消息并覆盖本地（切换对话 / 后台生成完成后刷新） */
+async function loadThreadMessages(threadId: string) {
+  try {
+    const result = await getThreadMessages(threadId)
+    if (currentThreadId.value !== threadId) return
     // Add messages to the store
     for (const msg of result.messages) {
       if (!messagesStore.getMessage(msg.id)) {
@@ -394,21 +383,36 @@ async function selectThread(thread: ThreadInfo) {
           status: 'complete',
           createdAt: msg.timestamp,
           selections: (msg as any).selections || undefined,
+          versionCount: (msg as any).versions?.length ?? 0,
+          activeVersion: (msg as any).activeVersion ?? 0,
+          kbCitations: (msg as any).kbCitations || undefined,
         })
       }
     }
-    scrollToBottom()
+    scrollToBottom(true)
   } catch (e) {
     console.error('Failed to load thread messages:', e)
   }
 }
 
+/**
+ * 一次"脱离到后台"的生成结束后：如果用户此刻正看着它所属的对话，
+ * 重新拉一遍消息，让完整回答显示出来（PDF 聊天没有续读通道，靠重载兜底）。
+ */
+async function refreshAfterBackgroundRun(run: StreamRun) {
+  if (!run.detached || !run.threadId) return
+  if (currentThreadId.value !== run.threadId) return
+  messagesStore.clearSessionMessages(props.sessionId)
+  await loadThreadMessages(run.threadId)
+}
+
 // Create a new thread
 async function handleCreateThread() {
-  if (!props.sessionId) return
-
+  const sid = props.sessionId
+  if (!sid) return
   try {
-    const result = await createThread(props.sessionId)
+    const result = await createThread(sid)
+    if (props.sessionId !== sid) return
     threads.value.unshift(result.thread)
     await selectThread(result.thread)
   } catch (e) {
@@ -425,24 +429,57 @@ function onThreadCreated(thread: ThreadInfo) {
 // Tool states for InputbarTools
 const webSearchEnabled = ref(false)
 const knowledgeEnabled = ref(false)
+const assistants = useAssistantsStore()
+const assistantMcp = ref<{ mode: MCPMode; servers: string[] }>({ mode: 'off', servers: [] })
 const mcpMode = computed({
-  get: () => settingsStore.mcpSettings.mode,
-  set: (v) => settingsStore.setMcpMode(v),
+  get: () => selectedAssistantId.value ? assistantMcp.value.mode : settingsStore.mcpSettings.mode,
+  set: (v) => {
+    if (selectedAssistantId.value) assistantMcp.value.mode = v
+    else settingsStore.setMcpMode(v)
+  },
 })
 const selectedMcpServers = computed({
-  get: () => settingsStore.mcpSettings.selectedServers,
-  set: (v) => settingsStore.setSelectedMcpServers(v),
+  get: () => selectedAssistantId.value ? assistantMcp.value.servers : settingsStore.mcpSettings.selectedServers,
+  set: (v) => {
+    if (selectedAssistantId.value) assistantMcp.value.servers = v
+    else settingsStore.setSelectedMcpServers(v)
+  },
 })
 const thinkingEffort = ref<ReasoningEffort>('off')
 const selectedKnowledgeBases = ref<string[]>([])
-// Context range: -2=off (no PDF context), -3=RAG, N>=0=±N pages, -1=full PDF (default)
+// 初始化助手默认值时不要把它们写进全局 MCP 偏好。
+watch([() => props.sessionId, () => selectedAssistantId.value
+  ? assistants.getAssistantById(selectedAssistantId.value) : null], ([, assistant]) => {
+  webSearchEnabled.value = assistant?.settings?.webSearchEnabled ?? false
+  selectedKnowledgeBases.value = [...(assistant?.settings?.knowledgeBaseIds ?? [])]
+  knowledgeEnabled.value = selectedKnowledgeBases.value.length > 0
+  thinkingEffort.value = (assistant?.settings?.reasoningEffort as ReasoningEffort) || 'off'
+  assistantMcp.value = {
+    mode: (assistant?.mcpMode as MCPMode) || 'off', servers: [...(assistant?.mcpServers ?? [])],
+  }
+}, { immediate: true })
+// 技能包默认常驻（'all'）；开关只用于缩小范围或关闭
+const skillsMode = ref<SkillsMode>('all')
+const selectedSkills = ref<string[]>([])
+/**
+ * streamChat 的技能参数：'all' 时传 undefined，让后端走默认全开。
+ * cmdSkills 是本条消息里 `/技能名` 点名的技能 —— 用户显式指定，优先于工具栏档位。
+ */
+function skillsArgsFor(cmdSkills: string[]): [boolean | undefined, string[] | undefined] {
+  if (cmdSkills.length) return [true, cmdSkills]
+  return [
+    skillsMode.value === 'off' ? false : undefined,
+    skillsMode.value === 'manual' ? selectedSkills.value : undefined,
+  ]
+}
+// Context range: -4=auto, -2=off, -3=RAG, N>=0=±N pages, -1=full PDF
 // Persist per session in localStorage
 function getStoredContextRange(sid: string): number {
   try {
     const v = localStorage.getItem(`pdf-context-range-${sid}`)
     if (v !== null) return Number(v)
   } catch {}
-  return -1
+  return -4 // 自适应优先使用单段选区的同页前后文
 }
 const contextRange = ref<number>(getStoredContextRange(props.sessionId))
 watch(contextRange, (v) => {
@@ -461,6 +498,7 @@ const contextMenuStyle = ref<Record<string, string>>({})
 const contextBtnRef = ref<HTMLElement | null>(null)
 
 const contextRangeLabel = computed(() => {
+  if (contextRange.value === -4) return '自适应'
   if (contextRange.value === -2) return '关闭'
   if (contextRange.value === -3) return 'RAG'
   if (contextRange.value === -1) return '全文'
@@ -469,22 +507,16 @@ const contextRangeLabel = computed(() => {
   const pages = (props.selectionContexts || [])
     .map(s => s.page)
     .filter((p): p is number => p != null)
-  const totalPages = sessionPageCount.value || 1
-  if (pages.length === 0) {
-    // No selection: show full document range
-    const startPage = Math.max(1, 1 - range)
-    const endPage = Math.min(totalPages, 1 + range)
-    return range === 0 ? `±0页` : `第${startPage}-${endPage}页`
-  }
-  const minPage = Math.min(...pages)
-  const maxPage = Math.max(...pages)
-  // pages are 0-indexed, display as 1-indexed
-  const startPage = Math.max(1, minPage + 1 - range)
-  const endPage = Math.min(totalPages, maxPage + 1 + range)
-  return `第${startPage}-${endPage}页`
+  if (!pages.length) return '无引用时使用 RAG'
+  const uniquePages = [...new Set(pages)]
+  if (uniquePages.length > 1) return `${uniquePages.length} 个引用页各 ±${range} 页`
+  const startPage = Math.max(1, pages[0] + 1 - range)
+  const endPage = Math.min(props.pageCount || Infinity, pages[0] + 1 + range)
+  return startPage === endPage ? `第${startPage}页` : `第${startPage}-${endPage}页`
 })
 
 const contextRangeIcon = computed(() => {
+  if (contextRange.value === -4) return 'auto_awesome'
   if (contextRange.value === -2) return 'block'
   if (contextRange.value === -3) return 'search'
   if (contextRange.value === -1) return 'article'
@@ -638,27 +670,38 @@ function isMarkdownTable(text?: string): boolean {
   return lines.length >= 2 && lines[0].includes('|') && /\|[\s-]+\|/.test(lines[1])
 }
 
-// Input height drag state
-const inputHeight = ref(36)
-const isDragging = ref(false)
-const startY = ref(0)
-const startHeight = ref(0)
-
 // Command panel state
+const inputbarRef = ref<{ focus: () => void } | null>(null)
 const showCommandPanel = ref(false)
 const commandFilter = ref('')
 
-const commands = [
-  { name: 'summarize', label: '总结文档', icon: 'summarize' },
-  { name: 'translate', label: '翻译', icon: 'translate' },
-  { name: 'explain', label: '解释', icon: 'help' },
-  { name: 'clear', label: '清空对话', icon: 'delete_sweep' },
+type QuickCommand = { name: string; label: string; icon: string; kind: 'builtin' | 'skill' }
+
+const builtinCommands: QuickCommand[] = [
+  { name: 'summarize', label: '总结文档', icon: 'summarize', kind: 'builtin' },
+  { name: 'translate', label: '翻译', icon: 'translate', kind: 'builtin' },
+  { name: 'explain', label: '解释', icon: 'help', kind: 'builtin' },
+  { name: 'clear', label: '清空对话', icon: 'delete_sweep', kind: 'builtin' },
 ]
 
+// `/技能名` 与内置命令共用同一个面板：技能命令只把技能目录收窄到它自己，
+// 不改写提示词 —— 目录里只剩一个技能时模型自然会去 load_skill。
+const skillCmd = useSkillCommand()
+
+const commands = computed<QuickCommand[]>(() => [
+  ...builtinCommands,
+  ...skillCmd.skills.value.map(s => ({
+    name: s.name,
+    label: (s.description || s.name).replace(/\s+/g, ' ').trim().slice(0, 48),
+    icon: 'auto_awesome',
+    kind: 'skill' as const,
+  })),
+])
+
 const filteredCommands = computed(() => {
-  if (!commandFilter.value) return commands
+  if (!commandFilter.value) return commands.value
   const filter = commandFilter.value.toLowerCase()
-  return commands.filter(cmd =>
+  return commands.value.filter(cmd =>
     cmd.name.toLowerCase().includes(filter) ||
     cmd.label.toLowerCase().includes(filter)
   )
@@ -694,10 +737,8 @@ const quickPrompts = [
 // Initialize on mount
 onMounted(async () => {
   providersStore.initialize()
-  skillsStore.initialize()
-  await loadDocumentText()
   await loadThreads()
-  scrollToBottom()
+  scrollToBottom(true)
   // Header overflow observer
   if (headerLeftRef.value) {
     _headerRO = new ResizeObserver(() => updateHeaderCompact())
@@ -719,30 +760,14 @@ onUnmounted(() => {
 // Cleanup on unmount
 // Watch for session changes
 watch(() => props.sessionId, async () => {
+  detachStream() // 换 PDF：脱离旧会话的本地连接（后端继续写库），释放发送按钮
   currentThreadId.value = null // Reset thread on session change
-  await loadDocumentText()
+  visibleCount.value = WINDOW_STEP // 重置渲染窗口
+  threads.value = []
+  state.value.error = null
   await loadThreads()
-  scrollToBottom()
+  scrollToBottom(true)
 })
-
-// Load document text for context
-async function loadDocumentText() {
-  if (!props.sessionId) return
-  try {
-    documentTextLoading.value = true
-    const [textResult, sessionResult] = await Promise.all([
-      getSessionText(props.sessionId),
-      getSession(props.sessionId),
-    ])
-    documentText.value = textResult.text
-    sessionPageCount.value = sessionResult.session?.page_count ?? 0
-  } catch (e) {
-    console.error('Failed to load document text:', e)
-    documentText.value = ''
-  } finally {
-    documentTextLoading.value = false
-  }
-}
 
 // Watch for injected prompts from quick actions
 watch(() => props.pendingPrompt, (prompt) => {
@@ -753,13 +778,21 @@ watch(() => props.pendingPrompt, (prompt) => {
   }
 })
 
-// Scroll to bottom when new messages arrive
+// Scroll to bottom when new messages arrive (仅当用户未上滚时跟随)
 watch(messages, () => {
   nextTick(() => scrollToBottom())
 }, { deep: true })
 
-function scrollToBottom() {
-  if (messagesContainer.value) {
+// 用户上滚检测：距底部超过阈值则暂停自动跟随，滚回底部后恢复
+const userScrolledUp = ref(false)
+function onMessagesScroll() {
+  const el = messagesContainer.value
+  if (!el) return
+  userScrolledUp.value = el.scrollHeight - el.scrollTop - el.clientHeight > 80
+}
+
+function scrollToBottom(force = false) {
+  if (messagesContainer.value && (force || !userScrolledUp.value)) {
     messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight
   }
 }
@@ -771,24 +804,42 @@ function formatTime(timestamp?: string): string {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 
-// Check if message has blocks to render
-function hasBlocks(msg: Message): boolean {
-  return msg.blocks && msg.blocks.length > 0
+// Group messages by date
+// toLocaleDateString（Intl）开销大，按"本地年月日"缓存标签，避免每次重算
+const dateLabelCache = new Map<number, string>()
+function dateLabel(createdAt?: string): string {
+  if (!createdAt) return '今天'
+  const d = new Date(createdAt)
+  const key = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate()
+  let label = dateLabelCache.get(key)
+  if (!label) {
+    label = d.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })
+    dateLabelCache.set(key, label)
+  }
+  return label
 }
 
-// Group messages by date
+// 渲染窗口：默认只挂载最近 60 条，点击"加载更早"扩窗（200+ 条会话打开提速）
+const WINDOW_STEP = 60
+const visibleCount = ref(WINDOW_STEP)
+const hiddenCount = computed(() => Math.max(0, messages.value.length - visibleCount.value))
+function loadEarlierMessages() {
+  const el = messagesContainer.value
+  const prevHeight = el?.scrollHeight ?? 0
+  visibleCount.value += WINDOW_STEP
+  // 扩窗后保持视口位置（顶部插入内容会顶走当前阅读位置）
+  nextTick(() => {
+    if (el) el.scrollTop += el.scrollHeight - prevHeight
+  })
+}
+
 const groupedMessages = computed(() => {
   const groups: { date: string; messages: Message[] }[] = []
   let currentDate = ''
 
-  for (const msg of messages.value) {
-    const msgDate = msg.createdAt
-      ? new Date(msg.createdAt).toLocaleDateString('zh-CN', {
-          year: 'numeric',
-          month: 'long',
-          day: 'numeric'
-        })
-      : '今天'
+  const windowed = hiddenCount.value > 0 ? messages.value.slice(-visibleCount.value) : messages.value
+  for (const msg of windowed) {
+    const msgDate = dateLabel(msg.createdAt)
 
     if (msgDate !== currentDate) {
       currentDate = msgDate
@@ -800,9 +851,100 @@ const groupedMessages = computed(() => {
   return groups
 })
 
-async function handleSend() {
-  const text = inputText.value.trim()
-  if (!text || !canSend.value || !currentThreadId.value) return
+/** 完成后把思考/工具块落库（PDF 专属：助手页由后端自行定稿 blocks_json） */
+function persistBlocks(messageId: string) {
+  const finalMsg = messagesStore.getMessage(messageId)
+  if (!finalMsg || finalMsg.blocks.length === 0) return
+  const blocksToSave = finalMsg.blocks.map(b => {
+    if (b.type === MessageBlockType.THINKING) {
+      const tb = b as import('@/types/message').ThinkingBlock
+      return {
+        id: b.id,
+        type: b.type,
+        content: tb.content,
+        duration: tb.duration,
+        collapsed: tb.collapsed,
+        status: b.status,
+      }
+    }
+    const block = b as ToolCallBlock
+    return {
+      id: b.id,
+      type: b.type,
+      toolName: block.toolName,
+      toolId: block.toolId,
+      toolCallId: block.toolCallId,
+      arguments: block.arguments ?? (b as any).args,
+      result: block.result,
+      status: b.status,
+    }
+  })
+  updateMessageBlocks(messageId, blocksToSave).catch(e => {
+    console.error('Failed to save message blocks:', e)
+  })
+}
+
+/**
+ * PDF 页的流式会话：事件归约与助手页共用 createChatStream，
+ * 这里只注入 PDF 专属收尾（审批弹窗、多版本计数、块落库）。
+ *
+ * @param userMessageId 本次发送的用户消息在本地的 id；后端回传真实 id 时替换，
+ *        这样编辑/删除历史消息能用库里的 id 调后端接口
+ */
+function createPdfStream(messageId: string, onId: (id: string) => void, userMessageId?: string) {
+  return createChatStream(messageId, {
+    onMessageId: onId,
+    onPendingApproval: (info) => {
+      pendingApproval.value = info
+    },
+    onEvent: (event) => {
+      // 用户消息落库后回传真实 id：本地 UUID 换成库 id
+      if (event.type === 'user_message') {
+        const realId = (event as ChatStreamEvent & { message_id?: string }).message_id
+        if (userMessageId && realId && realId !== userMessageId) {
+          messagesStore.replaceMessageId(userMessageId, realId)
+        }
+        return true
+      }
+      // 首轮结束后端自动命名对话：就地更新线程标题
+      if (event.type === 'thread_updated') {
+        const e = event as ChatStreamEvent & { thread_id?: string; title?: string }
+        if (e.thread_id && e.title) {
+          const t = threads.value.find(x => x.id === e.thread_id)
+          if (t) t.title = e.title
+          threadListRef.value?.applyRename(e.thread_id, e.title)
+        }
+        return true
+      }
+      return false
+    },
+    onDone: (id, event) => {
+      if (event.versions) {
+        messagesStore.updateMessage(id, {
+          versionCount: event.versions as number,
+          activeVersion: event.active_version ?? (event.versions as number) - 1,
+        } as Partial<Message>)
+      }
+      persistBlocks(id)
+    },
+  })
+}
+
+/**
+ * 发送消息。
+ * @param opts.selections 覆盖当前引用区（编辑历史消息重发时用原消息的引用，
+ *        否则引用早在第一次发送时就被清空了，重发出去会丢引用）
+ */
+async function handleSend(opts?: { selections?: SelectionContext[] }) {
+  // 剥掉开头的 `/技能名`，只把真正的问题发出去
+  const { message: text, skillNames: cmdSkills } = parseSkillCommand(inputText.value)
+  showCommandPanel.value = false
+  // 引用重发时不消费/清空当前引用区（那是用户正在准备的下一条）
+  const reusingSelections = !!opts?.selections
+  const quotedSelections: SelectionContext[] = opts?.selections ?? props.selectionContexts ?? []
+  if (!canSend.value || !currentThreadId.value) return
+  // 只带引用（或只带附件）也能发：引用本身就是问题的全部内容
+  if (!text && quotedSelections.length === 0 && !hasAttachments.value) return
 
   // Capture image preview data URLs BEFORE clearing (attachments.value has .preview for images)
   const previewMap = new Map<string, string>()
@@ -851,8 +993,8 @@ async function handleSend() {
   })
 
   // Save selections for history rendering (before clearing)
-  const savedSelections = props.selectionContexts && props.selectionContexts.length > 0
-    ? props.selectionContexts.map(s => ({
+  const savedSelections = quotedSelections.length > 0
+    ? quotedSelections.map(s => ({
         text: s.text,
         type: s.type,
         page: s.page,
@@ -888,6 +1030,7 @@ async function handleSend() {
     status: 'streaming',
     createdAt: new Date().toISOString(),
   })
+  const stream = createPdfStream(assistantMsgId, id => { assistantMsgId = id }, userMsgId)
 
   // Create abort controller for cancellation
   abortController.value = new AbortController()
@@ -895,6 +1038,8 @@ async function handleSend() {
   state.value.isStreaming = true
   state.value.error = null
   startApprovalPolling()
+  const run: StreamRun = { detached: false, threadId: currentThreadId.value }
+  activeRun = run
 
   try {
     // Get provider configuration for tool calling
@@ -910,28 +1055,15 @@ async function handleSend() {
       modelId: currentModel?.id,
     } : undefined
 
-    // Debug log
-    console.log('[PDF Chat] 发送请求:', {
-      hasProvider: !!currentProvider,
-      providerType: resolvedProviderType,
-      endpointType: currentModel?.endpointType,
-      apiHost: currentProvider?.apiHost,
-      hasApiKey: !!currentProvider?.apiKey,
-      modelId: currentModel?.id,
-      mcpMode: mcpMode.value,
-      selectedMcpServers: selectedMcpServers.value,
-      providerConfig,
-    })
-
     // Consume selection contexts if present — merge multiple into one
     let currentSelection: SelectionContext | undefined
     // Collect figure images from selections as additional attachments
     const selectionImageAttachments: Array<{ name: string; type: string; mimeType: string; base64?: string; serverPath?: string; size?: number }> = []
 
-    if (props.selectionContexts && props.selectionContexts.length > 0) {
+    if (quotedSelections.length > 0) {
       // Extract region images from figure selections
-      for (let i = 0; i < props.selectionContexts.length; i++) {
-        const ctx = props.selectionContexts[i]
+      for (let i = 0; i < quotedSelections.length; i++) {
+        const ctx = quotedSelections[i]
         if (ctx.regionImageBase64) {
           // Strip data URL prefix for the base64 payload
           const base64Data = ctx.regionImageBase64.includes(',')
@@ -947,14 +1079,14 @@ async function handleSend() {
         }
       }
 
-      if (props.selectionContexts.length === 1) {
-        currentSelection = props.selectionContexts[0]
+      if (quotedSelections.length === 1) {
+        currentSelection = quotedSelections[0]
       } else {
         // Merge multiple selections into one combined context
-        const combinedText = props.selectionContexts
+        const combinedText = quotedSelections
           .map(s => s.text)
           .join('\n---\n')
-        const first = props.selectionContexts[0]
+        const first = quotedSelections[0]
         currentSelection = {
           text: combinedText,
           type: first.type,
@@ -962,7 +1094,7 @@ async function handleSend() {
           bbox: first.bbox,
         }
       }
-      emit('clearSelections')
+      if (!reusingSelections) emit('clearSelections')
     }
 
     // Merge selection image attachments with regular attachments
@@ -971,11 +1103,6 @@ async function handleSend() {
       ...selectionImageAttachments,
     ]
     const finalAttachments = allAttachments.length > 0 ? allAttachments : undefined
-
-    // Record skill usage
-    if (selectedSkill.value) {
-      skillsStore.recordUsage(selectedSkill.value.id)
-    }
 
     const generator = streamChat(
       props.sessionId,
@@ -988,156 +1115,25 @@ async function handleSend() {
       providerConfig,
       effectiveSystemPrompt.value || undefined,
       undefined,
-      thinkingEffort.value !== 'off' ? thinkingEffort.value : undefined,
-      selectedSkillId.value || undefined,
-      selectedAssistantId.value || undefined,
-      effectiveContextCount.value,
+      thinkingEffort.value,
+      undefined, // context_count
       contextRange.value !== -2,
       finalAttachments,
       savedSelections,
-      contextRange.value >= 0 ? contextRange.value : contextRange.value === -1 ? -1 : undefined,
+      contextRange.value === -4 ? undefined : contextRange.value,
       effectiveKnowledgeBaseIds.value,
+      webSearchEnabled.value,
+      undefined, // regenerate_message_id
+      selectedAssistantId.value,
+      ...skillsArgsFor(cmdSkills),
     )
 
     for await (const event of generator) {
-      if (event.type === 'chunk' && event.content) {
-        const currentMsg = messagesStore.getMessage(assistantMsgId)
-        if (currentMsg) {
-          messagesStore.updateMessage(assistantMsgId, {
-            content: (currentMsg.content || '') + event.content,
-          })
-        }
-      } else if (event.type === 'thinking_start') {
-        messagesStore.startThinkingBlock(assistantMsgId)
-      } else if (event.type === 'thinking_delta' && event.content) {
-        messagesStore.appendThinkingText(assistantMsgId, event.content)
-      } else if (event.type === 'thinking_complete') {
-        messagesStore.finishThinkingBlock(assistantMsgId)
-      } else if (event.type === 'tool_call' && event.tool) {
-        const blockId = event.call_id || `block_${crypto.randomUUID()}`
-        messagesStore.addBlockToMessage(assistantMsgId, {
-          id: blockId,
-          type: MessageBlockType.TOOL_CALL,
-          toolName: event.tool,
-          toolId: blockId,
-          toolCallId: blockId,
-          arguments: event.args || {},
-          status: 'running',
-        } as ToolCallBlock)
-      } else if (event.type === 'tool_result') {
-        const currentMsg = messagesStore.getMessage(assistantMsgId)
-        if (currentMsg && event.call_id) {
-          const matchingBlock = currentMsg.blocks.find(
-            b => b.type === MessageBlockType.TOOL_CALL && ((b as ToolCallBlock).toolCallId === event.call_id || b.id === event.call_id)
-          ) as ToolCallBlock | undefined
-          if (matchingBlock) {
-            messagesStore.applyBlockOperation({
-              type: 'update',
-              blockId: matchingBlock.id,
-              updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
-            })
-          }
-        } else if (currentMsg) {
-          console.warn('[ChatPanel] tool_result event missing call_id, using fallback matching.')
-          const lastRunningToolBlock = [...currentMsg.blocks].reverse().find(
-            b => b.type === MessageBlockType.TOOL_CALL && b.status === 'running'
-          ) as ToolCallBlock | undefined
-          if (lastRunningToolBlock) {
-            messagesStore.applyBlockOperation({
-              type: 'update',
-              blockId: lastRunningToolBlock.id,
-              updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
-            })
-          }
-        }
-      } else if (event.type === 'pending_approval') {
-        if (event.request_id && event.tool) {
-          const toolParts = event.tool.match(/^mcp__(.+?)__(.+)$/)
-          const serverName = toolParts ? toolParts[1] : 'unknown'
-          const toolName = toolParts ? toolParts[2] : event.tool
-
-          const currentMsg = messagesStore.getMessage(assistantMsgId)
-          if (currentMsg && event.call_id) {
-            const matchingBlock = currentMsg.blocks.find(
-              b => b.type === MessageBlockType.TOOL_CALL && ((b as ToolCallBlock).toolCallId === event.call_id || b.id === event.call_id)
-            ) as ToolCallBlock | undefined
-            if (matchingBlock) {
-              messagesStore.applyBlockOperation({
-                type: 'update',
-                blockId: matchingBlock.id,
-                updates: { approval: 'pending' } as Partial<ToolCallBlock>,
-              })
-            }
-          }
-
-          pendingApproval.value = {
-            requestId: event.request_id,
-            toolName: toolName,
-            serverName: serverName,
-            arguments: event.args || {},
-            callId: event.call_id || '',
-          }
-        }
-      } else if (event.type === 'kb_citations' && event.kb_citations) {
-        // Store KB citations on the assistant message for rendering
-        const currentMsg = messagesStore.getMessage(assistantMsgId)
-        if (currentMsg) {
-          messagesStore.updateMessage(assistantMsgId, {
-            kbCitations: event.kb_citations,
-          } as any)
-        }
-      } else if (event.type === 'done') {
-        const newMessageId = event.message_id
-        if (newMessageId && newMessageId !== assistantMsgId) {
-          messagesStore.replaceMessageId(assistantMsgId, newMessageId)
-          assistantMsgId = newMessageId
-        }
-        messagesStore.finishStreaming(assistantMsgId)
-        const finalMsg = messagesStore.getMessage(assistantMsgId)
-        if (finalMsg && finalMsg.blocks.length > 0) {
-          const blocksToSave = finalMsg.blocks.map(b => {
-            if (b.type === MessageBlockType.THINKING) {
-              const tb = b as import('@/types/message').ThinkingBlock
-              return {
-                id: b.id,
-                type: b.type,
-                content: tb.content,
-                duration: tb.duration,
-                collapsed: tb.collapsed,
-                status: b.status,
-              }
-            }
-            const block = b as ToolCallBlock
-            return {
-              id: b.id,
-              type: b.type,
-              toolName: block.toolName,
-              toolId: block.toolId,
-              toolCallId: block.toolCallId,
-              arguments: block.arguments ?? (b as any).args,
-              result: block.result,
-              status: b.status,
-            }
-          })
-          updateMessageBlocks(assistantMsgId, blocksToSave).catch(e => {
-            console.error('Failed to save message blocks:', e)
-          })
-        }
-      } else if (event.type === 'error') {
-        messagesStore.setMessageStatus(assistantMsgId, 'error')
-        const currentMsg = messagesStore.getMessage(assistantMsgId)
-        if (currentMsg) {
-          messagesStore.updateMessage(assistantMsgId, {
-            content: currentMsg.content + `\n\nError: ${event.content || 'Unknown error'}`,
-          })
-        }
+      stream.handle(event)
+      if (event.type === 'done') {
+        const thread = threads.value.find(t => t.id === run.threadId)
+        if (thread) thread.message_count += 2
       }
-    }
-
-    // Update thread message count locally
-    const thread = threads.value.find(t => t.id === currentThreadId.value)
-    if (thread) {
-      thread.message_count += 2
     }
 
   } catch (e) {
@@ -1147,14 +1143,17 @@ async function handleSend() {
     }
   } finally {
     // Always finalize message if still streaming (handles abort, normal end, error)
-    const finalMsg = messagesStore.getMessage(assistantMsgId)
-    if (finalMsg && finalMsg.status === 'streaming') {
-      messagesStore.finishStreaming(assistantMsgId)
+    stream.finish()
+    // 已被新对话接管时不要回写共享状态（否则新连接会被锁死/清空）
+    if (activeRun === run) {
+      activeRun = null
+      state.value.isStreaming = false
+      abortController.value = null
+      stopApprovalPolling()
+    } else {
+      await refreshAfterBackgroundRun(run)
     }
-    state.value.isStreaming = false
-    abortController.value = null
-    stopApprovalPolling()
-    scrollToBottom()
+    scrollToBottom() // 流结束不强制跳底：用户上滚阅读时不打断
   }
 }
 
@@ -1181,10 +1180,6 @@ function handleKeyDown(event: KeyboardEvent) {
     }
   }
 
-  if (event.key === 'Enter' && !event.shiftKey) {
-    event.preventDefault()
-    handleSend()
-  }
 }
 
 // Handle input for command detection
@@ -1192,23 +1187,33 @@ function handleInputChange(e: Event) {
   const target = e.target as HTMLTextAreaElement
   const value = target.value
 
-  // Detect / command
-  if (value.startsWith('/')) {
+  // Detect / command —— 已点名的技能后面还能接着再打一个 `/`
+  const m = value.match(/(?:^|\s)\/([A-Za-z0-9-]*)$/)
+  const beforeIsAllCommands = m
+    ? value.slice(0, value.length - m[0].length).replace(/^(?:\s*\/[A-Za-z0-9][A-Za-z0-9-]*)*\s*/, '') === ''
+    : false
+  if (m && beforeIsAllCommands) {
     showCommandPanel.value = true
-    commandFilter.value = value.slice(1)
+    commandFilter.value = m[1]
+    skillCmd.loadSkills()
   } else {
     showCommandPanel.value = false
     commandFilter.value = ''
   }
-
-  // Auto-resize textarea
-  target.style.height = 'auto'
-  target.style.height = Math.min(target.scrollHeight, inputHeight.value) + 'px'
 }
 
 // Select command from panel
-function selectCommand(cmd: typeof commands[0]) {
+function selectCommand(cmd: QuickCommand) {
   showCommandPanel.value = false
+
+  // 技能命令：补全成 `/name ` 留在输入框里，用户继续写自己的问题
+  if (cmd.kind === 'skill') {
+    inputText.value = skillCmd.applySkill(inputText.value, cmd.name)
+    commandFilter.value = ''
+    nextTick(() => inputbarRef.value?.focus())
+    return
+  }
+
   inputText.value = ''
 
   if (cmd.name === 'clear') {
@@ -1217,27 +1222,6 @@ function selectCommand(cmd: typeof commands[0]) {
     inputText.value = cmd.label
     nextTick(() => handleSend())
   }
-}
-
-// Drag handlers for input height
-function startDrag(e: MouseEvent) {
-  isDragging.value = true
-  startY.value = e.clientY
-  startHeight.value = inputHeight.value
-  document.addEventListener('mousemove', onDrag)
-  document.addEventListener('mouseup', stopDrag)
-}
-
-function onDrag(e: MouseEvent) {
-  if (!isDragging.value) return
-  const delta = startY.value - e.clientY
-  inputHeight.value = Math.min(Math.max(startHeight.value + delta, 36), 200)
-}
-
-function stopDrag() {
-  isDragging.value = false
-  document.removeEventListener('mousemove', onDrag)
-  document.removeEventListener('mouseup', stopDrag)
 }
 
 // Sidebar resize drag handlers
@@ -1266,18 +1250,6 @@ async function handleInputPaste(event: ClipboardEvent) {
   if (handled) {
     event.preventDefault()
   }
-}
-
-function triggerFileAttach() {
-  fileInputRef.value?.click()
-}
-
-async function handleFileAttach(event: Event) {
-  const input = event.target as HTMLInputElement
-  if (input.files) {
-    await addFiles(input.files)
-  }
-  input.value = ''
 }
 
 // Drag-and-drop attachments (Cherry Studio style)
@@ -1325,6 +1297,7 @@ async function handleClearMessages() {
 
   try {
     await clearThreadMessages(currentThreadId.value)
+    detachStream(true) // 清空后这条回答不该再存在：真正中断后端生成
     messagesStore.clearSessionMessages(props.sessionId)
 
     // Update thread message count locally
@@ -1390,6 +1363,23 @@ async function handleRetryFromUserMessage(userMsgId: string) {
   }
 }
 
+/** 切换某条回答展示的版本（重新生成产生的多版本） */
+async function handleSwitchVersion(messageId: string, index: number) {
+  if (state.value.isStreaming) return
+  try {
+    const res = await setMessageVersion(messageId, index)
+    const m = res.message as any
+    messagesStore.setMessageBlocks(messageId, reconstructBlocks(m.blocks))
+    messagesStore.updateMessage(messageId, {
+      content: m.content,
+      versionCount: m.versions?.length ?? 0,
+      activeVersion: m.activeVersion ?? index,
+    } as Partial<Message>)
+  } catch (e) {
+    console.error('Failed to switch message version:', e)
+  }
+}
+
 // Regenerate response from a specific assistant message (only replaces that message)
 async function handleRegenerate(originalAssistantMsgId: string) {
   if (state.value.isStreaming || !currentThreadId.value) return
@@ -1413,26 +1403,31 @@ async function handleRegenerate(originalAssistantMsgId: string) {
 
   if (!userMsg) return
 
-  // Delete only the assistant message from backend
-  try {
-    await deleteMessage(assistantMsgId)
-  } catch (e) {
-    console.error('Failed to delete assistant message:', e)
-    return
+  // 收到完成事件前暂存原回答。取消、异常或断流时恢复原文和工具块。
+  const previous = {
+    content: assistantMsg.content,
+    status: assistantMsg.status,
+    blocks: assistantMsg.blocks,
+    kbCitations: assistantMsg.kbCitations,
   }
-
-  // Clear and reuse the existing assistant message in local store
-  // This keeps it in the same position
+  let completed = false
+  let failure = ''
+  state.value.error = null
+  messagesStore.setMessageBlocks(assistantMsgId, [])
   messagesStore.updateMessage(assistantMsgId, {
     content: '',
-    blocks: [],
+    kbCitations: undefined,
     status: 'streaming',
   })
+  const stream = createPdfStream(assistantMsgId, id => { assistantMsgId = id })
 
   // Stream new response into the existing message slot
   state.value.isStreaming = true
-  abortController.value = new AbortController()
+  const controller = new AbortController()
+  abortController.value = controller
   startApprovalPolling()
+  const run: StreamRun = { detached: false, threadId: currentThreadId.value }
+  activeRun = run
 
   try {
     // Get provider configuration for tool calling
@@ -1452,148 +1447,54 @@ async function handleRegenerate(originalAssistantMsgId: string) {
       userMsg.content,
       undefined, // selection
       currentThreadId.value,
-      abortController.value.signal,
+      controller.signal,
       effectiveMcpMode.value,
       effectiveMcpServers.value,
       providerConfig,
       effectiveSystemPrompt.value || undefined,
       true, // regenerate: skip creating duplicate user message
-      thinkingEffort.value !== 'off' ? thinkingEffort.value : undefined,
-      selectedSkillId.value || undefined,
-      selectedAssistantId.value || undefined,
-      effectiveContextCount.value,
+      thinkingEffort.value,
+      undefined, // context_count
       contextRange.value !== -2,
       undefined, // attachments
       undefined, // selections
-      contextRange.value >= 0 ? contextRange.value : contextRange.value === -1 ? -1 : undefined,
+      contextRange.value === -4 ? undefined : contextRange.value,
       effectiveKnowledgeBaseIds.value,
+      webSearchEnabled.value,
+      assistantMsgId, // regenerate_message_id：后端原地覆盖该消息
+      selectedAssistantId.value,
+      ...skillsArgsFor([]),
     )
 
     for await (const event of generator) {
-      if (event.type === 'chunk' && event.content) {
-        const currentMsg = messagesStore.getMessage(assistantMsgId)
-        if (currentMsg) {
-          messagesStore.updateMessage(assistantMsgId, {
-            content: (currentMsg.content || '') + event.content,
-          })
-        }
-      } else if (event.type === 'thinking_start') {
-        messagesStore.startThinkingBlock(assistantMsgId)
-      } else if (event.type === 'thinking_delta' && event.content) {
-        messagesStore.appendThinkingText(assistantMsgId, event.content)
-      } else if (event.type === 'thinking_complete') {
-        messagesStore.finishThinkingBlock(assistantMsgId)
-      } else if (event.type === 'tool_call' && event.tool) {
-        // Add tool call block with call_id for precise matching
-        const blockId = event.call_id || `block_${crypto.randomUUID()}`
-        messagesStore.addBlockToMessage(assistantMsgId, {
-          id: blockId,
-          type: MessageBlockType.TOOL_CALL,
-          toolName: event.tool,
-          toolId: blockId,
-          toolCallId: blockId,  // Use blockId (which is event.call_id or fallback)
-          arguments: event.args || {},
-          status: 'running',
-        } as ToolCallBlock)
-      } else if (event.type === 'tool_result') {
-        // Update tool call block with result using call_id for precise matching
-        const currentMsg = messagesStore.getMessage(assistantMsgId)
-        if (currentMsg && event.call_id) {
-          // Find block by call_id for precise matching
-          const matchingBlock = currentMsg.blocks.find(
-            b => b.type === MessageBlockType.TOOL_CALL && ((b as ToolCallBlock).toolCallId === event.call_id || b.id === event.call_id)
-          ) as ToolCallBlock | undefined
-          if (matchingBlock) {
-            messagesStore.applyBlockOperation({
-              type: 'update',
-              blockId: matchingBlock.id,
-              updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
-            })
-          }
-        } else if (currentMsg) {
-          // Fallback: find the last running tool call block (legacy behavior)
-          console.warn('[ChatPanel] tool_result event missing call_id, using fallback matching. This may cause issues with concurrent tool calls.')
-          const lastRunningToolBlock = [...currentMsg.blocks].reverse().find(
-            b => b.type === MessageBlockType.TOOL_CALL && b.status === 'running'
-          ) as ToolCallBlock | undefined
-          if (lastRunningToolBlock) {
-            messagesStore.applyBlockOperation({
-              type: 'update',
-              blockId: lastRunningToolBlock.id,
-              updates: { result: event.result, status: 'complete' } as Partial<ToolCallBlock>,
-            })
-          }
-        }
-      } else if (event.type === 'kb_citations' && event.kb_citations) {
-        const currentMsg = messagesStore.getMessage(assistantMsgId)
-        if (currentMsg) {
-          messagesStore.updateMessage(assistantMsgId, {
-            kbCitations: event.kb_citations,
-          } as any)
-        }
-      } else if (event.type === 'done') {
-        // Backend created a new message, sync the ID
-        const newMessageId = event.message_id
-        if (newMessageId && newMessageId !== assistantMsgId) {
-          messagesStore.replaceMessageId(assistantMsgId, newMessageId)
-          // Update local reference for block saving
-          assistantMsgId = newMessageId
-        }
-        messagesStore.finishStreaming(assistantMsgId)
-        // Save blocks to backend
-        const finalMsg = messagesStore.getMessage(assistantMsgId)
-        if (finalMsg && finalMsg.blocks.length > 0) {
-          const blocksToSave = finalMsg.blocks.map(b => {
-            if (b.type === MessageBlockType.THINKING) {
-              const tb = b as import('@/types/message').ThinkingBlock
-              return {
-                id: b.id,
-                type: b.type,
-                content: tb.content,
-                duration: tb.duration,
-                collapsed: tb.collapsed,
-                status: b.status,
-              }
-            }
-            const block = b as ToolCallBlock
-            return {
-              id: b.id,
-              type: b.type,
-              toolName: block.toolName,
-              toolId: block.toolId,
-              toolCallId: block.toolCallId,
-              arguments: block.arguments ?? (b as any).args,
-              result: block.result,
-              status: b.status,
-            }
-          })
-          updateMessageBlocks(assistantMsgId, blocksToSave).catch(e => {
-            console.error('Failed to save message blocks:', e)
-          })
-        }
-      } else if (event.type === 'error') {
-        messagesStore.setMessageStatus(assistantMsgId, 'error')
-        const currentMsg = messagesStore.getMessage(assistantMsgId)
-        if (currentMsg) {
-          messagesStore.updateMessage(assistantMsgId, {
-            content: currentMsg.content + `\n\nError: ${event.content || 'Unknown error'}`,
-          })
-        }
+      if (event.type === 'error') {
+        failure = event.content || '重新生成失败'
+        break
       }
+      stream.handle(event)
+      if (event.type === 'done') completed = true
     }
   } catch (e) {
     if ((e as Error).name !== 'AbortError') {
-      console.error('Regenerate streaming error:', e)
-      messagesStore.setMessageStatus(assistantMsgId, 'error')
+      failure = (e as Error).message || '重新生成失败'
     }
   } finally {
-    const finalMsg = messagesStore.getMessage(assistantMsgId)
-    if (finalMsg && finalMsg.status === 'streaming') {
-      messagesStore.finishStreaming(assistantMsgId)
+    stream.finish()
+    if (activeRun === run) {
+      if (!completed) {
+        messagesStore.setMessageBlocks(assistantMsgId, previous.blocks)
+        messagesStore.updateMessage(assistantMsgId, previous)
+        if (!controller.signal.aborted) {
+          state.value.error = (failure || '重新生成中断') + '，已保留原回答。'
+        }
+      }
+      activeRun = null
+      state.value.isStreaming = false
+      abortController.value = null
+      stopApprovalPolling()
+    } else {
+      await refreshAfterBackgroundRun(run)
     }
-    state.value.isStreaming = false
-    abortController.value = null
-    stopApprovalPolling()
   }
 }
 
@@ -1616,7 +1517,19 @@ async function saveAndResend(newContent: string) {
 
   // Delete this message and all subsequent messages
   const index = messages.value.findIndex((m) => m.id === messageId)
+  // 原消息带的引用要跟着重发一起走，否则编辑后模型看不到被引用的原文
+  const keptSelections = index !== -1
+    ? (messages.value[index].selections as SelectionContext[] | undefined)
+    : undefined
   if (index !== -1) {
+    // 后端也要删：只删本地的话旧消息仍在库里，重新进对话会重新出现、上下文也错位
+    if (currentThreadId.value) {
+      try {
+        await deleteMessagesFrom(currentThreadId.value, messageId)
+      } catch (e) {
+        console.error('Failed to delete messages from server:', e)
+      }
+    }
     const messagesToDelete = messages.value.slice(index)
     for (const msg of messagesToDelete) {
       messagesStore.deleteMessage(msg.id)
@@ -1626,7 +1539,7 @@ async function saveAndResend(newContent: string) {
   // Resend using backend stream path
   inputText.value = newContent
   await nextTick()
-  await handleSend()
+  await handleSend(keptSelections?.length ? { selections: keptSelections } : undefined)
 }
 
 // Delete a single message
@@ -1647,6 +1560,9 @@ async function handleDeleteMessage(messageId: string) {
     console.error('Failed to delete message:', e)
   }
 }
+
+// 供页面调用：伴随窗口把问答转入对话后切到那条对话
+defineExpose({ currentThreadId, openThread })
 </script>
 
 <template>
@@ -1661,6 +1577,7 @@ async function handleDeleteMessage(messageId: string) {
     <Transition name="slide-left">
       <div v-if="showThreadSidebar" class="thread-sidebar" :style="{ width: sidebarWidth + 'px' }">
         <ThreadList
+          ref="threadListRef"
           :session-id="sessionId"
           :current-thread-id="currentThreadId"
           @select="selectThread"
@@ -1689,17 +1606,7 @@ async function handleDeleteMessage(messageId: string) {
           </button>
           <ModelSelector :compact="true" :show-provider-name="false" />
           <template v-if="!headerCompact">
-            <SkillSelector v-model="selectedSkillId" />
             <AssistantSelector v-model="selectedAssistantId" />
-            <button
-              v-if="hasSkillVariables"
-              class="header-btn var-toggle"
-              :class="{ active: showVariablePanel }"
-              title="变量设置"
-              @click="showVariablePanel = !showVariablePanel"
-            >
-              <span class="material-symbols-outlined">data_object</span>
-            </button>
           </template>
           <div v-else ref="overflowBtnRef" class="overflow-trigger">
             <button class="header-btn" title="更多选项" @click.stop="openOverflowMenu">
@@ -1731,35 +1638,17 @@ async function handleDeleteMessage(messageId: string) {
           <div v-if="showOverflowMenu && headerCompact" class="header-overflow-dropdown" :style="overflowMenuStyle">
             <div class="overflow-item">
               <span class="overflow-label">
-                <span class="material-symbols-outlined">psychology</span>
-                技能
-              </span>
-              <SkillSelector v-model="selectedSkillId" />
-            </div>
-            <div class="overflow-item">
-              <span class="overflow-label">
                 <span class="material-symbols-outlined">assistant</span>
                 助手
               </span>
               <AssistantSelector v-model="selectedAssistantId" />
-            </div>
-            <div v-if="hasSkillVariables" class="overflow-item">
-              <button
-                class="header-btn var-toggle"
-                :class="{ active: showVariablePanel }"
-                title="变量设置"
-                @click="showVariablePanel = !showVariablePanel; showOverflowMenu = false"
-              >
-                <span class="material-symbols-outlined">data_object</span>
-                <span class="overflow-btn-label">变量设置</span>
-              </button>
             </div>
           </div>
         </Transition>
       </Teleport>
 
     <!-- Messages -->
-    <div ref="messagesContainer" class="messages-container" @mouseup="handleMessagesMouseUp">
+    <div ref="messagesContainer" class="messages-container" @mouseup="handleMessagesMouseUp" @scroll.passive="onMessagesScroll">
       <!-- Welcome message if no history -->
       <div v-if="messages.length === 0 && !state.isStreaming" class="welcome-section">
         <div class="welcome-icon">
@@ -1783,6 +1672,12 @@ async function handleDeleteMessage(messageId: string) {
       </div>
 
       <!-- Message list grouped by date -->
+      <div v-if="hiddenCount > 0" class="load-earlier-wrap">
+        <button class="load-earlier-btn" @click="loadEarlierMessages">
+          <span class="material-symbols-outlined">history</span>
+          加载更早的 {{ Math.min(hiddenCount, 60) }} 条消息（还有 {{ hiddenCount }} 条）
+        </button>
+      </div>
       <template v-for="group in groupedMessages" :key="group.date">
         <div class="date-separator">
           <span>{{ group.date }}</span>
@@ -1790,6 +1685,7 @@ async function handleDeleteMessage(messageId: string) {
         <div
           v-for="msg in group.messages"
           :key="msg.id"
+          v-memo="[msg.status, msg.content, msg.blocks.length, msg.versionCount, msg.activeVersion, editingMessageId === msg.id, (msg as any).kbCitations?.length, state.isStreaming, msg.id === messages[messages.length - 1]?.id]"
           :data-message-id="msg.id"
           class="message"
           :class="[msg.role, { streaming: msg.status === 'streaming', editing: editingMessageId === msg.id }]"
@@ -1831,62 +1727,12 @@ async function handleDeleteMessage(messageId: string) {
           </div>
 
           <!-- Message content: use BlockRenderer for blocks, fallback to MarkdownRenderer -->
-          <div v-if="editingMessageId !== msg.id || msg.role !== 'user'" class="message-content" :class="{ 'markdown-body': msg.role === 'assistant' }">
-            <template v-if="msg.role === 'assistant' && hasBlocks(msg)">
-              <!-- Render tool call blocks -->
-              <BlockRenderer
-                v-for="block in msg.blocks"
-                :key="block.id"
-                :block="block"
-                :is-streaming="msg.status === 'streaming'"
-              />
-              <!-- Also render text content if present -->
-              <MarkdownRenderer
-                v-if="msg.content"
-                :content="msg.content"
-                :is-streaming="msg.status === 'streaming'"
-                @citationClick="(idx: number) => scrollToCitation(msg.id, idx)"
-              />
-            </template>
-            <template v-else-if="msg.role === 'assistant'">
-              <MarkdownRenderer
-                :content="msg.content"
-                :is-streaming="msg.status === 'streaming'"
-                @citationClick="(idx: number) => scrollToCitation(msg.id, idx)"
-              />
-            </template>
-            <template v-else>
-              <!-- User image attachments: thumbnails grid -->
-              <div v-if="msg.blocks?.some(b => b.type === 'image')" class="user-images">
-                <div
-                  v-for="block in msg.blocks.filter(b => b.type === 'image')"
-                  :key="block.id"
-                  class="user-image-thumb"
-                  @click="expandedImageUrl = (block as any).url"
-                >
-                  <img :src="(block as any).url" :alt="(block as any).alt || ''" />
-                </div>
-              </div>
-              <!-- User text -->
-              <span v-if="msg.content">{{ msg.content }}</span>
-              <!-- User file attachments: compact cards -->
-              <div v-if="msg.blocks?.some(b => b.type === 'file')" class="user-files">
-                <div
-                  v-for="block in msg.blocks.filter(b => b.type === 'file')"
-                  :key="block.id"
-                  class="user-file-card"
-                >
-                  <div class="ufc-icon" :class="getFileIconClass((block as any).mimeType)">
-                    <span class="material-symbols-outlined">{{ getFileIcon((block as any).mimeType, (block as any).filename) }}</span>
-                  </div>
-                  <div class="ufc-info">
-                    <span class="ufc-name" :title="(block as any).filename">{{ (block as any).filename }}</span>
-                    <span v-if="(block as any).size" class="ufc-size">{{ formatAttSize((block as any).size) }}</span>
-                  </div>
-                </div>
-              </div>
-            </template>
-          </div>
+          <MessageContent
+            v-if="editingMessageId !== msg.id || msg.role !== 'user'"
+            :message="msg"
+            @citation-click="(idx: number) => scrollToCitation(msg.id, idx)"
+            @image-click="(url: string) => expandedImageUrl = url"
+          />
 
           <!-- Knowledge Base Citations -->
           <div v-if="msg.role === 'assistant' && (msg as any).kbCitations?.length" class="kb-citations" :data-msg-id="msg.id">
@@ -1911,6 +1757,15 @@ async function handleDeleteMessage(messageId: string) {
               </div>
             </Transition>
           </div>
+
+          <!-- 多版本回答切换（重新生成产生） -->
+          <MessageVersions
+            v-if="msg.role === 'assistant' && msg.status !== 'streaming'"
+            :count="msg.versionCount || 0"
+            :active="msg.activeVersion || 0"
+            :disabled="state.isStreaming"
+            @switch="(i: number) => handleSwitchVersion(msg.id, i)"
+          />
 
           <!-- Message actions (only show when not editing) -->
           <MessageActions
@@ -1960,6 +1815,7 @@ async function handleDeleteMessage(messageId: string) {
           :request-id="pendingApproval.requestId"
           :tool-name="pendingApproval.toolName"
           :server-name="pendingApproval.serverName"
+          :permission-tool="pendingApproval.permissionTool"
           :arguments="pendingApproval.arguments"
           :timeout="60"
           @approved="handleApprovalApproved"
@@ -1969,254 +1825,206 @@ async function handleDeleteMessage(messageId: string) {
       </div>
     </Transition>
 
-    <!-- Input area -->
-    <div class="input-area">
-      <!-- Drag handle (input height resizer) -->
-      <div class="input-resizer" @mousedown="startDrag">
-        <div class="resizer-line"></div>
-      </div>
-
-      <!-- Tool buttons -->
-      <InputbarTools
-        v-model:web-search-enabled="webSearchEnabled"
-        v-model:knowledge-enabled="knowledgeEnabled"
-        v-model:thinking-effort="thinkingEffort"
-        v-model:selected-knowledge-bases="selectedKnowledgeBases"
-        v-model:mcp-mode="mcpMode"
-        v-model:selected-mcp-servers="selectedMcpServers"
-        :disabled="state.isStreaming"
-      />
-
-      <!-- Context range dropdown (integrated into input row below) -->
-
-      <!-- Skill variable input panel -->
-      <VariableInputDialog
-        v-if="hasSkillVariables"
-        v-model="skillVariableValues"
-        :variables="selectedSkill!.promptVariables"
-        :visible="showVariablePanel"
-        @close="showVariablePanel = false"
-      />
-
-      <!-- Command panel -->
-      <div v-if="showCommandPanel" class="command-panel">
-        <div class="command-header">
-          <span class="material-symbols-outlined">terminal</span>
-          <span>快捷命令</span>
-        </div>
-        <div class="command-list">
-          <button
-            v-for="cmd in filteredCommands"
-            :key="cmd.name"
-            class="command-item"
-            @click="selectCommand(cmd)"
-          >
-            <span class="material-symbols-outlined">{{ cmd.icon }}</span>
-            <span class="command-label">{{ cmd.label }}</span>
-            <span class="command-name">/{{ cmd.name }}</span>
-          </button>
-          <div v-if="filteredCommands.length === 0" class="command-empty">
-            无匹配命令
-          </div>
-        </div>
-      </div>
-
-      <!-- Hidden file input for attachments (broad accept like Cherry Studio) -->
-      <input
-        ref="fileInputRef"
-        type="file"
-        multiple
-        accept="image/*,.pdf,.txt,.md,.csv,.json,.py,.js,.jsx,.ts,.tsx,.yaml,.yml,.log,.xml,.html,.htm,.css,.scss,.sh,.c,.cpp,.h,.java,.go,.rs,.rb,.php,.sql,.lua,.toml,.ini,.env"
-        style="display: none;"
-        @change="handleFileAttach"
-      />
-
-      <!-- Attachment bar -->
-      <AttachmentBar
-        :attachments="attachments"
-        @remove="removeAttachment"
-      />
-
-      <!-- Attachment error toast (auto-dismiss) -->
-      <Transition name="att-error">
-        <div v-if="attachmentError" class="attachment-error" @click="attachmentError = null">
-          <span class="material-symbols-outlined">warning</span>
-          {{ attachmentError }}
-        </div>
-      </Transition>
-
-      <!-- Selection context indicator (multiple quotes) -->
-      <div v-if="selectionContexts && selectionContexts.length > 0" class="selection-indicator-group">
-        <div class="selection-header">
-          <span class="material-symbols-outlined">format_quote</span>
-          <span class="selection-count">{{ selectionContexts.length }} 条引用</span>
-          <button class="selection-clear" title="清除所有引用" @click="emit('clearSelections')">
-            <span class="material-symbols-outlined">delete_sweep</span>
-          </button>
-        </div>
-        <div class="selection-items">
-          <div v-for="(ctx, idx) in selectionContexts" :key="idx" class="selection-item" :class="{ expanded: expandedQuoteIdx === idx, 'is-message-quote': ctx.elementType === 'message_quote' }">
-            <!-- Collapsed view -->
-            <div class="selection-item-header" @click="expandedQuoteIdx = expandedQuoteIdx === idx ? null : idx; editingQuoteIdx = null">
-              <span v-if="ctx.elementType === 'message_quote'" class="selection-page msg-quote-badge" title="消息引用">
-                <span class="material-symbols-outlined">chat</span>
-              </span>
-              <span v-else-if="ctx.regionImageBase64" class="material-symbols-outlined selection-img-icon" title="已附带图片">image</span>
-              <span class="selection-text">{{ ctx.text.slice(0, 60) }}{{ ctx.text.length > 60 ? '...' : '' }}</span>
-              <span class="selection-page" v-if="ctx.elementType !== 'message_quote' && ctx.page != null">p.{{ ctx.page + 1 }}</span>
-              <button v-if="ctx.elementType !== 'message_quote'" class="selection-locate" title="定位到原文" @click.stop="emit('locateSelection', ctx)">
-                <span class="material-symbols-outlined">my_location</span>
-              </button>
-              <span class="material-symbols-outlined expand-icon">{{ expandedQuoteIdx === idx ? 'expand_less' : 'expand_more' }}</span>
-              <button class="selection-remove" title="移除此引用" @click.stop="emit('removeSelection', idx); if (expandedQuoteIdx === idx) expandedQuoteIdx = null">
-                <span class="material-symbols-outlined">close</span>
-              </button>
-            </div>
-            <!-- Expanded view -->
-            <div v-if="expandedQuoteIdx === idx" class="selection-expanded">
-              <!-- Figure image preview -->
-              <img v-if="ctx.regionImageBase64" :src="ctx.regionImageBase64" class="quote-region-image" alt="Figure preview" />
-              <template v-if="editingQuoteIdx === idx">
-                <textarea
-                  class="quote-edit-textarea"
-                  v-model="editingQuoteText"
-                  rows="3"
-                  @keydown.ctrl.enter="emit('updateSelection', idx, editingQuoteText); editingQuoteIdx = null"
-                  @keydown.escape="editingQuoteIdx = null"
-                ></textarea>
-                <div class="quote-edit-actions">
-                  <button class="quote-edit-btn save" @click="emit('updateSelection', idx, editingQuoteText); editingQuoteIdx = null">
-                    <span class="material-symbols-outlined">check</span> 保存
-                  </button>
-                  <button class="quote-edit-btn cancel" @click="editingQuoteIdx = null">
-                    <span class="material-symbols-outlined">close</span> 取消
-                  </button>
-                </div>
-              </template>
-              <template v-else>
-                <MarkdownRenderer v-if="ctx.elementType === 'table' && !ctx.regionImageBase64" :content="ctx.text" class="quote-full-text quote-markdown-table" />
-                <div v-else class="quote-full-text">{{ ctx.text }}</div>
-                <div class="quote-action-row">
-                  <button v-if="ctx.elementType === 'table' && !ctx.regionImageBase64" class="quote-edit-trigger" @click.stop="cropTableAsImage(idx)" title="表格识别有误？裁剪为图片">
-                    <span class="material-symbols-outlined">crop</span> 裁剪为图片
-                  </button>
-                  <button class="quote-edit-trigger" @click.stop="editingQuoteIdx = idx; editingQuoteText = ctx.text">
-                    <span class="material-symbols-outlined">edit</span> 编辑
-                  </button>
-                </div>
-              </template>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="input-row">
-        <button
-          class="attach-btn"
-          title="Attach file"
-          :disabled="state.isStreaming"
-          @click="triggerFileAttach"
-        >
-          <span class="material-symbols-outlined">attach_file</span>
-        </button>
-        <!-- Context range dropdown button -->
-        <div class="context-dropdown-wrap" ref="contextDropdownRef">
-          <button
-            ref="contextBtnRef"
-            class="attach-btn"
-            :class="{ active: contextRange !== -2 }"
-            :title="'上下文: ' + contextRangeLabel"
+    <!-- 输入区（与助手页共用 ChatInputbar） -->
+    <ChatInputbar
+      ref="inputbarRef"
+      v-model="inputText"
+      placeholder="就这篇 PDF 提问…（输入 / 查看命令）"
+      :is-streaming="state.isStreaming"
+      :attachments="attachments"
+      :attachment-error="attachmentError"
+      :can-send="!!inputText.trim() || attachments.length > 0 || (selectionContexts?.length ?? 0) > 0"
+      show-attach
+      @send="handleSend"
+      @stop="stopGeneration"
+      @files="addFiles"
+      @remove-attachment="removeAttachment"
+      @paste="handleInputPaste"
+      @input="handleInputChange"
+      @keydown="handleKeyDown"
+      @dismiss-error="attachmentError = null"
+    >
+      <template #tools>
+          <InputbarTools
+            v-model:web-search-enabled="webSearchEnabled"
+            v-model:knowledge-enabled="knowledgeEnabled"
+            v-model:thinking-effort="thinkingEffort"
+            v-model:selected-knowledge-bases="selectedKnowledgeBases"
+            v-model:mcp-mode="mcpMode"
+            v-model:selected-mcp-servers="selectedMcpServers"
+            v-model:skills-mode="skillsMode"
+            v-model:selected-skills="selectedSkills"
             :disabled="state.isStreaming"
-            @click="openContextMenu"
-          >
-            <span class="material-symbols-outlined">{{ contextRangeIcon }}</span>
-          </button>
-          <Teleport to="body">
-          <Transition name="ctx-menu">
-            <div v-if="showContextMenu" class="context-menu" :style="contextMenuStyle" ref="contextMenuRef">
-              <div
-                class="context-menu-item"
-                :class="{ active: contextRange === -2 }"
-                @click="contextRange = -2; contextRangeInput = ''; showContextMenu = false"
-              >
-                <span class="material-symbols-outlined">block</span>
-                <span>关闭</span>
+          />
+      </template>
+
+      <template #above>
+        <!-- Command panel -->
+        <div v-if="showCommandPanel" class="command-panel">
+          <div class="command-header">
+            <span class="material-symbols-outlined">terminal</span>
+            <span>快捷命令</span>
+          </div>
+          <div class="command-list">
+            <button
+              v-for="cmd in filteredCommands"
+              :key="cmd.name"
+              class="command-item"
+              @click="selectCommand(cmd)"
+            >
+              <span class="material-symbols-outlined">{{ cmd.icon }}</span>
+              <span class="command-label">{{ cmd.label }}</span>
+              <span class="command-name">/{{ cmd.name }}</span>
+            </button>
+            <div v-if="filteredCommands.length === 0" class="command-empty">
+              无匹配命令
+            </div>
+          </div>
+        </div>
+        <!-- Selection context indicator (multiple quotes) -->
+        <div v-if="selectionContexts && selectionContexts.length > 0" class="selection-indicator-group">
+          <div class="selection-header">
+            <span class="material-symbols-outlined">format_quote</span>
+            <span class="selection-count">{{ selectionContexts.length }} 条引用</span>
+            <button class="selection-clear" title="清除所有引用" @click="emit('clearSelections')">
+              <span class="material-symbols-outlined">delete_sweep</span>
+            </button>
+          </div>
+          <div class="selection-items">
+            <div v-for="(ctx, idx) in selectionContexts" :key="idx" class="selection-item" :class="{ expanded: expandedQuoteIdx === idx, 'is-message-quote': ctx.elementType === 'message_quote' }">
+              <!-- Collapsed view -->
+              <div class="selection-item-header" @click="expandedQuoteIdx = expandedQuoteIdx === idx ? null : idx; editingQuoteIdx = null">
+                <span v-if="ctx.elementType === 'message_quote'" class="selection-page msg-quote-badge" title="消息引用">
+                  <span class="material-symbols-outlined">chat</span>
+                </span>
+                <span v-else-if="ctx.regionImageBase64" class="material-symbols-outlined selection-img-icon" title="已附带图片">image</span>
+                <span class="selection-text">{{ ctx.text.slice(0, 60) }}{{ ctx.text.length > 60 ? '...' : '' }}</span>
+                <span class="selection-page" v-if="ctx.elementType !== 'message_quote' && ctx.page != null">p.{{ ctx.page + 1 }}</span>
+                <button v-if="ctx.elementType !== 'message_quote'" class="selection-locate" title="定位到原文" @click.stop="emit('locateSelection', ctx)">
+                  <span class="material-symbols-outlined">my_location</span>
+                </button>
+                <span class="material-symbols-outlined expand-icon">{{ expandedQuoteIdx === idx ? 'expand_less' : 'expand_more' }}</span>
+                <button class="selection-remove" title="移除此引用" @click.stop="emit('removeSelection', idx); if (expandedQuoteIdx === idx) expandedQuoteIdx = null">
+                  <span class="material-symbols-outlined">close</span>
+                </button>
               </div>
-              <div
-                class="context-menu-item"
-                :class="{ active: contextRange === -3 }"
-                @click="contextRange = -3; contextRangeInput = ''; showContextMenu = false"
-              >
-                <span class="material-symbols-outlined">search</span>
-                <span>RAG</span>
-              </div>
-              <div
-                class="context-menu-item has-input"
-                :class="{ active: contextRange >= 0 }"
-                @click.stop="contextRangeInputEl?.focus()"
-              >
-                <span class="material-symbols-outlined">swap_horiz</span>
-                <span>±</span>
-                <input
-                  ref="contextRangeInputEl"
-                  type="number"
-                  min="0"
-                  class="ctx-page-input"
-                  v-model="contextRangeInput"
-                  placeholder="N"
-                  @input="onContextRangeInput"
-                  @keydown.enter="contextRange >= 0 ? showContextMenu = false : null"
-                />
-                <div class="ctx-arrow-btns">
-                  <button class="ctx-arrow-btn" @click.stop="incrementContextRange" title="+1">▲</button>
-                  <button class="ctx-arrow-btn" @click.stop="decrementContextRange" title="-1">▼</button>
-                </div>
-                <span>页</span>
-                <span v-if="contextRange >= 0" class="ctx-range-hint">（{{ contextRangeLabel }}）</span>
-              </div>
-              <div
-                class="context-menu-item"
-                :class="{ active: contextRange === -1 }"
-                @click="contextRange = -1; contextRangeInput = ''; showContextMenu = false"
-              >
-                <span class="material-symbols-outlined">article</span>
-                <span>全文</span>
+              <!-- Expanded view -->
+              <div v-if="expandedQuoteIdx === idx" class="selection-expanded">
+                <!-- Figure image preview -->
+                <img v-if="ctx.regionImageBase64" :src="ctx.regionImageBase64" class="quote-region-image" alt="Figure preview" />
+                <template v-if="editingQuoteIdx === idx">
+                  <textarea
+                    class="quote-edit-textarea"
+                    v-model="editingQuoteText"
+                    rows="3"
+                    @keydown.ctrl.enter="emit('updateSelection', idx, editingQuoteText); editingQuoteIdx = null"
+                    @keydown.escape="editingQuoteIdx = null"
+                  ></textarea>
+                  <div class="quote-edit-actions">
+                    <button class="quote-edit-btn save" @click="emit('updateSelection', idx, editingQuoteText); editingQuoteIdx = null">
+                      <span class="material-symbols-outlined">check</span> 保存
+                    </button>
+                    <button class="quote-edit-btn cancel" @click="editingQuoteIdx = null">
+                      <span class="material-symbols-outlined">close</span> 取消
+                    </button>
+                  </div>
+                </template>
+                <template v-else>
+                  <MarkdownRenderer v-if="ctx.elementType === 'table' && !ctx.regionImageBase64" :content="ctx.text" class="quote-full-text quote-markdown-table" />
+                  <div v-else class="quote-full-text">{{ ctx.text }}</div>
+                  <div class="quote-action-row">
+                    <button v-if="ctx.elementType === 'table' && !ctx.regionImageBase64" class="quote-edit-trigger" @click.stop="cropTableAsImage(idx)" title="表格识别有误？裁剪为图片">
+                      <span class="material-symbols-outlined">crop</span> 裁剪为图片
+                    </button>
+                    <button class="quote-edit-trigger" @click.stop="editingQuoteIdx = idx; editingQuoteText = ctx.text">
+                      <span class="material-symbols-outlined">edit</span> 编辑
+                    </button>
+                  </div>
+                </template>
               </div>
             </div>
-          </Transition>
-          </Teleport>
+          </div>
         </div>
-        <textarea
-          v-model="inputText"
-          placeholder="Ask about this PDF... (输入 / 查看命令)"
-          :disabled="state.isStreaming"
-          rows="1"
-          :style="{ minHeight: inputHeight + 'px', maxHeight: inputHeight + 'px' }"
-          @keydown="handleKeyDown"
-          @paste="handleInputPaste"
-          @input="handleInputChange"
-        />
-        <div class="input-actions">
-          <button
-            v-if="state.isStreaming"
-            class="action-btn stop"
-            title="Stop generating"
-            @click="stopGeneration"
-          >
-            <span class="material-symbols-outlined">stop</span>
-          </button>
-          <button
-            v-else
-            class="action-btn send"
-            :disabled="!inputText.trim() && !hasAttachments"
-            title="Send message"
-            @click="handleSend"
-          >
-            <span class="material-symbols-outlined">arrow_upward</span>
-          </button>
-        </div>
-      </div>
-    </div>
+      </template>
+
+      <template #actions-left>
+          <!-- Context range dropdown button -->
+          <div class="context-dropdown-wrap" ref="contextDropdownRef">
+            <button
+              ref="contextBtnRef"
+              class="attach-btn"
+              :class="{ active: contextRange !== -2 }"
+              :title="'上下文: ' + contextRangeLabel"
+              :disabled="state.isStreaming"
+              @click="openContextMenu"
+            >
+              <span class="material-symbols-outlined">{{ contextRangeIcon }}</span>
+            </button>
+            <Teleport to="body">
+            <Transition name="ctx-menu">
+              <div v-if="showContextMenu" class="context-menu" :style="contextMenuStyle" ref="contextMenuRef">
+                <div
+                  class="context-menu-item"
+                  :class="{ active: contextRange === -4 }"
+                  @click="contextRange = -4; contextRangeInput = ''; showContextMenu = false"
+                >
+                  <span class="material-symbols-outlined">auto_awesome</span>
+                  <span>自适应（单段引用优先读附近原文）</span>
+                </div>
+                <div
+                  class="context-menu-item"
+                  :class="{ active: contextRange === -2 }"
+                  @click="contextRange = -2; contextRangeInput = ''; showContextMenu = false"
+                >
+                  <span class="material-symbols-outlined">block</span>
+                  <span>关闭</span>
+                </div>
+                <div
+                  class="context-menu-item"
+                  :class="{ active: contextRange === -3 }"
+                  @click="contextRange = -3; contextRangeInput = ''; showContextMenu = false"
+                >
+                  <span class="material-symbols-outlined">search</span>
+                  <span>RAG</span>
+                </div>
+                <div
+                  class="context-menu-item has-input"
+                  :class="{ active: contextRange >= 0 }"
+                  @click.stop="contextRangeInputEl?.focus()"
+                >
+                  <span class="material-symbols-outlined">swap_horiz</span>
+                  <span>±</span>
+                  <input
+                    ref="contextRangeInputEl"
+                    type="number"
+                    min="0"
+                    class="ctx-page-input"
+                    v-model="contextRangeInput"
+                    placeholder="N"
+                    @input="onContextRangeInput"
+                    @keydown.enter="contextRange >= 0 ? showContextMenu = false : null"
+                  />
+                  <div class="ctx-arrow-btns">
+                    <button class="ctx-arrow-btn" @click.stop="incrementContextRange" title="+1">▲</button>
+                    <button class="ctx-arrow-btn" @click.stop="decrementContextRange" title="-1">▼</button>
+                  </div>
+                  <span>页</span>
+                  <span v-if="contextRange >= 0" class="ctx-range-hint">（{{ contextRangeLabel }}）</span>
+                </div>
+                <div
+                  class="context-menu-item"
+                  :class="{ active: contextRange === -1 }"
+                  @click="contextRange = -1; contextRangeInput = ''; showContextMenu = false"
+                >
+                  <span class="material-symbols-outlined">article</span>
+                  <span>全文</span>
+                </div>
+              </div>
+            </Transition>
+            </Teleport>
+          </div>
+      </template>
+    </ChatInputbar>
     </div>
     <!-- End of chat-main -->
 
@@ -2428,6 +2236,36 @@ async function handleDeleteMessage(messageId: string) {
   border: 1px solid var(--c-border);
 }
 
+/* Load earlier messages */
+.load-earlier-wrap {
+  display: flex;
+  justify-content: center;
+  margin: 8px 0;
+}
+
+.load-earlier-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.75rem;
+  color: var(--c-text-muted);
+  background: var(--bg-panel);
+  padding: 6px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--c-border);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.load-earlier-btn:hover {
+  color: var(--c-primary);
+  border-color: var(--c-primary);
+}
+
+.load-earlier-btn .material-symbols-outlined {
+  font-size: 16px;
+}
+
 /* Welcome section */
 .welcome-section {
   text-align: center;
@@ -2550,12 +2388,6 @@ async function handleDeleteMessage(messageId: string) {
 .message-time {
   font-size: 0.7rem;
   color: var(--c-text-muted);
-}
-
-.message-content {
-  font-size: 0.9rem;
-  line-height: 1.6;
-  word-break: break-word;
 }
 
 .message.user .message-content {
@@ -3005,117 +2837,6 @@ async function handleDeleteMessage(messageId: string) {
   background: var(--c-primary-dim);
 }
 
-/* User message image thumbnails */
-.user-images {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-
-.user-image-thumb {
-  width: 120px;
-  height: 120px;
-  border-radius: 10px;
-  overflow: hidden;
-  cursor: zoom-in;
-  border: 2px solid rgba(255, 255, 255, 0.12);
-  transition: border-color 0.15s ease, transform 0.15s ease;
-  flex-shrink: 0;
-}
-
-.user-image-thumb:hover {
-  border-color: rgba(255, 255, 255, 0.35);
-  transform: scale(1.03);
-}
-
-.user-image-thumb img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
-/* User message file cards */
-.user-files {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-top: 6px;
-}
-
-.user-file-card {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 12px;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 10px;
-  max-width: 280px;
-  transition: background 0.15s ease;
-}
-
-.user-file-card:hover {
-  background: rgba(255, 255, 255, 0.14);
-}
-
-.ufc-icon {
-  width: 36px;
-  height: 36px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 8px;
-  flex-shrink: 0;
-}
-
-.ufc-icon.icon-pdf {
-  background: rgba(239, 68, 68, 0.15);
-  color: #f87171;
-}
-
-.ufc-icon.icon-image {
-  background: rgba(139, 92, 246, 0.15);
-  color: #a78bfa;
-}
-
-.ufc-icon.icon-code {
-  background: rgba(59, 130, 246, 0.15);
-  color: #60a5fa;
-}
-
-.ufc-icon.icon-default {
-  background: rgba(255, 255, 255, 0.1);
-  color: rgba(255, 255, 255, 0.65);
-}
-
-.ufc-icon .material-symbols-outlined {
-  font-size: 20px;
-}
-
-.ufc-info {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  flex: 1;
-}
-
-.ufc-name {
-  font-size: 0.78rem;
-  font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: inherit;
-}
-
-.ufc-size {
-  font-size: 0.65rem;
-  opacity: 0.6;
-  margin-top: 1px;
-}
-
 /* Image lightbox (user attachment preview) */
 .user-image-lightbox {
   position: fixed;
@@ -3133,29 +2854,6 @@ async function handleDeleteMessage(messageId: string) {
   max-height: 90vh;
   object-fit: contain;
   border-radius: 8px;
-}
-
-/* Light theme overrides for user attachments */
-[data-theme="light"] .user-image-thumb {
-  border-color: rgba(0, 0, 0, 0.08);
-}
-
-[data-theme="light"] .user-image-thumb:hover {
-  border-color: rgba(0, 0, 0, 0.2);
-}
-
-[data-theme="light"] .user-file-card {
-  background: rgba(0, 0, 0, 0.04);
-  border-color: rgba(0, 0, 0, 0.08);
-}
-
-[data-theme="light"] .user-file-card:hover {
-  background: rgba(0, 0, 0, 0.08);
-}
-
-[data-theme="light"] .ufc-icon.icon-default {
-  background: rgba(0, 0, 0, 0.06);
-  color: rgba(0, 0, 0, 0.5);
 }
 
 .input-row textarea {
@@ -3318,6 +3016,10 @@ async function handleDeleteMessage(messageId: string) {
 
 .command-label {
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .command-name {

@@ -4,59 +4,20 @@
 与 AssistantService/SkillService 保持一致的架构模式。
 """
 import asyncio
-import json as _json
 import logging
-import time
-import uuid
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Optional
 
-from src.services.database import get_database
+from src.services.database import PaperScope, get_database
+from src.services.discovery import CollectionPlan, collect
 from src.models.subscription import (
     generate_subscription_id,
     CrawlResult,
 )
 
 logger = logging.getLogger(__name__)
-
-
-# ==================== 管道阶段定义（用于 analysis_pipeline_config 表 UI 展示） ====================
-
-DEFAULT_PIPELINE_STAGES = [
-    {
-        "stage_key": "read",
-        "stage_name": "论文阅读",
-        "description": "Reader Agent 提取论文结构化信息 → ReadingNote",
-        "stage_order": 1,
-        "max_tokens": 4000,
-        "temperature": 0.3,
-    },
-    {
-        "stage_key": "analyze",
-        "stage_name": "技术分析",
-        "description": "Analyst Agent 深度分析 → TechnicalAnalysis",
-        "stage_order": 2,
-        "max_tokens": 4000,
-        "temperature": 0.4,
-    },
-    {
-        "stage_key": "critique",
-        "stage_name": "批判评审",
-        "description": "Critic Agent 审查分析 → CriticReport（可选）",
-        "stage_order": 3,
-        "max_tokens": 3000,
-        "temperature": 0.3,
-    },
-    {
-        "stage_key": "evaluate",
-        "stage_name": "综合评估",
-        "description": "Evaluator 聚合评分 → FinalEvaluation（纯数学，不调 LLM）",
-        "stage_order": 4,
-        "max_tokens": 0,
-        "temperature": 0.0,
-    },
-]
 
 
 class PaperService:
@@ -66,10 +27,14 @@ class PaperService:
         self.db = get_database()
         self._adapters: dict = {}
         self._init_adapters()
-        self._seed_default_subscription()
-        self._seed_pipeline_config()
 
     # ==================== Adapter 初始化 ====================
+
+    @cached_property
+    def jobs(self):
+        from src.services.paper_jobs import PaperJobs
+
+        return PaperJobs(self)
 
     def _init_adapters(self):
         """初始化爬虫适配器（轻量级，无 LLM 依赖）"""
@@ -96,7 +61,9 @@ class PaperService:
 
         for AdapterClass in adapter_classes:
             try:
-                adapter = AdapterClass()
+                # DBLP must not issue ten extra Semantic Scholar requests for an
+                # unselected source or replace a PDF with a fuzzy title match.
+                adapter = AdapterClass(enrich_abstracts=False) if AdapterClass is DBLPAdapter else AdapterClass()
                 name = getattr(adapter, 'source_name', AdapterClass.__name__.lower())
                 self._adapters[name] = adapter
                 logger.debug(f"Loaded adapter: {name}")
@@ -105,60 +72,30 @@ class PaperService:
 
         logger.info(f"PaperService initialized with {len(self._adapters)} adapters: {list(self._adapters.keys())}")
 
+    def source_enabled(self, name: str, saved: Optional[dict] = None) -> bool:
+        """保留已有库的来源开关，未保存的来源使用启动配置。"""
+        if saved is None:
+            saved = self.db.general_settings().get("sources", {})
+        return saved.get(name, getattr(self.db.settings.crawler, f"{name}_enabled", True))
+
+    def adapter_available(self, name: str) -> bool:
+        """区分适配器自身是否可用和用户的启用偏好。"""
+        adapter = self._adapters.get(name)
+        return adapter is not None and bool(getattr(adapter, 'is_available', True))
+
     def get_available_sources(self) -> list[dict]:
         """获取可用的数据源列表"""
+        saved = self.db.general_settings().get("sources", {})
         sources = []
         for name, adapter in self._adapters.items():
             sources.append({
                 "name": name,
                 "displayName": getattr(adapter, 'display_name', name),
-                "isAvailable": getattr(adapter, 'is_available', True),
+                "isAvailable": self.source_enabled(name, saved) and self.adapter_available(name),
             })
         return sources
 
     # ==================== Subscription CRUD ====================
-
-    def _seed_default_subscription(self):
-        """首次运行时创建默认订阅"""
-        existing = self.db.get_subscriptions()
-        if existing:
-            return
-
-        default_sub = {
-            'id': generate_subscription_id(),
-            'name': 'AI 研究热点',
-            'description': '追踪人工智能、大语言模型、机器学习领域的最新论文',
-            'keywords': ['large language model', 'transformer', 'deep learning'],
-            'sources': ['arxiv', 'semantic_scholar'],
-            'arxiv_categories': ['cs.AI', 'cs.LG', 'cs.CL'],
-            'crawl_frequency': 'daily',
-            'max_results_per_source': 20,
-            'enabled': True,
-            'created_at': datetime.now().isoformat(),
-        }
-        self.db.add_subscription(default_sub)
-        logger.info("Seeded default subscription: AI 研究热点")
-
-    def _seed_pipeline_config(self):
-        """确保分析管线配置与新管道对齐"""
-        existing = self.db.get_analysis_pipeline_config()
-        existing_keys = {s['stage_key'] for s in existing} if existing else set()
-        new_keys = {s['stage_key'] for s in DEFAULT_PIPELINE_STAGES}
-
-        # 插入/更新新阶段
-        for stage in DEFAULT_PIPELINE_STAGES:
-            if stage['stage_key'] not in existing_keys:
-                self.db.upsert_analysis_stage_config(stage['stage_key'], stage)
-
-        # 删除旧阶段
-        old_keys = existing_keys - new_keys
-        if old_keys:
-            import sqlite3
-            with sqlite3.connect(self.db.db_path) as conn:
-                for key in old_keys:
-                    conn.execute("DELETE FROM analysis_pipeline_config WHERE stage_key = ?", (key,))
-                conn.commit()
-            logger.info(f"Removed old pipeline stages: {old_keys}")
 
     def create_subscription(self, data: dict) -> Optional[dict]:
         """创建订阅"""
@@ -168,6 +105,8 @@ class PaperService:
             'name': data.get('name', '未命名订阅'),
             'description': data.get('description', ''),
             'keywords': data.get('keywords', []),
+            'exclude': data.get('exclude', []),
+            'pdf_only': data.get('pdf_only', False),
             'sources': data.get('sources', ['arxiv']),
             'arxiv_categories': data.get('arxivCategories', data.get('arxiv_categories', [])),
             'crawl_frequency': data.get('crawlFrequency', data.get('crawl_frequency', 'daily')),
@@ -211,103 +150,61 @@ class PaperService:
 
     # ==================== 爬取执行 ====================
 
-    async def crawl_subscription(self, sub_id: str) -> CrawlResult:
+    async def crawl_subscription(self, sub_id: str, *, started_at: datetime | None = None) -> CrawlResult:
         """按订阅配置爬取论文"""
         sub = self.db.get_subscription(sub_id)
         if not sub:
             return CrawlResult(errors=[f"Subscription {sub_id} not found"])
 
-        start = time.time()
-        sources = sub.get('sources', [])
-        keywords = sub.get('keywords', [])
-        max_per_source = sub.get('max_results_per_source', sub.get('maxResultsPerSource', 20))
-        arxiv_categories = sub.get('arxiv_categories', sub.get('arxivCategories', []))
-
-        all_papers = []
-        errors = []
-        sources_used = []
-
-        for source_name in sources:
-            adapter = self._adapters.get(source_name)
-            if not adapter:
-                errors.append(f"Adapter not found: {source_name}")
-                continue
-
-            if not getattr(adapter, 'is_available', True):
-                errors.append(f"{source_name}: adapter disabled")
-                continue
-
-            # 检查熔断器状态
-            from src.agents.crawlers.base_adapter import CircuitState
-            circuit = getattr(adapter, '_circuit_state', CircuitState.CLOSED)
-            if circuit == CircuitState.OPEN:
-                errors.append(f"{source_name}: circuit breaker open (recent failures)")
-                continue
-
-            sources_used.append(source_name)
-
-            # 如果有关键词则搜索，否则获取最新
-            if keywords:
-                for keyword in keywords:
-                    try:
-                        papers = await self._call_with_retry(
-                            lambda kw=keyword: adapter.search(kw, max_results=max_per_source),
-                            source_name,
-                        )
-                        all_papers.extend(papers)
-                    except Exception as e:
-                        errors.append(f"{source_name} search '{keyword}': {e}")
-            else:
-                try:
-                    # 向适配器传递订阅级别的配置
-                    kwargs = {"max_results": max_per_source}
-                    if source_name == "arxiv" and arxiv_categories:
-                        kwargs["categories"] = arxiv_categories
-                    if source_name == "semantic_scholar":
-                        days_back = sub.get('days_back')
-                        if days_back:
-                            kwargs["days_back"] = days_back
-                    papers = await self._call_with_retry(
-                        lambda kw=kwargs: adapter.fetch_latest(**kw),
-                        source_name,
-                    )
-                    all_papers.extend(papers)
-                except Exception as e:
-                    errors.append(f"{source_name} fetch_latest: {e}")
-
-        # 存储并去重
-        stored_count, dup_count, stored_ids = self._store_papers(all_papers, subscription_id=sub_id)
-        if stored_ids:
-            download_stats = await self._download_pdfs_for_papers(stored_ids)
-            if download_stats["failed"] > 0:
-                errors.extend(download_stats["errors"][:5])
-
-        # 更新订阅统计
-        current_total = sub.get('total_papers_found', sub.get('totalPapersFound', 0))
-        self.db.update_subscription(sub_id, {
-            'last_crawl_at': datetime.now().isoformat(),
-            'total_papers_found': current_total + stored_count,
-        })
-
-        duration = time.time() - start
-        return CrawlResult(
-            subscription_id=sub_id,
-            papers_fetched=len(all_papers),
-            papers_stored=stored_count,
-            papers_duplicated=dup_count,
-            paper_ids=stored_ids,
-            sources_used=sources_used,
-            errors=errors,
-            duration_seconds=round(duration, 2),
+        plan = CollectionPlan(
+            sources=sub.get("sources", []),
+            keywords=sub.get("keywords", []),
+            exclude=sub.get("exclude", []),
+            pdf_only=sub.get("pdf_only", False),
+            max_results=sub.get("max_results_per_source", 20),
+            arxiv_categories=sub.get("arxiv_categories", []),
         )
+        started_at = started_at or datetime.now()
+        result = await collect(self, plan, sub_id)
+        if result.sources_used or result.papers_stored:
+            self.db.update_subscription(sub_id, {
+                "last_crawl_at": started_at.isoformat(),
+                "total_papers_found": sub.get("total_papers_found", 0) + result.papers_stored,
+            })
+        return result
+
+    @staticmethod
+    def _is_due(sub: dict, now: datetime) -> bool:
+        """Frequency is a minimum spacing, evaluated when the scheduler fires."""
+        mode = sub.get("crawl_frequency", "daily")
+        if mode == "manual" or not sub.get("enabled", True):
+            return False
+        try:
+            last = datetime.fromisoformat(sub.get("last_crawl_at") or "")
+        except ValueError:
+            return True
+        if last.tzinfo:
+            last = last.astimezone().replace(tzinfo=None)
+        if now.tzinfo:
+            now = now.astimezone().replace(tzinfo=None)
+        if mode in {"hourly", "twice_daily"}:
+            # Cron has minute resolution. Source latency and event-loop jitter
+            # must not turn an hourly task into a two-hour task.
+            last = last.replace(second=0, microsecond=0)
+            now = now.replace(second=0, microsecond=0)
+            return (now - last).total_seconds() >= (3600 if mode == "hourly" else 43200)
+        return (now.date() - last.date()).days >= (7 if mode == "weekly" else 1)
 
     async def crawl_all_enabled(self) -> list[CrawlResult]:
         """爬取所有启用的订阅（调度器入口）"""
         subs = self.db.get_subscriptions(enabled_only=True)
         results = []
+        triggered_at = datetime.now()
         for sub in subs:
+            if not self._is_due(sub, triggered_at):
+                continue
             try:
-                result = await self.crawl_subscription(sub['id'])
+                result = await self.crawl_subscription(sub['id'], started_at=triggered_at)
                 results.append(result)
             except Exception as e:
                 logger.error(f"Error crawling subscription {sub['id']}: {e}")
@@ -317,89 +214,8 @@ class PaperService:
                 ))
         return results
 
-    async def _call_with_retry(self, fn, source_name: str,
-                               max_retries: int = 2, timeout: float = 30.0) -> list:
-        """带重试和超时的适配器调用
-
-        Args:
-            fn: 零参数可调用，返回协程（每次重试会重新调用）
-            source_name: 数据源名称（用于日志）
-            max_retries: 最大重试次数
-            timeout: 超时秒数
-        """
-        for attempt in range(max_retries + 1):
-            try:
-                result = await asyncio.wait_for(fn(), timeout=timeout)
-                return result
-            except asyncio.TimeoutError:
-                logger.warning(f"{source_name}: timeout (attempt {attempt + 1}/{max_retries + 1})")
-                if attempt < max_retries:
-                    await asyncio.sleep(2 ** attempt)
-                else:
-                    raise TimeoutError(f"{source_name}: timed out after {max_retries + 1} attempts")
-            except Exception as e:
-                logger.warning(f"{source_name}: error (attempt {attempt + 1}): {e}")
-                if attempt < max_retries:
-                    await asyncio.sleep(2 ** attempt)
-                else:
-                    raise
-
-    async def crawl_manual(self, sources: list[str] = None, max_results: int = 20) -> CrawlResult:
-        """手动触发爬取（不绑定订阅）"""
-        start = time.time()
-        if not sources:
-            # 默认只使用可用的适配器
-            sources = [
-                name for name, adapter in self._adapters.items()
-                if getattr(adapter, 'is_available', True)
-            ][:3]
-
-        all_papers = []
-        errors = []
-        sources_used = []
-
-        for source_name in sources:
-            adapter = self._adapters.get(source_name)
-            if not adapter:
-                errors.append(f"Adapter not found: {source_name}")
-                continue
-
-            if not getattr(adapter, 'is_available', True):
-                continue  # 静默跳过禁用的适配器
-
-            # 检查熔断器状态
-            from src.agents.crawlers.base_adapter import CircuitState
-            circuit = getattr(adapter, '_circuit_state', CircuitState.CLOSED)
-            if circuit == CircuitState.OPEN:
-                errors.append(f"{source_name}: circuit breaker open")
-                continue
-
-            sources_used.append(source_name)
-            try:
-                papers = await self._call_with_retry(
-                    lambda: adapter.fetch_latest(max_results=max_results),
-                    source_name,
-                )
-                all_papers.extend(papers)
-            except Exception as e:
-                errors.append(f"{source_name}: {e}")
-
-        stored_count, dup_count, stored_ids = self._store_papers(all_papers)
-        if stored_ids:
-            download_stats = await self._download_pdfs_for_papers(stored_ids)
-            if download_stats["failed"] > 0:
-                errors.extend(download_stats["errors"][:5])
-        duration = time.time() - start
-
-        return CrawlResult(
-            papers_fetched=len(all_papers),
-            papers_stored=stored_count,
-            papers_duplicated=dup_count,
-            paper_ids=stored_ids,
-            sources_used=sources_used,
-            errors=errors,
-            duration_seconds=round(duration, 2),
-        )
+    async def crawl_manual(self, sources: list[str] | None = None, max_results: int = 20) -> CrawlResult:
+        return await collect(self, CollectionPlan(sources=sources or ["arxiv"], max_results=max_results))
 
     async def download_pdfs_for_papers(self, paper_ids: list[str]) -> dict:
         """å…¬å¼€æ–¹æ³•ï¼šä¸ºæŒ‡å®šè®ºæ–‡ä¸‹è½½PDFå¹¶æå–å…¨æ–‡"""
@@ -479,66 +295,11 @@ class PaperService:
 
         支持跨源去重：通过 arXiv ID 和标题归一化识别同一篇论文
         """
-        import re
-        stored = 0
-        duplicated = 0
-        stored_ids: list[str] = []
-        seen_ids: set[str] = set()  # 批次内去重
-        seen_titles: set[str] = set()  # 批次内标题去重
-
+        rows = []
         for paper in papers:
-            paper_id = getattr(paper, 'id', '') or getattr(paper, 'arxiv_id', '')
-            if not paper_id:
+            paper_id = getattr(paper, "id", "") or getattr(paper, "arxiv_id", "")
+            if not paper_id or not (getattr(paper, "title", "") or "").strip():
                 continue
-
-            # 批次内去重（ID）
-            if paper_id in seen_ids:
-                duplicated += 1
-                continue
-            seen_ids.add(paper_id)
-
-            # 批次内去重（标题）
-            from src.services.database import _normalize_title
-            norm_title = _normalize_title(getattr(paper, 'title', ''))
-            if norm_title and norm_title in seen_titles:
-                duplicated += 1
-                if subscription_id:
-                    # 关联已有论文到订阅
-                    existing = self.db.find_paper_by_normalized_title(getattr(paper, 'title', ''))
-                    if existing:
-                        self.db.add_subscription_paper(subscription_id, existing['id'])
-                continue
-            if norm_title:
-                seen_titles.add(norm_title)
-
-            # 检查 DB 中是否已存在 (按 paper_id)
-            existing = self.db.get_paper(paper_id)
-            if existing:
-                duplicated += 1
-                if subscription_id:
-                    self.db.add_subscription_paper(subscription_id, paper_id)
-                continue
-
-            # 跨源去重：提取 arXiv ID，检查是否以其他源 ID 存在
-            arxiv_id = self._extract_arxiv_id(paper)
-            if arxiv_id and not paper_id.startswith("arxiv:"):
-                canonical_id = f"arxiv:{arxiv_id}"
-                if canonical_id in seen_ids or self.db.get_paper(canonical_id):
-                    duplicated += 1
-                    if subscription_id:
-                        self.db.add_subscription_paper(subscription_id, canonical_id)
-                    continue
-                seen_ids.add(canonical_id)
-
-            # 标题模糊去重（针对无 arXiv ID 的论文）
-            if not arxiv_id and norm_title and len(norm_title) > 15:
-                existing_by_title = self.db.find_paper_by_normalized_title(getattr(paper, 'title', ''))
-                if existing_by_title:
-                    duplicated += 1
-                    if subscription_id:
-                        self.db.add_subscription_paper(subscription_id, existing_by_title['id'])
-                    continue
-
             # 获取 source，处理枚举
             source = getattr(paper, 'source', 'unknown')
             if hasattr(source, 'value'):
@@ -563,54 +324,23 @@ class PaperService:
                 'status': 'discovered',
             }
 
-            if self.db.add_paper(paper_data):
-                stored += 1
-                stored_ids.append(paper_id)
-                if subscription_id:
-                    self.db.add_subscription_paper(subscription_id, paper_id)
-
-        return stored, duplicated, stored_ids
-
-    @staticmethod
-    def _extract_arxiv_id(paper) -> str | None:
-        """从任意来源的论文中提取 arXiv ID（用于跨源去重）"""
-        import re
-        arxiv_pattern = re.compile(r'(\d{4}\.\d{4,5}(?:v\d+)?)')
-
-        # 1. ID 本身包含 arXiv
-        paper_id = getattr(paper, 'id', '') or ''
-        if paper_id.startswith('arxiv:'):
-            return paper_id.split(':', 1)[1]
-
-        # 2. source_id 是 arXiv ID
-        source_id = getattr(paper, 'source_id', '') or ''
-        m = arxiv_pattern.match(source_id)
-        if m:
-            return m.group(1)
-
-        # 3. PDF URL 包含 arXiv
-        pdf_url = getattr(paper, 'pdf_url', '') or ''
-        m = arxiv_pattern.search(pdf_url)
-        if m:
-            return m.group(1)
-
-        # 4. URL 包含 arXiv
-        url = getattr(paper, 'url', '') or ''
-        m = arxiv_pattern.search(url)
-        if m and 'arxiv' in url.lower():
-            return m.group(1)
-
-        return None
+            rows.append(paper_data)
+        return self.db.store_discoveries(rows, subscription_id)
 
     # ==================== 论文查询 ====================
 
     def get_papers(self, limit: int = 20, offset: int = 0,
                    filter_type: str = "all", sort: str = "date",
-                   search: str = "", reading_status: str = "") -> tuple[list[dict], int]:
-        """获取论文列表 + 总数"""
-        papers = self.db.get_papers(limit=limit, offset=offset,
-                                    filter_type=filter_type, search=search, sort=sort, reading_status=reading_status)
-        total = self.db.get_paper_count(filter_type, search=search, reading_status=reading_status)
+                   search: str = "", *, source: str | None = None, min_score: float = 0,
+                   topic: str | None = None, reading_status: str | None = None,
+                   scope: PaperScope = PaperScope()) -> tuple[list[dict], int]:
+        """获取论文列表 + 总数（列裁剪，不拖 full_text）"""
+        from src.services.database import PAPER_LIST_COLUMNS
+        filters = dict(filter_type=filter_type, search=search, source=source, min_score=min_score,
+                       topic=topic, reading_status=reading_status, scope=scope)
+        papers = self.db.get_papers(limit=limit, offset=offset, sort=sort, **filters,
+                                    columns=PAPER_LIST_COLUMNS, include_status=True)
+        total = self.db.get_paper_count(**filters)
         return papers, total
 
     def get_paper(self, paper_id: str) -> Optional[dict]:
@@ -620,13 +350,6 @@ class PaperService:
     def get_stats(self) -> dict:
         """获取统计数据"""
         return self.db.get_stats()
-
-    def get_recommendations(self, limit: int = 10) -> list[dict]:
-        """获取推荐论文（按评分排序的已分析论文）"""
-        papers = self.db.get_papers(limit=limit, filter_type="all")
-        analyzed = [p for p in papers if p.get('is_analyzed') and p.get('score')]
-        analyzed.sort(key=lambda x: x.get('score', 0), reverse=True)
-        return analyzed[:limit]
 
     def get_trending_topics(self, limit: int = 10) -> list[dict]:
         """获取热门主题"""
@@ -656,21 +379,8 @@ class PaperService:
                 })
         return activities
 
-    # ==================== 管线配置管理 ====================
-
-    def get_pipeline_config(self) -> list[dict]:
-        """获取分析管线配置"""
-        return self.db.get_analysis_pipeline_config()
-
-    def update_stage_config(self, stage_key: str, data: dict) -> Optional[dict]:
-        """更新阶段配置"""
-        if self.db.upsert_analysis_stage_config(stage_key, data):
-            return self.db.get_analysis_stage_config(stage_key)
-        return None
-
-    def update_stage_model(self, stage_key: str, provider_id: Optional[str], model_id: Optional[str]) -> bool:
-        """更新阶段的 LLM 模型"""
-        return self.db.update_analysis_stage_model(stage_key, provider_id, model_id)
+    # ==================== 历史分析记录（只读） ====================
+    # 旧五阶段管线已删，这些表不再写入，但存量记录仍要能查
 
     def get_analysis_logs(self, paper_id: str) -> list[dict]:
         """获取论文的分析阶段日志"""

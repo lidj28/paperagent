@@ -11,8 +11,6 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Optional, Callable, TypeVar, Generic
 from dataclasses import dataclass, field
-from functools import wraps
-import asyncio
 import traceback
 import logging
 
@@ -265,79 +263,6 @@ class ErrorHandler:
 
         return action
 
-    async def execute_with_retry(
-        self,
-        func: Callable,
-        *args,
-        error_category: ErrorCategory = ErrorCategory.UNKNOWN,
-        agent_id: str = "",
-        task_id: str = "",
-        fallback: Optional[Callable] = None,
-        **kwargs
-    ) -> Result:
-        """带重试的执行包装"""
-        last_error = None
-        retry_count = 0
-        delay = self.strategy.retry_delay
-
-        while retry_count <= self.strategy.max_retries:
-            try:
-                if asyncio.iscoroutinefunction(func):
-                    result = await asyncio.wait_for(
-                        func(*args, **kwargs),
-                        timeout=self.strategy.timeout
-                    )
-                else:
-                    result = func(*args, **kwargs)
-
-                return Result.ok(result)
-
-            except asyncio.TimeoutError:
-                last_error = self.create_error(
-                    category=ErrorCategory.TIMEOUT_ERROR,
-                    message=f"Operation timed out after {self.strategy.timeout}s",
-                    agent_id=agent_id,
-                    task_id=task_id,
-                )
-
-            except Exception as e:
-                last_error = self.create_error(
-                    category=error_category,
-                    message=str(e),
-                    agent_id=agent_id,
-                    task_id=task_id,
-                    exception=e,
-                )
-
-            # 处理错误获取恢复动作
-            action = self.handle_error(last_error)
-
-            if action == RecoveryAction.ABORT:
-                break
-            elif action == RecoveryAction.SKIP:
-                return Result.ok(None)
-            elif action == RecoveryAction.CONTINUE:
-                return Result.ok(None)
-            elif action == RecoveryAction.FALLBACK and fallback:
-                try:
-                    if asyncio.iscoroutinefunction(fallback):
-                        result = await fallback(*args, **kwargs)
-                    else:
-                        result = fallback(*args, **kwargs)
-                    return Result.ok(result)
-                except Exception:
-                    pass
-            elif action == RecoveryAction.RETRY:
-                retry_count += 1
-                if retry_count <= self.strategy.max_retries:
-                    await asyncio.sleep(delay)
-                    delay *= self.strategy.retry_backoff
-                continue
-            else:
-                break
-
-        return Result.err(last_error)
-
     def get_error_stats(self) -> dict[str, Any]:
         """获取错误统计"""
         return {
@@ -362,67 +287,6 @@ class ErrorHandler:
 
 
 # =============================================================================
-# 装饰器
-# =============================================================================
-
-def handle_errors(
-    category: ErrorCategory = ErrorCategory.UNKNOWN,
-    severity: ErrorSeverity = ErrorSeverity.ERROR,
-    fallback_value: Any = None,
-    propagate: bool = True,
-):
-    """错误处理装饰器"""
-    def decorator(func):
-        @wraps(func)
-        async def async_wrapper(*args, **kwargs):
-            try:
-                return await func(*args, **kwargs)
-            except Exception as e:
-                handler = get_error_handler()
-                error = handler.create_error(
-                    category=category,
-                    message=str(e),
-                    severity=severity,
-                    exception=e,
-                )
-                error.propagate = propagate
-
-                action = handler.handle_error(error)
-
-                if action == RecoveryAction.ABORT and propagate:
-                    raise
-
-                return fallback_value
-
-        @wraps(func)
-        def sync_wrapper(*args, **kwargs):
-            try:
-                return func(*args, **kwargs)
-            except Exception as e:
-                handler = get_error_handler()
-                error = handler.create_error(
-                    category=category,
-                    message=str(e),
-                    severity=severity,
-                    exception=e,
-                )
-                error.propagate = propagate
-
-                action = handler.handle_error(error)
-
-                if action == RecoveryAction.ABORT and propagate:
-                    raise
-
-                return fallback_value
-
-        if asyncio.iscoroutinefunction(func):
-            return async_wrapper
-        return sync_wrapper
-
-    return decorator
-
-
-# =============================================================================
 # 全局实例
 # =============================================================================
 
@@ -442,37 +306,3 @@ def configure_error_handler(strategy: RecoveryStrategy) -> ErrorHandler:
     global _error_handler
     _error_handler = ErrorHandler(strategy)
     return _error_handler
-
-
-# =============================================================================
-# 便捷函数
-# =============================================================================
-
-def create_validation_error(message: str, **context) -> AgentError:
-    """创建验证错误"""
-    return get_error_handler().create_error(
-        category=ErrorCategory.VALIDATION_ERROR,
-        message=message,
-        severity=ErrorSeverity.ERROR,
-        context=context,
-    )
-
-
-def create_llm_error(message: str, **context) -> AgentError:
-    """创建LLM错误"""
-    return get_error_handler().create_error(
-        category=ErrorCategory.LLM_ERROR,
-        message=message,
-        severity=ErrorSeverity.ERROR,
-        context=context,
-    )
-
-
-def create_quality_error(message: str, **context) -> AgentError:
-    """创建质量错误"""
-    return get_error_handler().create_error(
-        category=ErrorCategory.QUALITY_ERROR,
-        message=message,
-        severity=ErrorSeverity.WARNING,
-        context=context,
-    )

@@ -5,20 +5,23 @@ Phase 2 重构：从 app.py 提取的论文精讲相关 API 端点。
 import asyncio
 import uuid
 from datetime import datetime
+from pathlib import Path
 
 from fastapi import APIRouter, Query, HTTPException, BackgroundTasks, UploadFile, File, Form, Request
 
-from src.web.helpers.storage import get_storage
+from src.services.storage import get_storage
 
 router = APIRouter(tags=["lectures"])
 
 
-def get_running_tasks():
-    """获取运行中的任务字典"""
-    from src.web.app import running_tasks
-    return running_tasks
+async def _generate_and_store(paper_id: str, title: str, abstract: str, pdf_content: str):
+    from src.agents.lecture import LectureAgent
 
-
+    report = await LectureAgent().generate_lecture(
+        paper_id=paper_id, title=title, abstract=abstract, pdf_content=pdf_content,
+    )
+    if not get_storage().add_lecture(report.model_dump(mode="json")):
+        raise RuntimeError(f"无法保存精讲 {report.id}")
 
 
 @router.post("/api/lecture/upload")
@@ -28,17 +31,7 @@ async def api_upload_pdf(
     title: str = Form(None),
     auto_generate: bool = Form(False),
 ):
-    """上传PDF文件并创建精讲任务
-
-    与爬取的论文使用相同的处理流程：
-    - 提取arXiv ID（如果有）
-    - 去重检查（按arXiv ID或标题）
-    - 如果是已有论文，更新PDF信息并关联
-    - 如果是新论文，创建新记录
-    """
-    import re
-
-    running_tasks = get_running_tasks()
+    """按标题匹配已上传的论文，保存 PDF，按需生成精讲。"""
 
     if not file.filename or not file.filename.lower().endswith('.pdf'):
         return {"success": False, "error": "请上传PDF文件"}
@@ -59,34 +52,22 @@ async def api_upload_pdf(
     temp_pdf_path = upload_dir / f"temp_{temp_id}_{safe_filename}"
 
     try:
-        with open(temp_pdf_path, "wb") as f:
-            f.write(content)
+        await asyncio.to_thread(temp_pdf_path.write_bytes, content)
     except Exception as e:
         return {"success": False, "error": f"文件保存失败: {str(e)}"}
 
     full_text = ""
     page_count = 0
     extracted_title = title or ""
-    arxiv_id = None
-    authors = []
 
     try:
         from src.agents.pdf_specialist import PDFSpecialist
-        pdf_specialist = PDFSpecialist()
-        extract_result = pdf_specialist.extract_text_from_pdf(temp_pdf_path)
+
+        extract_result = await asyncio.to_thread(PDFSpecialist.extract_text_from_pdf, temp_pdf_path)
 
         if extract_result.get("success"):
             full_text = extract_result.get("text", "")
             page_count = extract_result.get("page_count", 0)
-
-            arxiv_patterns = [
-            ]
-            for pattern in arxiv_patterns:
-                match = re.search(pattern, full_text[:5000], re.IGNORECASE)
-                if match:
-                    arxiv_id = match.group(1)
-                    arxiv_id = re.sub(r'v\d+$', '', arxiv_id)
-                    break
 
             if not extracted_title and full_text:
                 lines = full_text.strip().split('\n')[:10]
@@ -105,59 +86,34 @@ async def api_upload_pdf(
         extracted_title = file.filename.replace('.pdf', '').replace('_', ' ')
 
     storage = get_storage()
-    existing_paper = None
-    is_duplicate = False
-    paper_id = None
+    existing_paper = await asyncio.to_thread(storage.find_paper_by_title, extracted_title)
+    paper_id = existing_paper.id if existing_paper else f"uploaded:{uuid.uuid4().hex[:12]}"
+    final_pdf_path = upload_dir / f"{paper_id.replace(':', '_')}_{temp_id}_{safe_filename}"
+    try:
+        await asyncio.to_thread(temp_pdf_path.replace, final_pdf_path)
+    except OSError:
+        final_pdf_path = temp_pdf_path
 
-    if storage:
-        existing_paper = storage.find_duplicate(extracted_title, arxiv_id)
-        if existing_paper:
-            is_duplicate = True
-            paper_id = existing_paper.id
-
-            final_pdf_path = upload_dir / f"{paper_id.replace(':', '_')}_{safe_filename}"
-            try:
-                import shutil
-                if temp_pdf_path != final_pdf_path:
-                    shutil.move(str(temp_pdf_path), str(final_pdf_path))
-            except Exception:
-                final_pdf_path = temp_pdf_path
-
-            storage.update_paper_pdf(paper_id, str(final_pdf_path), full_text)
-
-    if not is_duplicate:
-        if arxiv_id:
-            paper_id = f"arxiv:{arxiv_id}"
-        else:
-            paper_id = f"uploaded:{uuid.uuid4().hex[:12]}"
-
-        final_pdf_path = upload_dir / f"{paper_id.replace(':', '_')}_{safe_filename}"
-        try:
-            import shutil
-            if temp_pdf_path != final_pdf_path:
-                shutil.move(str(temp_pdf_path), str(final_pdf_path))
-        except Exception:
-            final_pdf_path = temp_pdf_path
-
-        if storage:
-            from src.services.storage import StoredPaper
-
-            paper = StoredPaper(
-                id=paper_id,
-                title=extracted_title,
-                authors=authors,
-                abstract=full_text[:1500] if full_text else "",
-                source="arxiv" if arxiv_id else "upload",
-                url=f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else "",
-                pdf_url=str(final_pdf_path),
-                published_date=datetime.now().strftime("%Y-%m-%d"),
-                full_text=full_text,
-                pdf_local_path=str(final_pdf_path),
-                pdf_downloaded=True,
-            )
-            storage.add_paper(paper)
+    if existing_paper:
+        saved = await asyncio.to_thread(storage.update_paper_pdf, paper_id, str(final_pdf_path), full_text)
     else:
-        final_pdf_path = upload_dir / f"{paper_id.replace(':', '_')}_{safe_filename}"
+        from src.services.storage import StoredPaper
+
+        paper = StoredPaper(
+            id=paper_id,
+            title=extracted_title,
+            abstract=full_text[:1500],
+            source="upload",
+            pdf_url=str(final_pdf_path),
+            published_date=datetime.now().strftime("%Y-%m-%d"),
+            full_text=full_text,
+            pdf_local_path=str(final_pdf_path),
+            pdf_downloaded=True,
+        )
+        saved = await asyncio.to_thread(storage.add_paper, paper)
+
+    if not saved:
+        raise HTTPException(status_code=500, detail="PDF 文件已上传，但无法保存论文记录")
 
     result = {
         "success": True,
@@ -167,60 +123,16 @@ async def api_upload_pdf(
         "page_count": page_count,
         "text_length": len(full_text),
         "pdf_path": str(final_pdf_path),
-        "is_duplicate": is_duplicate,
-        "arxiv_id": arxiv_id,
+        "is_duplicate": existing_paper is not None,
     }
 
-    if is_duplicate:
+    if existing_paper:
         result["message"] = f"论文已存在，已关联到现有记录: {paper_id}"
 
     if auto_generate:
-        task_id = str(uuid.uuid4())[:8]
-
-        async def do_generate():
-            running_tasks[task_id] = {
-                "status": "running",
-                "progress": 0,
-                "message": "正在生成精讲...",
-                "current_section": None,
-            }
-            try:
-                from src.agents.lecture import LectureAgent
-                lecture_agent = LectureAgent()
-
-                def progress_callback(progress: int, message: str, section: str | None):
-                    running_tasks[task_id].update({
-                        "progress": progress,
-                        "message": message,
-                        "current_section": section,
-                    })
-
-                report = await lecture_agent.generate_lecture(
-                    paper_id=paper_id,
-                    title=extracted_title,
-                    abstract=full_text[:1000] if full_text else "",
-                    pdf_content=full_text,
-                    progress_callback=progress_callback,
-                )
-
-                if storage:
-                    storage.add_lecture(report.model_dump())
-
-                running_tasks[task_id] = {
-                    "status": "completed",
-                    "progress": 100,
-                    "message": "精讲生成完成",
-                    "result": {"lecture_id": report.id}
-                }
-            except Exception as e:
-                running_tasks[task_id] = {
-                    "status": "failed",
-                    "message": f"生成失败: {str(e)}",
-                    "error": str(e),
-                }
-
-        asyncio.create_task(do_generate())
-        result["task_id"] = task_id
+        background_tasks.add_task(
+            _generate_and_store, paper_id, extracted_title, full_text[:1000] if full_text else "", full_text,
+        )
         result["auto_generate"] = True
 
     return result
@@ -228,73 +140,18 @@ async def api_upload_pdf(
 
 @router.post("/api/lecture/generate/{paper_id}")
 async def api_generate_lecture(paper_id: str, background_tasks: BackgroundTasks):
-    """为指定论文生成精讲"""
-    running_tasks = get_running_tasks()
-    task_id = str(uuid.uuid4())[:8]
-
-    async def do_generate():
-        running_tasks[task_id] = {
-            "status": "running",
-            "progress": 0,
-            "message": "正在生成精讲...",
-            "current_section": None,
-        }
-        try:
-            storage = get_storage()
-            paper = storage.get_paper(paper_id) if storage else None
-
-            if not paper:
-                running_tasks[task_id] = {"status": "failed", "message": f"论文 {paper_id} 不存在"}
-                return
-
-            from src.agents.lecture import LectureAgent
-            lecture_agent = LectureAgent()
-
-            def progress_callback(progress: int, message: str, section: str | None):
-                running_tasks[task_id].update({
-                    "progress": progress,
-                    "message": message,
-                    "current_section": section,
-                })
-
-            pdf_content = paper.full_text if hasattr(paper, 'full_text') else ""
-
-            report = await lecture_agent.generate_lecture(
-                paper_id=paper_id,
-                title=paper.title,
-                abstract=paper.abstract,
-                pdf_content=pdf_content,
-                progress_callback=progress_callback,
-            )
-
-            if storage:
-                storage.add_lecture(report.model_dump())
-
-            running_tasks[task_id] = {
-                "status": "completed",
-                "progress": 100,
-                "message": "精讲生成完成",
-                "result": {"lecture_id": report.id}
-            }
-
-        except Exception as e:
-            import traceback
-            running_tasks[task_id] = {
-                "status": "failed",
-                "message": f"生成失败: {str(e)}",
-                "error": str(e),
-                "trace": traceback.format_exc()
-            }
-
-    asyncio.create_task(do_generate())
-    return {"status": "started", "task_id": task_id, "paper_id": paper_id}
+    """为指定论文生成精讲。生成结果可通过论文 ID 查询。"""
+    paper = get_storage().get_paper(paper_id)
+    if not paper:
+        raise HTTPException(status_code=404, detail="Paper not found")
+    background_tasks.add_task(_generate_and_store, paper_id, paper.title, paper.abstract, paper.full_text)
+    return {"status": "started", "paper_id": paper_id}
 
 
 @router.get("/api/lecture/{lecture_id}")
 async def api_get_lecture(lecture_id: str):
     """获取精讲报告"""
-    storage = get_storage()
-    lecture = storage.get_lecture(lecture_id) if storage else None
+    lecture = get_storage().get_lecture(lecture_id)
 
     if not lecture:
         raise HTTPException(status_code=404, detail="Lecture not found")
@@ -305,8 +162,7 @@ async def api_get_lecture(lecture_id: str):
 @router.get("/api/lectures")
 async def api_get_lectures(limit: int = 20, paper_id: str = None):
     """获取精讲列表"""
-    storage = get_storage()
-    lectures = storage.get_lectures(limit=limit, paper_id=paper_id) if storage else []
+    lectures = get_storage().get_lectures(limit=limit, paper_id=paper_id)
     return {"success": True, "lectures": lectures, "total": len(lectures)}
 
 
@@ -314,8 +170,6 @@ async def api_get_lectures(limit: int = 20, paper_id: str = None):
 async def api_delete_lecture(lecture_id: str):
     """删除精讲报告"""
     storage = get_storage()
-    if not storage:
-        return {"success": False, "error": "存储服务不可用"}
 
     if storage.delete_lecture(lecture_id):
         return {"success": True, "message": f"精讲 {lecture_id} 已删除"}
@@ -334,16 +188,16 @@ async def api_lecture_qa(lecture_id: str, request: Request):
             return {"success": False, "error": "问题不能为空"}
 
         storage = get_storage()
-        lecture = storage.get_lecture(lecture_id) if storage else None
+        lecture = storage.get_lecture(lecture_id)
 
         if not lecture:
             raise HTTPException(status_code=404, detail="Lecture not found")
 
-        session = None
         if session_id:
             session = storage.get_qa_session(session_id)
-
-        if not session:
+            if not session or session["lecture_id"] != lecture_id:
+                raise HTTPException(status_code=404, detail="会话不存在")
+        else:
             session_id = f"qa_{uuid.uuid4().hex[:8]}"
             paper = storage.get_paper(lecture['paper_id'])
             paper_context = paper.abstract if paper else ""
@@ -356,7 +210,8 @@ async def api_lecture_qa(lecture_id: str, request: Request):
                 "messages": [],
                 "paper_context": paper_context,
             }
-            storage.add_qa_session(session)
+            if not storage.add_qa_session(session):
+                raise HTTPException(status_code=500, detail="无法保存问答会话")
 
         user_msg = {
             "role": "user",
@@ -383,7 +238,8 @@ async def api_lecture_qa(lecture_id: str, request: Request):
         assistant_msg["timestamp"] = assistant_msg["timestamp"].isoformat() if hasattr(assistant_msg["timestamp"], "isoformat") else str(assistant_msg["timestamp"])
         session["messages"].append(assistant_msg)
 
-        storage.update_qa_session(session_id, session["messages"])
+        if not storage.update_qa_session(session_id, session["messages"]):
+            raise HTTPException(status_code=500, detail="无法保存问答历史")
 
         return {
             "success": True,
@@ -399,14 +255,9 @@ async def api_lecture_qa(lecture_id: str, request: Request):
 
 
 @router.get("/api/lecture/{lecture_id}/qa/history")
-async def api_get_qa_history(lecture_id: str, session_id: str = None):
-    """获取问答历史"""
-    storage = get_storage()
-
-    if session_id:
-        session = storage.get_qa_session(session_id)
-        if session:
-            return {"success": True, "session": session}
-        return {"success": False, "error": "会话不存在"}
-
-    return {"success": True, "sessions": []}
+async def api_get_qa_history(lecture_id: str, session_id: str = Query(..., min_length=1)):
+    """读取指定精讲的单次问答历史。"""
+    session = get_storage().get_qa_session(session_id)
+    if not session or session["lecture_id"] != lecture_id:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return {"success": True, "session": session}

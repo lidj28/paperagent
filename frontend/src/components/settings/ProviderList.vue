@@ -1,342 +1,287 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+/**
+ * 提供商列表（左侧栏）— cherry-studio 式布局的导航部分
+ * 选中状态由父级（SettingsView）持有，本组件负责展示与新增入口。
+ */
+import { ref, computed, onMounted, watch } from 'vue'
 import { useProvidersStore } from '@/stores/providers'
-import { getBuiltInProviderConfig } from '@/config/providers'
 import ProviderEditModal from './ProviderEditModal.vue'
 import type { LLMProvider, ProviderType } from '@/types/llm'
 
+const props = defineProps<{
+  selectedId: string | null
+}>()
+
+const emit = defineEmits<{
+  select: [id: string]
+}>()
+
 const store = useProvidersStore()
 
-const editingProvider = ref<LLMProvider | null>(null)
-const isModalOpen = ref(false)
-const testingId = ref<string | null>(null)
-const testResults = ref<Record<string, { success: boolean; error?: string }>>({})
+const searchText = ref('')
+const isAddModalOpen = ref(false)
 
-onMounted(() => {
-  store.initialize()
+const sortedProviders = computed(() => {
+  // 已启用在前，其余按 sortOrder（内置厂商 = 声明顺序），最后按名称兜底
+  return [...store.providers].sort((a, b) => {
+    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1
+    const orderA = a.sortOrder ?? 999
+    const orderB = b.sortOrder ?? 999
+    if (orderA !== orderB) return orderA - orderB
+    return a.name.localeCompare(b.name)
+  })
 })
 
-function openEditModal(provider?: LLMProvider) {
-  editingProvider.value = provider || null
-  isModalOpen.value = true
-}
-
-function closeModal() {
-  isModalOpen.value = false
-  editingProvider.value = null
-}
-
-async function handleTest(provider: LLMProvider) {
-  testingId.value = provider.id
-  testResults.value[provider.id] = { success: false }
-
-  const result = await store.testConnection(provider.id)
-  testResults.value[provider.id] = result
-  testingId.value = null
-}
-
-function handleToggle(provider: LLMProvider) {
-  // Only allow enabling if API key is set (or not required)
-  const config = getBuiltInProviderConfig(provider.type)
-  if (!provider.enabled && config?.apiKeyRequired && !provider.apiKey) {
-    openEditModal(provider)
-    return
-  }
-  store.toggleProvider(provider.id)
-}
+const filteredProviders = computed(() => {
+  const kw = searchText.value.trim().toLowerCase()
+  if (!kw) return sortedProviders.value
+  return sortedProviders.value.filter(
+    (p) => p.name.toLowerCase().includes(kw) || p.type.toLowerCase().includes(kw)
+  )
+})
 
 function getProviderIcon(type: ProviderType): string {
   const icons: Record<string, string> = {
     openai: 'auto_awesome',
     anthropic: 'psychology',
     google: 'token',
-    deepseek: 'explore',
-    ollama: 'computer',
-    siliconflow: 'memory',
+    xai: 'rocket_launch',
+    mistral: 'air',
     openrouter: 'hub',
+    deepseek: 'explore',
+    moonshot: 'dark_mode',
+    zhipu: 'auto_stories',
+    dashscope: 'cloud',
+    doubao: 'local_fire_department',
+    hunyuan: 'water_drop',
+    minimax: 'all_inclusive',
+    spark: 'flare',
+    siliconflow: 'memory',
+    ollama: 'computer',
     newapi: 'settings_ethernet',
     custom: 'settings',
   }
   return icons[type] || 'smart_toy'
 }
 
-const sortedProviders = computed(() => {
-  // Built-in first, then custom, sorted by name
-  return [...store.providers].sort((a, b) => {
-    if (a.isBuiltIn !== b.isBuiltIn) return a.isBuiltIn ? -1 : 1
-    return a.name.localeCompare(b.name)
-  })
+function ensureSelection() {
+  if (sortedProviders.value.length === 0) return
+  const exists = props.selectedId && store.providers.some((p) => p.id === props.selectedId)
+  if (!exists) {
+    emit('select', sortedProviders.value[0].id)
+  }
+}
+
+onMounted(async () => {
+  await store.initialize()
+  ensureSelection()
 })
+
+// provider 增删后保证选中项有效（如删除当前选中的 provider）
+watch(
+  () => store.providers.length,
+  () => ensureSelection()
+)
+
+function handleAdded(provider?: LLMProvider) {
+  isAddModalOpen.value = false
+  if (provider) {
+    emit('select', provider.id)
+  }
+}
 </script>
 
 <template>
-  <div class="provider-list">
-    <div class="list-header">
-      <div class="header-info">
-        <span class="header-count">{{ store.enabledProviders.length }} / {{ store.providers.length }} 已启用</span>
-      </div>
-      <button class="btn-ghost" @click="openEditModal()">
-        <span class="material-symbols-outlined">add</span>
-        添加提供商
-      </button>
+  <div class="provider-nav">
+    <div class="nav-search">
+      <span class="material-symbols-outlined">search</span>
+      <input v-model="searchText" class="search-input" placeholder="搜索提供商" />
     </div>
 
-    <div class="providers-grid">
-      <div
-        v-for="provider in sortedProviders"
+    <div class="nav-list">
+      <div v-if="store.isLoading && store.providers.length === 0" class="nav-loading">
+        <span class="material-symbols-outlined spinning">sync</span>
+      </div>
+
+      <button
+        v-for="provider in filteredProviders"
         :key="provider.id"
-        class="provider-card"
-        :class="{ enabled: provider.enabled, testing: testingId === provider.id }"
+        class="nav-item"
+        :class="{ active: provider.id === selectedId }"
+        @click="emit('select', provider.id)"
       >
-        <div class="provider-header">
-          <span class="provider-icon material-symbols-outlined">{{ getProviderIcon(provider.type) }}</span>
-          <div class="provider-info">
-            <span class="provider-name">{{ provider.name }}</span>
-            <span class="provider-type">{{ provider.type.toUpperCase() }}</span>
-          </div>
-          <button
-            class="toggle-btn"
-            :class="{ active: provider.enabled }"
-            @click="handleToggle(provider)"
-          >
-            {{ provider.enabled ? 'ON' : 'OFF' }}
-          </button>
+        <span class="provider-icon material-symbols-outlined">{{ getProviderIcon(provider.type) }}</span>
+        <div class="item-info">
+          <span class="item-name">{{ provider.name }}</span>
+          <span class="item-meta">{{ provider.models.length }} 个模型</span>
         </div>
+        <span class="status-dot" :class="{ on: provider.enabled }" :title="provider.enabled ? '已启用' : '未启用'"></span>
+      </button>
 
-        <div class="provider-details">
-          <div class="detail-row">
-            <span class="detail-label">API Host:</span>
-            <span class="detail-value truncate">{{ provider.apiHost }}</span>
-          </div>
-          <div class="detail-row">
-            <span class="detail-label">API Key:</span>
-            <span class="detail-value">
-              {{ provider.apiKey ? '••••••••' + provider.apiKey.slice(-4) : '未设置' }}
-            </span>
-          </div>
-          <div class="detail-row">
-            <span class="detail-label">模型数量:</span>
-            <span class="detail-value">{{ provider.models.length }}</span>
-          </div>
-        </div>
-
-        <div v-if="testResults[provider.id]" class="test-result" :class="{ success: testResults[provider.id].success }">
-          <span class="material-symbols-outlined">
-            {{ testResults[provider.id].success ? 'check_circle' : 'error' }}
-          </span>
-          <span>{{ testResults[provider.id].success ? '连接成功' : testResults[provider.id].error }}</span>
-        </div>
-
-        <div class="provider-actions">
-          <button class="btn-ghost" :disabled="testingId === provider.id" @click="handleTest(provider)">
-            <span v-if="testingId === provider.id" class="material-symbols-outlined spinning">sync</span>
-            <span v-else class="material-symbols-outlined">network_check</span>
-            测试
-          </button>
-          <button class="btn-ghost" @click="openEditModal(provider)">
-            <span class="material-symbols-outlined">edit</span>
-            编辑
-          </button>
-          <button
-            v-if="!provider.isBuiltIn"
-            class="btn-ghost danger"
-            @click="store.removeProvider(provider.id)"
-          >
-            <span class="material-symbols-outlined">delete</span>
-          </button>
-        </div>
+      <div v-if="!store.isLoading && filteredProviders.length === 0" class="nav-empty">
+        没有匹配的提供商
       </div>
     </div>
 
-    <ProviderEditModal
-      :is-open="isModalOpen"
-      :provider="editingProvider"
-      @close="closeModal"
-      @saved="closeModal"
-    />
+    <button class="add-btn" @click="isAddModalOpen = true">
+      <span class="material-symbols-outlined">add</span>
+      添加提供商
+    </button>
+
+    <ProviderEditModal :is-open="isAddModalOpen" @close="isAddModalOpen = false" @saved="handleAdded" />
   </div>
 </template>
 
 <style scoped>
-.provider-list {
-  width: 100%;
-}
-
-.list-header {
+.provider-nav {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 16px;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
 }
 
-.header-count {
-  font-size: 0.8rem;
+.nav-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--bg-main);
+  border: var(--border-base);
+  margin-bottom: 10px;
+  flex-shrink: 0;
+}
+
+.nav-search .material-symbols-outlined {
+  font-size: 17px;
   color: var(--c-text-muted);
 }
 
-.providers-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 16px;
-}
-
-.provider-card {
-  padding: 16px;
-  background: var(--bg-main);
-  border: var(--border-base);
-  transition: all 0.2s ease;
-}
-
-.provider-card:hover {
-  border-color: var(--c-primary-dim);
-}
-
-.provider-card.enabled {
+.nav-search:focus-within {
   border-color: var(--c-primary);
 }
 
-.provider-card.testing {
-  opacity: 0.7;
+.nav-search .search-input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--c-text-main);
+  font-size: 0.83rem;
 }
 
-.provider-header {
+.nav-list {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.nav-loading {
+  display: flex;
+  justify-content: center;
+  padding: 24px;
+  color: var(--c-text-muted);
+}
+
+.nav-item {
   display: flex;
   align-items: center;
-  gap: 12px;
-  margin-bottom: 12px;
+  gap: 10px;
+  width: 100%;
+  padding: 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--c-text-main);
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.15s ease;
+}
+
+.nav-item:hover {
+  background: var(--c-primary-dim);
+}
+
+.nav-item.active {
+  background: var(--c-primary-dim);
+  border-color: var(--c-primary);
 }
 
 .provider-icon {
-  font-size: 28px;
+  font-size: 20px;
   color: var(--c-text-muted);
+  flex-shrink: 0;
 }
 
-.provider-card.enabled .provider-icon {
+.nav-item.active .provider-icon {
   color: var(--c-primary);
 }
 
-.provider-info {
+.item-info {
   flex: 1;
+  min-width: 0;
 }
 
-.provider-name {
+.item-name {
   display: block;
-  font-weight: 600;
-  font-size: 0.95rem;
-}
-
-.provider-type {
-  display: block;
-  font-size: 0.7rem;
-  color: var(--c-text-muted);
-  letter-spacing: 0.05em;
-}
-
-.toggle-btn {
-  padding: 4px 12px;
-  font-size: 0.7rem;
-  background: transparent;
-  border: 1px solid var(--c-primary);
-  color: var(--c-primary);
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-
-.toggle-btn.active {
-  background: var(--c-primary);
-  color: var(--bg-main);
-}
-
-.provider-details {
-  margin-bottom: 12px;
-  padding: 8px 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
-}
-
-.detail-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 0.8rem;
-  padding: 4px 0;
-}
-
-.detail-label {
-  color: var(--c-text-muted);
-}
-
-.detail-value {
-  color: var(--c-text-main);
-}
-
-.detail-value.truncate {
-  max-width: 180px;
+  font-size: 0.85rem;
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.test-result {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px;
-  margin-bottom: 12px;
-  background: rgba(255, 100, 100, 0.1);
-  border: 1px solid rgba(255, 100, 100, 0.3);
-  font-size: 0.8rem;
-  color: var(--c-alert);
-}
-
-.test-result.success {
-  background: rgba(100, 255, 150, 0.1);
-  border-color: rgba(100, 255, 150, 0.3);
-  color: var(--c-secondary);
-}
-
-.test-result .material-symbols-outlined {
-  font-size: 16px;
-}
-
-.provider-actions {
-  display: flex;
-  gap: 8px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
-}
-
-.btn-ghost {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 10px;
-  background: transparent;
-  border: var(--border-base);
+.item-meta {
+  display: block;
+  font-size: 0.68rem;
   color: var(--c-text-muted);
-  font-size: 0.75rem;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--c-text-muted);
+  opacity: 0.4;
+  flex-shrink: 0;
+}
+
+.status-dot.on {
+  background: var(--c-secondary);
+  opacity: 1;
+}
+
+.nav-empty {
+  padding: 20px;
+  text-align: center;
+  font-size: 0.8rem;
+  color: var(--c-text-muted);
+}
+
+.add-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px;
+  margin-top: 10px;
+  background: transparent;
+  border: 1px dashed var(--c-text-muted);
+  color: var(--c-text-muted);
+  font-size: 0.82rem;
   cursor: pointer;
   transition: all 0.2s ease;
+  flex-shrink: 0;
 }
 
-.btn-ghost:hover {
-  background: var(--c-primary-dim);
-  color: var(--c-primary);
+.add-btn:hover {
   border-color: var(--c-primary);
+  color: var(--c-primary);
+  background: var(--c-primary-dim);
 }
 
-.btn-ghost:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.btn-ghost.danger:hover {
-  background: rgba(255, 100, 100, 0.1);
-  color: var(--c-alert);
-  border-color: var(--c-alert);
-}
-
-.btn-ghost .material-symbols-outlined {
-  font-size: 16px;
+.add-btn .material-symbols-outlined {
+  font-size: 17px;
 }
 
 .spinning {
@@ -346,11 +291,5 @@ const sortedProviders = computed(() => {
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
-}
-
-@media (max-width: 900px) {
-  .providers-grid {
-    grid-template-columns: 1fr;
-  }
 }
 </style>

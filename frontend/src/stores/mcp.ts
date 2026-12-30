@@ -10,36 +10,14 @@ import * as mcpApi from '@/api/mcp'
 import type {
     MCPServer,
     MCPTool,
-    AddServerRequest,
-    UpdateServerRequest,
     MCPSettings,
     MCPSettingsUpdate
 } from '@/api/mcp'
 
-export interface MCPState {
-    servers: MCPServer[]
-    tools: MCPTool[]
-    settings: MCPSettings | null
-    initialized: boolean
-    loading: boolean
-    error: string | null
-}
-
 // 默认设置
 const DEFAULT_SETTINGS: MCPSettings = {
-    defaultTimeout: 30,
-    maxRetries: 3,
-    retryDelay: 1000,
     trustMode: 'prompt',
-    trustedServers: [],
-    logLevel: 'info',
-    maxLogEntries: 1000,
-    persistLogs: false,
-    maxConcurrentCalls: 5,
-    cacheToolResults: true,
-    cacheTTL: 300,
     autoStartEnabled: true,
-    autoStartServers: [],
 }
 
 export const useMcpStore = defineStore('mcp', () => {
@@ -64,17 +42,7 @@ export const useMcpStore = defineStore('mcp', () => {
     const runningServers = computed(() =>
         servers.value.filter(s => s.running)
     )
-
-    const enabledServers = computed(() =>
-        servers.value.filter(s => s.enabled)
-    )
-
-    const serverCount = computed(() => servers.value.length)
     const toolCount = computed(() => tools.value.length)
-
-    const getServerByName = computed(() => (name: string) =>
-        servers.value.find(s => s.name === name)
-    )
 
     const getToolsByServer = computed(() => (serverName: string) =>
         tools.value.filter(t => t.server === serverName)
@@ -129,253 +97,9 @@ export const useMcpStore = defineStore('mcp', () => {
         try {
             const result = await mcpApi.listTools()
             tools.value = result.tools
-
-            // Sync MCP tools to toolsStore for AI integration
-            // Group tools by server and register them
-            const toolsByServer = new Map<string, mcpApi.MCPTool[]>()
-            for (const tool of result.tools) {
-                const serverId = tool.server || 'unknown'
-                if (!toolsByServer.has(serverId)) {
-                    toolsByServer.set(serverId, [])
-                }
-                toolsByServer.get(serverId)!.push(tool)
-            }
-
-            // Register tools for each server
-            const { useToolsStore } = await import('@/stores/tools')
-            const toolsStore = useToolsStore()
-            for (const [serverId, serverTools] of toolsByServer) {
-                // Ensure server exists in toolsStore
-                const existingServer = toolsStore.getMcpServer(serverId)
-                if (!existingServer) {
-                    const now = new Date().toISOString()
-                    toolsStore.addMcpServer({
-                        id: serverId,
-                        name: serverId,
-                        transport: 'stdio',
-                        enabled: true,
-                        status: 'running',
-                        tools: [],
-                        resources: [],
-                        createdAt: now,
-                        updatedAt: now,
-                    })
-                }
-                // Convert api/mcp MCPTool to types/tool MCPTool format
-                const convertedTools = serverTools.map(t => ({
-                    name: t.name,
-                    description: t.description,
-                    inputSchema: t.inputSchema || { type: 'object', properties: {} },
-                    serverId: serverId,
-                }))
-                toolsStore.registerMcpTools(serverId, convertedTools)
-            }
         } catch (e) {
             console.error('[MCP Store] Refresh tools failed:', e)
         }
-    }
-
-    /**
-     * Add a new MCP server
-     */
-    async function addServer(config: AddServerRequest): Promise<boolean> {
-        try {
-            await mcpApi.addServer(config)
-            await initialize() // Refresh list
-            return true
-        } catch (e) {
-            error.value = e instanceof Error ? e.message : String(e)
-            return false
-        }
-    }
-
-    /**
-     * Update an existing server
-     */
-    async function updateServer(name: string, config: UpdateServerRequest): Promise<boolean> {
-        try {
-            await mcpApi.updateServer(name, config)
-            await initialize()
-            return true
-        } catch (e) {
-            error.value = e instanceof Error ? e.message : String(e)
-            return false
-        }
-    }
-
-    /**
-     * Delete a server
-     */
-    async function deleteServer(name: string): Promise<boolean> {
-        try {
-            await mcpApi.deleteServer(name)
-            await initialize()
-            return true
-        } catch (e) {
-            error.value = e instanceof Error ? e.message : String(e)
-            return false
-        }
-    }
-
-    /**
-     * Start a server
-     */
-    async function startServer(name: string): Promise<boolean> {
-        try {
-            await mcpApi.startServer(name)
-
-            // Update local state
-            const server = servers.value.find(s => s.name === name)
-            if (server) {
-                server.running = true
-                server.error = undefined
-            }
-
-            // Refresh tools after starting
-            await refreshTools()
-            return true
-        } catch (e) {
-            const server = servers.value.find(s => s.name === name)
-            if (server) {
-                server.error = e instanceof Error ? e.message : String(e)
-            }
-            return false
-        }
-    }
-
-    /**
-     * Stop a server
-     */
-    async function stopServer(name: string): Promise<boolean> {
-        try {
-            await mcpApi.stopServer(name)
-
-            // Update local state
-            const server = servers.value.find(s => s.name === name)
-            if (server) {
-                server.running = false
-            }
-
-            // Refresh tools after stopping
-            await refreshTools()
-            return true
-        } catch (e) {
-            error.value = e instanceof Error ? e.message : String(e)
-            return false
-        }
-    }
-
-    /**
-     * Restart a server
-     */
-    async function restartServer(name: string): Promise<boolean> {
-        try {
-            await mcpApi.restartServer(name)
-
-            // Update local state
-            const server = servers.value.find(s => s.name === name)
-            if (server) {
-                server.running = true
-                server.error = undefined
-            }
-
-            await refreshTools()
-            return true
-        } catch (e) {
-            const server = servers.value.find(s => s.name === name)
-            if (server) {
-                server.error = e instanceof Error ? e.message : String(e)
-            }
-            return false
-        }
-    }
-
-    /**
-     * Call an MCP tool
-     */
-    async function callTool(toolName: string, args: Record<string, unknown> = {}): Promise<unknown> {
-        try {
-            return await mcpApi.callTool(toolName, args)
-        } catch (e) {
-            error.value = e instanceof Error ? e.message : String(e)
-            throw e
-        }
-    }
-
-    /**
-     * MCP tool executor for toolsStore integration
-     * Signature matches toolsStore.setMCPExecutor requirements
-     */
-    async function mcpToolExecutor(
-        _serverId: string,
-        toolName: string,
-        args: Record<string, unknown>
-    ): Promise<unknown> {
-        // The serverId is embedded in MCP tool names, we just use toolName directly
-        return await callTool(toolName, args)
-    }
-
-    /**
-     * Save configuration
-     */
-    async function saveConfig(): Promise<boolean> {
-        try {
-            await mcpApi.saveConfig()
-            return true
-        } catch (e) {
-            error.value = e instanceof Error ? e.message : String(e)
-            return false
-        }
-    }
-
-    /**
-     * Reload configuration
-     */
-    async function reloadConfig(): Promise<boolean> {
-        try {
-            const result = await mcpApi.reloadConfig()
-            servers.value = result.servers
-            await refreshTools()
-            return true
-        } catch (e) {
-            error.value = e instanceof Error ? e.message : String(e)
-            return false
-        }
-    }
-
-    /**
-     * Check server health
-     */
-    async function checkServerHealth(name: string): Promise<mcpApi.MCPHealthStatus | null> {
-        try {
-            return await mcpApi.checkServerHealth(name)
-        } catch (e) {
-            console.error(`[MCP Store] Health check failed for ${name}:`, e)
-            return null
-        }
-    }
-
-    /**
-     * Get server logs
-     */
-    async function getServerLogs(
-        name: string,
-        options: { level?: string; limit?: number; since?: string } = {}
-    ): Promise<mcpApi.MCPLogEntry[]> {
-        try {
-            const result = await mcpApi.getServerLogs(name, options)
-            return result.logs
-        } catch (e) {
-            console.error(`[MCP Store] Get logs failed for ${name}:`, e)
-            return []
-        }
-    }
-
-    /**
-     * Clear error state
-     */
-    function clearError(): void {
-        error.value = null
     }
 
     // ==================== Settings Actions ====================
@@ -384,15 +108,9 @@ export const useMcpStore = defineStore('mcp', () => {
      * Load settings from backend
      */
     async function loadSettings(): Promise<MCPSettings> {
-        try {
-            const result = await mcpApi.getSettings()
-            settings.value = result
-            return result
-        } catch (e) {
-            console.error('[MCP Store] Load settings failed:', e)
-            // Keep using current/default settings
-            return settings.value
-        }
+        const result = await mcpApi.getSettings()
+        settings.value = result
+        return result
     }
 
     /**
@@ -513,18 +231,6 @@ export const useMcpStore = defineStore('mcp', () => {
         }
     }
 
-    /**
-     * Disconnect from SSE event stream
-     */
-    function disconnectSSE(): void {
-        if (eventSource.value) {
-            eventSource.value.close()
-            eventSource.value = null
-            sseConnected.value = false
-            console.log('[MCP Store] SSE disconnected')
-        }
-    }
-
     return {
         // State
         servers,
@@ -539,28 +245,12 @@ export const useMcpStore = defineStore('mcp', () => {
 
         // Getters
         runningServers,
-        enabledServers,
-        serverCount,
         toolCount,
-        getServerByName,
         getToolsByServer,
 
         // Actions
         initialize,
         refreshTools,
-        addServer,
-        updateServer,
-        deleteServer,
-        startServer,
-        stopServer,
-        restartServer,
-        callTool,
-        mcpToolExecutor,
-        saveConfig,
-        reloadConfig,
-        checkServerHealth,
-        getServerLogs,
-        clearError,
 
         // Settings Actions
         loadSettings,
@@ -569,6 +259,5 @@ export const useMcpStore = defineStore('mcp', () => {
 
         // SSE Actions
         connectSSE,
-        disconnectSSE,
     }
 })

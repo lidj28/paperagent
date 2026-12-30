@@ -1,9 +1,10 @@
-import pytest
+from src.services.chat_generation import (
+    _build_chat_completions_reasoning_params,
+    _should_use_responses_api,
+)
 
 
 def test_build_chat_completions_reasoning_params_openai_response_uses_camel_case():
-    from src.services.pdf_chat import _build_chat_completions_reasoning_params
-
     params = _build_chat_completions_reasoning_params(
         provider_type="openai-response",
         model_id="gpt-5.2",
@@ -14,8 +15,6 @@ def test_build_chat_completions_reasoning_params_openai_response_uses_camel_case
 
 
 def test_build_chat_completions_reasoning_params_openrouter_uses_reasoning_object():
-    from src.services.pdf_chat import _build_chat_completions_reasoning_params
-
     params = _build_chat_completions_reasoning_params(
         provider_type="openrouter",
         model_id="gpt-5.2",
@@ -26,8 +25,6 @@ def test_build_chat_completions_reasoning_params_openrouter_uses_reasoning_objec
 
 
 def test_build_chat_completions_reasoning_params_off_returns_empty():
-    from src.services.pdf_chat import _build_chat_completions_reasoning_params
-
     params = _build_chat_completions_reasoning_params(
         provider_type="openai",
         model_id="gpt-5.2",
@@ -38,11 +35,26 @@ def test_build_chat_completions_reasoning_params_off_returns_empty():
 
 
 def test_should_use_responses_api_only_for_official_openai_hosts():
-    from src.services.pdf_chat import _should_use_responses_api
-
     assert _should_use_responses_api("openai-response", "https://api.openai.com/v1") is True
     assert _should_use_responses_api("openai-response", "https://ai.hybgzs.com/") is False
     assert _should_use_responses_api("openai", "https://api.openai.com/v1") is False
+    assert _should_use_responses_api("openai-response", "notopenai.com") is False
+
+
+def test_adapters_route_by_hostname_not_path_or_substring():
+    from src.services.chat_generation import ChatGenerationMixin
+    from src.services.llm import LLMService
+
+    resolve = ChatGenerationMixin()._resolve_effective_provider_type
+    assert resolve("openai", "https://proxy.test/api.openai.com", "o3") == "openai"
+    assert (
+        LLMService._effective_provider_type("openai", "openai-response", "https://notopenai.com")
+        == "openai"
+    )
+    assert (
+        LLMService._effective_provider_type("openai", "openai-response", "api.openai.com/v1")
+        == "openai-response"
+    )
 
 
 def test_resolve_regenerate_reasoning_effort_prefers_request_and_updates_cache():
@@ -72,6 +84,14 @@ def test_resolve_regenerate_reasoning_effort_uses_cache_on_regenerate():
     )
 
     assert effort == "medium"
+
+
+def test_explicit_off_clears_cached_effort_on_regenerate():
+    from src.services.pdf_chat import _resolve_regenerate_reasoning_effort
+
+    cache = {"thread": "high"}
+    assert _resolve_regenerate_reasoning_effort("off", True, "thread", cache) is None
+    assert not cache
 
 
 def test_resolve_regenerate_reasoning_effort_ignores_off_and_no_regenerate():

@@ -11,6 +11,9 @@ const props = defineProps<{
   requestId: string
   toolName: string
   serverName: string
+  /** 权限键；「记住选择」写回的是它。内置工具可能带后缀（execute_code:network），
+   *  与 toolName 不同 —— 缺省时退回 toolName（MCP 工具两者一致）。 */
+  permissionTool?: string
   arguments: Record<string, unknown>
   timeout?: number  // 超时时间（秒）
 }>()
@@ -50,6 +53,30 @@ const argsPreview = computed(() => {
   return `${keys.length} 个参数`
 })
 
+/** 内置工具（伪 server "builtin"）= 本机代码执行，展示方式与 MCP 工具不同：
+ *  代码要直接摊开给用户看，不能藏在「展开参数」后面。 */
+const isBuiltin = computed(() => props.serverName === 'builtin')
+
+/** 「记住选择」要写的权限键 */
+const permissionKey = computed(() => props.permissionTool || props.toolName)
+
+/** 要执行的代码正文：execute_code 给 code，run_skill_script 给脚本路径 */
+const codeBody = computed(() => {
+  const code = props.arguments.code
+  return typeof code === 'string' ? code : ''
+})
+
+const scriptTarget = computed(() => {
+  const { skill, script } = props.arguments as { skill?: unknown; script?: unknown }
+  if (typeof skill === 'string' && typeof script === 'string') return `${skill}/${script}`
+  return ''
+})
+
+/** 联网执行走独立权限键（execute_code:network），要单独标红 */
+const allowsNetwork = computed(
+  () => permissionKey.value.endsWith(':network') || props.arguments.allow_network === true
+)
+
 // Methods
 function truncate(str: string, max: number): string {
   if (str.length <= max) return str
@@ -64,7 +91,7 @@ async function handleApprove() {
     // 如果选择了"记住选择"，将权限改为 auto
     if (rememberChoice.value) {
       try {
-        await mcpApi.setToolPermission(props.serverName, props.toolName, 'auto')
+        await mcpApi.setToolPermission(props.serverName, permissionKey.value, 'auto')
         toast.success('已记住选择，该工具将自动执行')
       } catch (e) {
         console.error('Failed to save permission:', e)
@@ -88,7 +115,7 @@ async function handleReject() {
     // 如果选择了"记住选择"，将权限改为 deny
     if (rememberChoice.value) {
       try {
-        await mcpApi.setToolPermission(props.serverName, props.toolName, 'deny')
+        await mcpApi.setToolPermission(props.serverName, permissionKey.value, 'deny')
         toast.success('已记住选择，该工具将被禁止')
       } catch (e) {
         console.error('Failed to save permission:', e)
@@ -131,19 +158,45 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="approval-dialog">
+  <div class="approval-dialog" :class="{ builtin: isBuiltin }">
     <div class="dialog-header">
-      <span class="material-symbols-outlined icon">security</span>
-      <h3>工具调用审批</h3>
+      <span class="material-symbols-outlined icon">{{ isBuiltin ? 'terminal' : 'security' }}</span>
+      <h3>{{ isBuiltin ? '本地 Python 沙箱' : '工具调用审批' }}</h3>
       <span class="countdown" :class="{ urgent: remainingTime <= 10 }">
         {{ remainingTime }}s
       </span>
     </div>
 
     <div class="dialog-content">
-      <p class="description">以下工具请求您的批准后执行：</p>
+      <p class="description">
+        {{ isBuiltin ? '模型请求在你的电脑上执行以下代码：' : '以下工具请求您的批准后执行：' }}
+      </p>
 
-      <div class="tool-info">
+      <!-- 联网执行是独立的一次授权，单独标红 -->
+      <div v-if="isBuiltin && allowsNetwork" class="network-warning">
+        <span class="material-symbols-outlined">warning</span>
+        此次执行将允许访问网络
+      </div>
+
+      <!-- 内置沙箱：代码直接摊开，不藏在折叠里 -->
+      <template v-if="isBuiltin">
+        <div v-if="scriptTarget" class="info-row script-row">
+          <span class="label">脚本</span>
+          <span class="value tool-name">{{ scriptTarget }}</span>
+        </div>
+        <pre v-if="codeBody" class="code-body">{{ codeBody }}</pre>
+        <div class="info-row args-row">
+          <span class="label">参数</span>
+          <span class="value args-preview" @click="showArgs = !showArgs">
+            {{ argsPreview }}
+            <span class="material-symbols-outlined expand-icon">
+              {{ showArgs ? 'expand_less' : 'expand_more' }}
+            </span>
+          </span>
+        </div>
+      </template>
+
+      <div v-else class="tool-info">
         <div class="info-row">
           <span class="label">工具</span>
           <span class="value tool-name">{{ toolName }}</span>
@@ -329,6 +382,51 @@ onUnmounted(() => {
   font-size: 0.8rem;
   color: var(--c-text-muted, #94a3b8);
   cursor: pointer;
+}
+
+/* ===== 内置 Python 沙箱专用 ===== */
+.approval-dialog.builtin {
+  border-left-color: var(--c-warning, #f59e0b);
+}
+
+.approval-dialog.builtin .dialog-header .icon {
+  color: var(--c-warning, #f59e0b);
+}
+
+.network-warning {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--c-alert, rgb(239, 68, 68));
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+
+.network-warning .material-symbols-outlined {
+  font-size: 16px;
+}
+
+.script-row {
+  padding-bottom: 6px;
+}
+
+.code-body {
+  margin: 0 0 8px 0;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+  background: var(--bg-panel, rgba(20, 26, 35, 0.7));
+  border: 1px solid var(--c-border, rgba(255, 255, 255, 0.1));
+  border-radius: 6px;
+  font-family: var(--font-mono, 'Consolas', 'Monaco', monospace);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--c-text-main, #e6e6e6);
+  white-space: pre;
 }
 
 .remember-choice input {

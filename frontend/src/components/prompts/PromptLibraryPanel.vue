@@ -2,13 +2,15 @@
 import { ref, computed, onMounted } from 'vue'
 import type { PromptTemplate } from '@/types/assistant'
 import { usePromptLibraryStore } from '@/stores/promptLibrary'
+import { useToast } from '@/composables/useToast'
 
 const emit = defineEmits<{
-  insert: [content: string]
   applyAsSystem: [content: string]
 }>()
 
 const store = usePromptLibraryStore()
+const toast = useToast()
+const saving = ref(false)
 
 const search = ref('')
 const activeCategory = ref<string | null>(null)
@@ -78,31 +80,36 @@ function toggleExpand(id: string) {
 async function saveTemplate() {
   if (!editorTitle.value.trim() || !editorContent.value.trim()) return
 
-  if (editingTemplate.value) {
-    await store.updateTemplate(editingTemplate.value.id, {
-      title: editorTitle.value,
-      content: editorContent.value,
-      category: editorCategory.value,
-    })
-  } else {
-    await store.createTemplate({
-      title: editorTitle.value,
-      content: editorContent.value,
-      category: editorCategory.value,
-    })
+  if (saving.value) return
+  saving.value = true
+  try {
+    const data = { title: editorTitle.value.trim(), content: editorContent.value, category: editorCategory.value.trim() || 'Custom' }
+    const saved = editingTemplate.value
+      ? await store.updateTemplate(editingTemplate.value.id, data)
+      : await store.createTemplate(data)
+    if (!saved) return toast.error('模板保存失败，输入内容已保留')
+    activeCategory.value = null
+    search.value = ''
+    showEditor.value = false
+  } finally {
+    saving.value = false
   }
-  showEditor.value = false
 }
 
 async function handleDelete(t: PromptTemplate) {
   if (t.isBuiltIn) return
   if (confirm(`Delete "${t.title}"?`)) {
-    await store.deleteTemplate(t.id)
+    if (!await store.deleteTemplate(t.id)) toast.error('删除模板失败')
   }
 }
 
-function copyToClipboard(content: string) {
-  navigator.clipboard.writeText(content)
+async function copyToClipboard(content: string) {
+  try {
+    await navigator.clipboard.writeText(content)
+    toast.success('提示词已复制')
+  } catch {
+    toast.error('复制失败，请手动复制模板内容')
+  }
 }
 
 onMounted(() => {
@@ -188,9 +195,9 @@ onMounted(() => {
                 <span class="material-symbols-outlined">content_copy</span>
                 Copy
               </button>
-              <button class="btn-action" title="Use as system prompt" @click.stop="emit('applyAsSystem', t.content)">
+              <button class="btn-action" title="用作系统提示词" @click.stop="emit('applyAsSystem', t.content)">
                 <span class="material-symbols-outlined">psychology</span>
-                Apply
+                用作系统提示词
               </button>
               <button v-if="!t.isBuiltIn" class="btn-action" title="Edit" @click.stop="openEdit(t)">
                 <span class="material-symbols-outlined">edit</span>

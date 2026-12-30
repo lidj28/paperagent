@@ -11,7 +11,7 @@
 import io
 import logging
 from pathlib import Path
-from typing import Literal, Optional, Tuple
+from typing import Optional, Tuple
 
 from src.config import get_settings
 
@@ -76,44 +76,6 @@ class ImageProcessorService:
                 "size_bytes": len(image_data),
             }
 
-    def generate_thumbnail(
-        self,
-        image_path: Path,
-        size: Tuple[int, int] = DEFAULT_THUMBNAIL_SIZE,
-        *,
-        output_format: str = "png",
-        quality: int = DEFAULT_QUALITY,
-    ) -> bytes:
-        """生成缩略图
-
-        Args:
-            image_path: 源图片路径
-            size: 缩略图尺寸 (width, height)
-            output_format: 输出格式
-            quality: JPEG/WebP 质量
-
-        Returns:
-            缩略图字节
-        """
-        Image = self._get_pillow()
-
-        with Image.open(image_path) as img:
-            # 转换模式（处理 RGBA -> RGB）
-            if img.mode in ("RGBA", "P") and output_format.lower() in ("jpeg", "jpg"):
-                img = img.convert("RGB")
-
-            # 生成缩略图（保持比例）
-            img.thumbnail(size, Image.Resampling.LANCZOS)
-
-            # 输出
-            buffer = io.BytesIO()
-            save_kwargs = {"format": output_format.upper()}
-            if output_format.lower() in ("jpeg", "jpg", "webp"):
-                save_kwargs["quality"] = quality
-
-            img.save(buffer, **save_kwargs)
-            return buffer.getvalue()
-
     def generate_thumbnail_from_bytes(
         self,
         image_data: bytes,
@@ -130,38 +92,6 @@ class ImageProcessorService:
                 img = img.convert("RGB")
 
             img.thumbnail(size, Image.Resampling.LANCZOS)
-
-            buffer = io.BytesIO()
-            save_kwargs = {"format": output_format.upper()}
-            if output_format.lower() in ("jpeg", "jpg", "webp"):
-                save_kwargs["quality"] = quality
-
-            img.save(buffer, **save_kwargs)
-            return buffer.getvalue()
-
-    def convert_format(
-        self,
-        image_path: Path,
-        output_format: str,
-        *,
-        quality: int = DEFAULT_QUALITY,
-    ) -> bytes:
-        """转换图片格式
-
-        Args:
-            image_path: 源图片路径
-            output_format: 目标格式
-            quality: JPEG/WebP 质量
-
-        Returns:
-            转换后的图片字节
-        """
-        Image = self._get_pillow()
-
-        with Image.open(image_path) as img:
-            # 处理模式转换
-            if img.mode in ("RGBA", "P") and output_format.lower() in ("jpeg", "jpg"):
-                img = img.convert("RGB")
 
             buffer = io.BytesIO()
             save_kwargs = {"format": output_format.upper()}
@@ -325,12 +255,6 @@ class ImageProcessorService:
 
 
 # ==================== Utility Functions ====================
-
-def is_supported_image(filename: str) -> bool:
-    """检查是否为支持的图片格式"""
-    ext = Path(filename).suffix.lower().lstrip(".")
-    return ext in SUPPORTED_FORMATS
-
 
 def get_mime_type(format: str) -> str:
     """获取图片格式的 MIME 类型"""

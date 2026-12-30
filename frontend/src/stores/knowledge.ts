@@ -8,8 +8,6 @@ import type {
   KnowledgeBase,
   KnowledgeItem,
   ProcessingStatus,
-  RAGSearchResponse,
-  RAGSearchRequest,
 } from '@/types/knowledge'
 import * as kbApi from '@/api/knowledgeBase'
 import type { KBBaseResponse, KBItemResponse } from '@/api/knowledgeBase'
@@ -22,8 +20,11 @@ function mapBase(b: KBBaseResponse, items?: KBItemResponse[]): KnowledgeBase {
     id: b.id,
     name: b.name,
     description: b.description,
-    embeddingModelId: '',
-    embeddingProviderId: '',
+    embeddingModelId: b.embedding_model_id ?? '',
+    embeddingProviderId: b.embedding_provider_id ?? '',
+    embeddingBaseUrl: b.embedding_base_url ?? '',
+    embeddingApiKeyConfigured: b.embedding_api_key_configured,
+    dimensions: b.dimensions,
     chunkSize: b.chunk_size,
     chunkOverlap: b.chunk_overlap,
     chunkMethod: b.chunk_method ?? 'recursive',
@@ -35,13 +36,14 @@ function mapBase(b: KBBaseResponse, items?: KBItemResponse[]): KnowledgeBase {
     rerankerModelId: b.reranker_model_id ?? '',
     rerankerProviderId: b.reranker_provider_id ?? '',
     rerankerBaseUrl: b.reranker_base_url ?? '',
-    rerankerApiKey: b.reranker_api_key ?? '',
+    rerankerApiKey: '',
+    rerankerApiKeyConfigured: b.reranker_api_key_configured,
     queryRewriteEnabled: b.query_rewrite_enabled ?? true,
     indexType: b.index_type ?? 'auto',
-    vectorBackend: (b as any).vector_backend ?? 'faiss',
-    qdrantUrl: (b as any).qdrant_url ?? '',
-    qdrantApiKey: (b as any).qdrant_api_key ?? '',
-    enableGraphRag: b.enable_graph_rag ?? false,
+    vectorBackend: b.vector_backend ?? 'faiss',
+    qdrantUrl: b.qdrant_url ?? '',
+    qdrantApiKey: '',
+    qdrantApiKeyConfigured: b.qdrant_api_key_configured,
     items: items ? items.map(mapItem) : [],
     documentCount: b.document_count,
     createdAt: b.created_at,
@@ -80,8 +82,6 @@ function mapItem(i: KBItemResponse): KnowledgeItem {
 
 export const useKnowledgeStore = defineStore('knowledge', () => {
   const bases = ref<Map<string, KnowledgeBase>>(new Map())
-  const activeBaseId = ref<string | null>(null)
-  const isProcessing = ref(false)
   const isLoading = ref(false)
   const error = ref<string | null>(null)
 
@@ -91,11 +91,6 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
   // ==================== Getters ====================
 
   const allBases = computed(() => Array.from(bases.value.values()))
-
-  const activeBase = computed(() => {
-    if (!activeBaseId.value) return null
-    return bases.value.get(activeBaseId.value) || null
-  })
 
   const totalDocuments = computed(() =>
     allBases.value.reduce((sum, base) => sum + base.documentCount, 0)
@@ -113,10 +108,6 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
 
   function getBase(baseId: string): KnowledgeBase | undefined {
     return bases.value.get(baseId)
-  }
-
-  function setActiveBase(baseId: string | null): void {
-    activeBaseId.value = baseId
   }
 
   /** 从后端加载所有知识库列表 */
@@ -164,21 +155,22 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
   }
 
   async function createBase(data: Partial<KnowledgeBase>): Promise<KnowledgeBase> {
-    const res = await kbApi.createBase({
-      name: data.name || '新知识库',
-      description: data.description,
-      chunk_size: data.chunkSize,
-      chunk_overlap: data.chunkOverlap,
-      top_k: data.topK,
-      threshold: data.threshold,
-    })
+    const res = await kbApi.createBase({ ...baseSettings(data), name: data.name || '新知识库' })
     const base = mapBase(res.base)
     bases.value.set(base.id, base)
     return base
   }
 
-  async function updateBase(baseId: string, updates: Partial<KnowledgeBase>): Promise<void> {
-    await kbApi.updateBase(baseId, {
+  function baseSettings(updates: Partial<KnowledgeBase>): kbApi.KBSettings {
+    return {
+      embedding_provider_id: updates.embeddingProviderId,
+      embedding_model_id: updates.embeddingModelId,
+      embedding_base_url: updates.embeddingBaseUrl,
+      embedding_api_key: updates.embeddingApiKey,
+      dimensions: updates.dimensions,
+      vector_backend: updates.vectorBackend,
+      qdrant_url: updates.qdrantUrl,
+      qdrant_api_key: updates.qdrantApiKey,
       name: updates.name,
       description: updates.description,
       chunk_size: updates.chunkSize,
@@ -195,37 +187,20 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
       reranker_api_key: updates.rerankerApiKey,
       query_rewrite_enabled: updates.queryRewriteEnabled,
       index_type: updates.indexType,
-    })
-    // 更新本地状态
-    const base = bases.value.get(baseId)
-    if (base) {
-      Object.assign(base, updates, { updatedAt: new Date().toISOString() })
     }
+  }
+
+  async function updateBase(baseId: string, updates: Partial<KnowledgeBase>): Promise<void> {
+    const res = await kbApi.updateBase(baseId, baseSettings(updates))
+    if (!res.success || !res.base) throw new Error(res.message || '知识库设置未保存')
+    const base = bases.value.get(baseId)
+    if (base) Object.assign(base, mapBase(res.base), { items: base.items })
   }
 
   async function deleteBase(baseId: string): Promise<void> {
     await kbApi.deleteBase(baseId)
     stopWatching(baseId)
     bases.value.delete(baseId)
-    if (activeBaseId.value === baseId) {
-      activeBaseId.value = null
-    }
-  }
-
-  // ==================== Item Operations ====================
-
-  async function addDocument(baseId: string, file: File): Promise<KnowledgeItem> {
-    const res = await kbApi.uploadDocument(baseId, file)
-    const item = mapItem(res.item)
-    const base = bases.value.get(baseId)
-    if (base) {
-      base.items.push(item)
-      base.documentCount++
-      base.updatedAt = new Date().toISOString()
-    }
-    // 启动 SSE 监听处理进度
-    startWatching(baseId)
-    return item
   }
 
   async function addUrl(baseId: string, url: string): Promise<KnowledgeItem> {
@@ -313,7 +288,6 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
   /** 为单个 item 启动 SSE 监听（幂等） */
   function watchItem(baseId: string, itemId: string) {
     if (sseCleanups.value.has(itemId)) return
-    isProcessing.value = true
 
     const close = kbApi.watchItemProgress(
       baseId,
@@ -345,19 +319,12 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
         sseCleanups.value.delete(itemId)
         // 完成后刷新详情（更新统计数据）
         fetchBaseDetail(baseId)
-        // 检查是否还有处理中的
-        if (sseCleanups.value.size === 0) {
-          isProcessing.value = false
-        }
       },
       // onError
       () => {
         sseCleanups.value.delete(itemId)
         // SSE 断开时回退到刷新一次详情
         fetchBaseDetail(baseId)
-        if (sseCleanups.value.size === 0) {
-          isProcessing.value = false
-        }
       },
     )
 
@@ -374,41 +341,6 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
         sseCleanups.value.delete(item.id)
       }
     }
-    if (sseCleanups.value.size === 0) {
-      isProcessing.value = false
-    }
-  }
-
-  // ==================== Search ====================
-
-  async function searchKB(request: RAGSearchRequest): Promise<RAGSearchResponse> {
-    const res = await kbApi.search(
-      request.query,
-      request.baseIds,
-      request.topK,
-      request.threshold,
-    )
-    return {
-      results: res.results.map(r => ({
-        content: r.content,
-        score: r.score,
-        itemId: r.item_id,
-        source: r.source,
-        page: r.page,
-        chunkIndex: r.chunk_index,
-        metadata: r.metadata,
-      })),
-      totalMatches: res.total,
-      searchTime: 0,
-    }
-  }
-
-  // ==================== Query Helpers ====================
-
-  function getItemsByStatus(baseId: string, status: ProcessingStatus): KnowledgeItem[] {
-    const base = bases.value.get(baseId)
-    if (!base) return []
-    return base.items.filter(i => i.status === status)
   }
 
   // ==================== Init ====================
@@ -426,38 +358,25 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
   return {
     // State
     bases,
-    activeBaseId,
-    isProcessing,
     isLoading,
     error,
 
     // Getters
     allBases,
-    activeBase,
     totalDocuments,
     activeJobs,
 
     // Actions
     getBase,
-    setActiveBase,
     fetchBases,
     fetchBaseDetail,
     createBase,
     updateBase,
     deleteBase,
-
-    // Item operations
-    addDocument,
     addUrl,
     addNote,
     removeItem,
     retryItem,
     reprocessItem,
-
-    // Search
-    search: searchKB,
-
-    // Query helpers
-    getItemsByStatus,
   }
 })

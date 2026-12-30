@@ -13,8 +13,14 @@ const routes: RouteRecordRaw[] = [
   },
   {
     path: '/papers/:paperId',
-    name: 'paperAnalysis',
-    component: () => import('@/views/PaperAnalysisView.vue'),
+    name: 'paperDetail',
+    component: () => import('@/views/PaperDetailView.vue'),
+  },
+  {
+    // 深度分析运行中心（三栏）。runId 可选：不带时接上该论文最近一次运行
+    path: '/papers/:paperId/run/:runId?',
+    name: 'analysisRun',
+    component: () => import('@/views/AnalysisRunView.vue'),
   },
   {
     path: '/pdf-reader',
@@ -30,11 +36,6 @@ const routes: RouteRecordRaw[] = [
     path: '/assistants',
     name: 'assistants',
     component: () => import('@/views/AssistantsView.vue'),
-  },
-  {
-    path: '/agents',
-    name: 'agents',
-    component: () => import('@/views/AgentsView.vue'),
   },
   {
     path: '/mcp',
@@ -63,9 +64,8 @@ const routes: RouteRecordRaw[] = [
   },
   // Legacy redirects
   { path: '/library', redirect: '/papers' },
-  { path: '/pipeline', redirect: '/papers?tab=profiles' },
   { path: '/scheduler', redirect: '/papers?tab=scheduler' },
-  { path: '/analysis/:paperId', redirect: to => ({ name: 'paperAnalysis', params: { paperId: to.params.paperId } }) },
+  { path: '/analysis/:paperId', redirect: to => ({ name: 'paperDetail', params: { paperId: to.params.paperId } }) },
   // 404 catch-all
   { path: '/:pathMatch(.*)*', redirect: '/papers' },
 ]

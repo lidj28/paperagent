@@ -170,9 +170,9 @@ def reading_shortlist(db, limit, project_only=False, direction=None):
                 why += " · " + recommendation[:140]
         elif paper["recommendation_basis"] == "research":
             why = (
-                "方向线索 · 尚未分析，仅根据题名和摘要匹配"
+                "方向线索 · 未快筛，仅根据题名和摘要匹配"
                 if sources
-                else "课题线索 · 尚未分析，仅根据题名、摘要和主题匹配"
+                else "课题线索 · 未快筛，仅根据题名、摘要和主题匹配"
             )
         else:
             why = "摘要快筛 · " + ((verdict or {}).get("reason") or "建议进一步核查")

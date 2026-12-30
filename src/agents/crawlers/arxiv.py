@@ -3,7 +3,7 @@ import asyncio
 from datetime import datetime
 import xml.etree.ElementTree as ET
 
-from src.agents.crawlers.base_adapter import RobustAdapter
+from src.agents.crawlers.base_adapter import RobustAdapter, source_issue
 from src.models.paper import Paper, PaperSource
 
 
@@ -74,6 +74,25 @@ class ArxivAdapter(RobustAdapter):
             return []
         return self._parse_response(xml_content)
 
+    async def discover(self, *, keywords, categories, start, end, limit) -> list[Paper]:
+        """Combine dates, phrases and categories in one bounded, newest-first query."""
+        parts = []
+        cats = categories or self.settings.crawler.arxiv_categories
+        if cats:
+            parts.append("(" + " OR ".join(f"cat:{cat}" for cat in cats) + ")")
+        if keywords:
+            phrases = [word.replace('"', " ") for word in keywords]
+            parts.append("(" + " OR ".join(f'all:"{word}"' for word in phrases) + ")")
+        if start or end:
+            low = start.strftime("%Y%m%d0000") if start else "199101010000"
+            high = (end or datetime.now().date()).strftime("%Y%m%d2359")
+            parts.append(f"submittedDate:[{low} TO {high}]")
+        return await self._fetch({
+            "search_query": " AND ".join(parts) or "cat:cs.*",
+            "start": 0, "max_results": limit,
+            "sortBy": "submittedDate", "sortOrder": "descending",
+        })
+
     def _parse_response(self, xml_content: str) -> list[Paper]:
         """Parse arXiv API XML response"""
         papers = []
@@ -87,7 +106,7 @@ class ArxivAdapter(RobustAdapter):
                     papers.append(paper)
 
         except ET.ParseError:
-            pass
+            source_issue("arXiv 数据格式异常")
 
         return papers
 

@@ -4,14 +4,14 @@ import asyncio
 import json
 import logging
 import time
-from pathlib import Path
+from dataclasses import replace
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
-from src.services.mcp.config import MCPServerConfig
+from src.services.mcp.config import MCPServerConfig, MCPSettings, get_mcp_settings
 from src.services.mcp.manager import get_mcp_manager
 from src.services.mcp.cancellation import get_task_manager, TaskStatus
 from src.services.mcp.permissions import (
@@ -124,19 +124,10 @@ class InstallFromRegistryRequest(BaseModel):
 class UpdateSettingsRequest(BaseModel):
     """更新 MCP 设置请求"""
 
-    defaultTimeout: Optional[int] = None
-    maxRetries: Optional[int] = None
-    retryDelay: Optional[int] = None
+    model_config = ConfigDict(extra="forbid")
+
     trustMode: Optional[str] = None
-    trustedServers: Optional[list[str]] = None
-    logLevel: Optional[str] = None
-    maxLogEntries: Optional[int] = None
-    persistLogs: Optional[bool] = None
-    maxConcurrentCalls: Optional[int] = None
-    cacheToolResults: Optional[bool] = None
-    cacheTTL: Optional[int] = None
     autoStartEnabled: Optional[bool] = None
-    autoStartServers: Optional[list[str]] = None
 
 
 async def _ensure_mcp_initialized() -> None:
@@ -1412,103 +1403,40 @@ async def clear_telemetry():
 
 @router.get("/settings")
 async def get_settings():
-    """获取 MCP 设置
-
-    返回所有 MCP 相关设置，包括：
-    - 连接设置（超时、重试）
-    - 信任设置（信任模式、受信服务器）
-    - 日志设置
-    - 性能设置
-    - 自动启动设置
-    """
-    from src.services.mcp.config import get_mcp_settings
-
-    settings = get_mcp_settings()
-    return settings.to_dict()
+    """返回会影响工具审批和服务自动启动的全局设置。"""
+    return get_mcp_settings().to_dict()
 
 
 @router.post("/settings")
 async def update_settings(request: UpdateSettingsRequest):
-    """更新 MCP 设置
-
-    支持部分更新：只需提供要修改的字段。
-    设置会持久化到 data/mcp_settings.json。
-    """
-    from src.services.mcp.config import get_mcp_settings
-
+    """持久化成功后再更新运行中的权限，避免保存失败仍放宽审批。"""
     settings = get_mcp_settings()
-
-    # 更新提供的字段
-    if request.defaultTimeout is not None:
-        settings.default_timeout = request.defaultTimeout
-    if request.maxRetries is not None:
-        settings.max_retries = request.maxRetries
-    if request.retryDelay is not None:
-        settings.retry_delay = request.retryDelay
+    updated = replace(settings)
+    trust_map = {"always": ToolPermission.AUTO, "prompt": ToolPermission.ASK_FIRST, "never": ToolPermission.DENY}
     if request.trustMode is not None:
-        if request.trustMode not in ("always", "prompt", "never"):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid trustMode: {request.trustMode}. Valid: always, prompt, never",
-            )
-        settings.trust_mode = request.trustMode
-        # 同步 trustMode 到权限管理器的默认权限
-        trust_map = {"always": "auto", "prompt": "ask", "never": "deny"}
-        from src.services.mcp.permissions import get_permission_manager, ToolPermission
-        perm_manager = get_permission_manager()
-        perm_manager.set_default_permission(ToolPermission(trust_map[request.trustMode]))
-    if request.trustedServers is not None:
-        settings.trusted_servers = request.trustedServers
-    if request.logLevel is not None:
-        if request.logLevel not in ("debug", "info", "warn", "error"):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Invalid logLevel: {request.logLevel}. Valid: debug, info, warn, error",
-            )
-        settings.log_level = request.logLevel
-    if request.maxLogEntries is not None:
-        settings.max_log_entries = request.maxLogEntries
-    if request.persistLogs is not None:
-        settings.persist_logs = request.persistLogs
-    if request.maxConcurrentCalls is not None:
-        settings.max_concurrent_calls = request.maxConcurrentCalls
-    if request.cacheToolResults is not None:
-        settings.cache_tool_results = request.cacheToolResults
-    if request.cacheTTL is not None:
-        settings.cache_ttl = request.cacheTTL
+        if request.trustMode not in trust_map:
+            raise HTTPException(status_code=400, detail="Invalid trustMode. Valid: always, prompt, never")
+        updated.trust_mode = request.trustMode
     if request.autoStartEnabled is not None:
-        settings.auto_start_enabled = request.autoStartEnabled
-    if request.autoStartServers is not None:
-        settings.auto_start_servers = request.autoStartServers
+        updated.auto_start_enabled = request.autoStartEnabled
 
-    # 保存到文件
-    settings.save()
+    try:
+        updated.save()
+    except OSError as exc:
+        logger.exception("Failed to save MCP settings")
+        raise HTTPException(status_code=500, detail="MCP 设置保存失败") from exc
 
-    return {
-        "success": True,
-        "settings": settings.to_dict(),
-    }
+    settings.trust_mode = updated.trust_mode
+    settings.auto_start_enabled = updated.auto_start_enabled
+    if request.trustMode is not None:
+        get_permission_manager().set_default_permission(trust_map[request.trustMode])
+    return {"success": True, "settings": settings.to_dict()}
 
 
 @router.post("/settings/reset")
 async def reset_settings():
-    """重置 MCP 设置为默认值"""
-    from src.services.mcp.config import MCPSettings, reload_mcp_settings
-    import os
-
-    # 删除设置文件
-    project_root = Path(__file__).parent.parent.parent
-    settings_path = project_root / "data" / "mcp_settings.json"
-    if settings_path.exists():
-        os.remove(settings_path)
-
-    # 重新加载（会使用默认值）
-    settings = reload_mcp_settings()
-
-    return {
-        "success": True,
-        "settings": settings.to_dict(),
-    }
+    """恢复默认配置，并同步运行中的默认权限。"""
+    return await update_settings(UpdateSettingsRequest(**MCPSettings().to_dict()))
 
 
 # ==================== 实时事件 (SSE) ====================

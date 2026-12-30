@@ -6,9 +6,10 @@
  */
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import type { LLMProvider, LLMModel, ActiveModel, ProviderType, TestConnectionResult, ProviderApiOptions } from '@/types/llm'
-import { BUILT_IN_PROVIDERS, getBuiltInProviderConfig } from '@/config/providers'
+import type { LLMProvider, LLMModel, ActiveModel, ProviderType, TestConnectionResult } from '@/types/llm'
+import { BUILT_IN_PROVIDERS, getBuiltInProviderConfig, getBuiltInSortOrder } from '@/config/providers'
 import { testProviderConnection, fetchProviderModels } from '@/services/llm'
+import { normalizeFetchedModel } from '@/utils/modelUtils'
 import * as llmProvidersApi from '@/api/llmProviders'
 
 const STORAGE_KEY = 'paperagent_llm_providers'
@@ -34,18 +35,86 @@ export const useProvidersStore = defineStore('providers', () => {
     return currentProvider.value.models.find((m) => m.id === activeModel.value?.modelId)
   })
 
-  const allModels = computed(() => {
-    const result: Array<{ provider: LLMProvider; model: LLMModel }> = []
-    for (const provider of enabledProviders.value) {
-      for (const model of provider.models) {
-        result.push({ provider, model })
+  /**
+   * 从内置配置生成一个未启用的 provider 实例
+   */
+  function createBuiltInProvider(config: (typeof BUILT_IN_PROVIDERS)[number], index: number): LLMProvider {
+    const now = new Date().toISOString()
+    return {
+      id: crypto.randomUUID(),
+      type: config.type,
+      name: config.name,
+      apiHost: config.defaultApiHost,
+      anthropicApiHost: config.defaultAnthropicApiHost,
+      apiKey: '',
+      models: [],
+      enabled: false,
+      isBuiltIn: true,
+      capabilities: config.capabilities,
+      logo: config.logo,
+      apiOptions: config.apiOptions,
+      authType: 'apiKey' as const,
+      sortOrder: index,
+      createdAt: now,
+      updatedAt: now,
+    }
+  }
+
+  /**
+   * 规范化历史数据里的模型（就地，不触发持久化）：
+   * 旧代码 testConnection/refreshModels 直接落库后端原始 payload，
+   * 缺 providerId/group，工具调用能力字段叫 tools 而非 functionCall。
+   */
+  function normalizeStoredModels() {
+    for (const provider of providers.value) {
+      for (let i = 0; i < provider.models.length; i++) {
+        const m = provider.models[i] as LLMModel & { capabilities?: Record<string, boolean> }
+        const caps = m.capabilities ?? {}
+        provider.models[i] = {
+          ...m,
+          providerId: m.providerId || provider.id,
+          name: m.name || m.id,
+          contextLength: m.contextLength > 0 ? m.contextLength : 128000,
+          capabilities: {
+            text: caps.text ?? true,
+            stream: caps.stream ?? true,
+            vision: caps.vision ?? false,
+            functionCall: caps.functionCall ?? caps.tools ?? false,
+            embedding: caps.embedding ?? false,
+            reasoning: caps.reasoning ?? false,
+          },
+        }
       }
     }
-    return result
-  })
+  }
 
-  function getProviderById(id: string): LLMProvider | undefined {
-    return providers.value.find((p) => p.id === id)
+  /**
+   * 补种缺失的内置厂商（升级后新增的主流厂商要出现在老安装里），
+   * 并给缺少 sortOrder 的内置厂商按声明顺序补排序。
+   * 返回是否有变更。
+   */
+  function seedMissingBuiltIns(): boolean {
+    const existingTypes = new Set(
+      providers.value.filter((p) => p.isBuiltIn).map((p) => p.type)
+    )
+    let changed = false
+
+    BUILT_IN_PROVIDERS.forEach((config, index) => {
+      if (!existingTypes.has(config.type)) {
+        providers.value.push(createBuiltInProvider(config, index))
+        changed = true
+      }
+    })
+
+    for (const p of providers.value) {
+      // 后端序列化会把缺失的 sortOrder 变成 null，用 == null 同时覆盖两种情况
+      if (p.isBuiltIn && p.sortOrder == null) {
+        p.sortOrder = getBuiltInSortOrder(p.type)
+        changed = true
+      }
+    }
+
+    return changed
   }
 
   // ==================== Actions ====================
@@ -53,158 +122,115 @@ export const useProvidersStore = defineStore('providers', () => {
   /**
    * Initialize providers - tries backend first, falls back to localStorage
    */
-  async function initialize() {
-    isLoading.value = true
-    error.value = null
+  let confirmed: LLMProvider[] = []
+  let writes = Promise.resolve()
+  let epoch = 0
+  const saving = ref(false)
+  const copy = (rows: LLMProvider[]): LLMProvider[] => JSON.parse(JSON.stringify(rows))
 
+  function cache() {
     try {
-      // Try to load from backend first
-      const backendData = await loadFromBackend()
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(confirmed))
+      if (activeModel.value) localStorage.setItem(ACTIVE_MODEL_KEY, JSON.stringify(activeModel.value))
+      else localStorage.removeItem(ACTIVE_MODEL_KEY)
+    } catch {
+      // SQLite is authoritative. A full browser cache must not roll back a committed edit.
+    }
+  }
 
-      if (backendData) {
-        // Backend has data - use it
-        providers.value = backendData.providers
-        activeModel.value = backendData.activeModel
-        isSynced.value = true
-        // Also update localStorage as cache
-        persistToLocalStorage()
+  async function initialize() {
+    if (isLoading.value) return
+    isLoading.value = true
+    await writes
+    error.value = null
+    try {
+      const response = await llmProvidersApi.getProviders()
+      if (!response.success) throw new Error('无法读取模型配置')
+      providers.value = response.providers
+      activeModel.value = response.activeModel || null
+      isSynced.value = true
+      normalizeStoredModels()
+      confirmed = copy(providers.value)
+      if (providers.value.length) {
+        if (seedMissingBuiltIns()) await persist()
+        else cache()
       } else {
-        // Backend empty or unavailable - try localStorage
-        loadFromLocalStorage()
-
-        // If we have localStorage data and backend is available, sync to backend
-        if (providers.value.length > 0) {
-          await syncToBackend()
-        }
-      }
-
-      // Initialize built-in providers if empty (first run)
-      if (providers.value.length === 0) {
-        providers.value = BUILT_IN_PROVIDERS.map((config) => ({
-          id: crypto.randomUUID(),
-          type: config.type,
-          name: config.name,
-          apiHost: config.defaultApiHost,
-          anthropicApiHost: config.defaultAnthropicApiHost,
-          apiKey: '',
-          models: [], // Always start with empty models - user adds them
-          enabled: false,
-          isBuiltIn: true,
-          capabilities: config.capabilities,
-          logo: config.logo,
-          apiOptions: config.apiOptions,
-          authType: 'apiKey' as const,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        }))
-        // Only save to localStorage for new installations
-        // Don't sync empty providers to backend - wait until user configures them
-        persistToLocalStorage()
-      }
-
-      // Set default active model if none and there are enabled providers
-      if (!activeModel.value && enabledProviders.value.length > 0) {
-        const firstProvider = enabledProviders.value[0]
-        if (firstProvider.models.length > 0) {
-          await setActiveModel(firstProvider.id, firstProvider.models[0].id)
+        // Import a legacy local installation only after a successful empty read.
+        const local: LLMProvider[] = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]')
+        const migrate = local.some(p => !p.isBuiltIn || p.enabled || p.apiKey || p.models?.length)
+        providers.value = migrate ? local : []
+        normalizeStoredModels()
+        seedMissingBuiltIns()
+        if (migrate) {
+          const old = JSON.parse(localStorage.getItem(ACTIVE_MODEL_KEY) || 'null')
+          const valid = old && providers.value.some(p => p.id === old.providerId && p.enabled &&
+            p.models.some(m => m.id === old.modelId))
+          await persist(valid ? old : undefined)
+        } else {
+          confirmed = copy(providers.value)
+          cache()
         }
       }
     } catch (e) {
-      error.value = e instanceof Error ? e.message : 'Failed to load providers'
-      // Fallback to localStorage on error
-      loadFromLocalStorage()
+      error.value = error.value || (e instanceof Error ? e.message : '无法读取模型配置')
+      isSynced.value = false
+      // A transient failed read must never upload a stale local copy.
+      if (!confirmed.length) {
+        try {
+          providers.value = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]')
+          activeModel.value = JSON.parse(localStorage.getItem(ACTIVE_MODEL_KEY) || 'null')
+          normalizeStoredModels()
+          confirmed = copy(providers.value)
+        } catch {
+          providers.value = []
+          activeModel.value = null
+        }
+      }
     } finally {
       isLoading.value = false
     }
   }
 
-  /**
-   * Load from backend API
-   * Only returns data if backend has meaningful configuration (apiKey, enabled, or models)
-   */
-  async function loadFromBackend(): Promise<{ providers: LLMProvider[]; activeModel: ActiveModel | null } | null> {
-    try {
-      const response = await llmProvidersApi.getProviders()
-      if (response.success && response.providers.length > 0) {
-        // Check if any provider has actual user configuration
-        // (not just empty built-in providers)
-        const hasConfiguration = response.providers.some(
-          (p) => p.apiKey || p.enabled || (p.models && p.models.length > 0)
-        )
-
-        if (hasConfiguration) {
-          return {
-            providers: response.providers,
-            activeModel: response.activeModel,
-          }
-        }
+  function persist(selection?: ActiveModel) {
+    const snapshot = copy(providers.value)
+    const version = epoch
+    const transaction = writes.then(async () => {
+      if (version !== epoch) throw new Error('上一项未保存，请重新编辑')
+      saving.value = true
+      error.value = null
+      try {
+        if (!isSynced.value) throw new Error('未连接到模型配置服务，请先重新加载')
+        const before = new Map(confirmed.map(p => [p.id, JSON.stringify(p)]))
+        const changed = snapshot.filter(p => JSON.stringify(p) !== before.get(p.id))
+        const present = new Set(snapshot.map(p => p.id))
+        const removed = [...before.keys()].filter(id => !present.has(id))
+        const result = await llmProvidersApi.syncProviders(changed, selection, removed)
+        if (!result.success) throw new Error('模型配置保存失败')
+        confirmed = snapshot
+        activeModel.value = result.activeModel || null
+        cache()
+      } catch (e: any) {
+        epoch++
+        providers.value = copy(confirmed)
+        const detail = e?.response?.data?.detail
+        error.value = typeof detail === 'string' ? detail : '模型配置保存失败，已恢复原设置'
+        throw new Error(error.value)
+      } finally {
+        saving.value = false
       }
-      return null
-    } catch (e) {
-      console.warn('Failed to load providers from backend:', e)
-      return null
-    }
+    })
+    writes = transaction.catch(() => {})
+    return transaction
   }
 
   /**
-   * Load from localStorage (fallback)
+   * Add or update a provider. Returns the created/updated provider.
    */
-  function loadFromLocalStorage() {
-    const stored = localStorage.getItem(STORAGE_KEY)
-    if (stored) {
-      providers.value = JSON.parse(stored)
-    }
-
-    const storedActive = localStorage.getItem(ACTIVE_MODEL_KEY)
-    if (storedActive) {
-      activeModel.value = JSON.parse(storedActive)
-    }
-  }
-
-  /**
-   * Sync current state to backend
-   */
-  async function syncToBackend() {
-    try {
-      const response = await llmProvidersApi.syncProviders(providers.value, activeModel.value)
-      if (response.success) {
-        isSynced.value = true
-      }
-    } catch (e) {
-      console.warn('Failed to sync providers to backend:', e)
-    }
-  }
-
-  /**
-   * Persist to localStorage (cache)
-   */
-  function persistToLocalStorage() {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(providers.value))
-    if (activeModel.value) {
-      localStorage.setItem(ACTIVE_MODEL_KEY, JSON.stringify(activeModel.value))
-    }
-  }
-
-  /**
-   * Persist changes - sync to backend and localStorage
-   */
-  async function persist() {
-    // Always update localStorage as cache
-    persistToLocalStorage()
-
-    // Try to sync to backend
-    try {
-      await syncToBackend()
-    } catch (e) {
-      console.warn('Failed to persist to backend:', e)
-    }
-  }
-
-  /**
-   * Add or update a provider
-   */
-  async function upsertProvider(provider: Partial<LLMProvider> & { type: ProviderType }) {
+  async function upsertProvider(
+    provider: Partial<LLMProvider> & { type: ProviderType }
+  ): Promise<LLMProvider | undefined> {
     const now = new Date().toISOString()
+    let result: LLMProvider | undefined
 
     if (provider.id) {
       // Update existing
@@ -215,6 +241,7 @@ export const useProvidersStore = defineStore('providers', () => {
           ...provider,
           updatedAt: now,
         }
+        result = providers.value[index]
       }
     } else {
       // Create new
@@ -244,9 +271,11 @@ export const useProvidersStore = defineStore('providers', () => {
         updatedAt: now,
       }
       providers.value.push(newProvider)
+      result = newProvider
     }
 
     await persist()
+    return result
   }
 
   /**
@@ -259,17 +288,6 @@ export const useProvidersStore = defineStore('providers', () => {
     }
 
     providers.value = providers.value.filter((p) => p.id !== id)
-
-    // Clear active model if it was using this provider
-    if (activeModel.value?.providerId === id) {
-      activeModel.value = null
-      localStorage.removeItem(ACTIVE_MODEL_KEY)
-      try {
-        await llmProvidersApi.clearActiveModel()
-      } catch (e) {
-        console.warn('Failed to clear active model in backend:', e)
-      }
-    }
 
     await persist()
   }
@@ -311,66 +329,19 @@ export const useProvidersStore = defineStore('providers', () => {
   }
 
   /**
-   * Update provider Anthropic API host (dual endpoint)
-   */
-  async function updateAnthropicApiHost(id: string, anthropicApiHost: string) {
-    const provider = providers.value.find((p) => p.id === id)
-    if (provider) {
-      provider.anthropicApiHost = anthropicApiHost
-      provider.updatedAt = new Date().toISOString()
-      await persist()
-    }
-  }
-
-  /**
-   * Update provider API options
-   */
-  async function updateApiOptions(id: string, apiOptions: ProviderApiOptions) {
-    const provider = providers.value.find((p) => p.id === id)
-    if (provider) {
-      provider.apiOptions = { ...provider.apiOptions, ...apiOptions }
-      provider.updatedAt = new Date().toISOString()
-      await persist()
-    }
-  }
-
-  /**
-   * Update provider custom headers
-   */
-  async function updateCustomHeaders(id: string, headers: Record<string, string>) {
-    const provider = providers.value.find((p) => p.id === id)
-    if (provider) {
-      provider.customHeaders = headers
-      provider.updatedAt = new Date().toISOString()
-      await persist()
-    }
-  }
-
-  /**
-   * Update provider sort order
-   */
-  async function reorderProviders(providerIds: string[]) {
-    providerIds.forEach((id, index) => {
-      const provider = providers.value.find((p) => p.id === id)
-      if (provider) {
-        provider.sortOrder = index
-      }
-    })
-    await persist()
-  }
-
-  /**
    * Set the active model for chat
    */
   async function setActiveModel(providerId: string, modelId: string) {
-    activeModel.value = { providerId, modelId }
-    localStorage.setItem(ACTIVE_MODEL_KEY, JSON.stringify(activeModel.value))
-
-    // Sync to backend
+    const provider = providers.value.find(p => p.id === providerId)
+    if (!provider?.enabled || !provider.models.some(m => m.id === modelId)) {
+      error.value = '请先启用提供商并添加模型'
+      return false
+    }
     try {
-      await llmProvidersApi.setActiveModel(providerId, modelId)
-    } catch (e) {
-      console.warn('Failed to set active model in backend:', e)
+      await persist({ providerId, modelId })
+      return true
+    } catch {
+      return false
     }
   }
 
@@ -378,6 +349,8 @@ export const useProvidersStore = defineStore('providers', () => {
    * Test provider connection
    */
   async function testConnection(providerId: string): Promise<TestConnectionResult> {
+    await writes
+    if (error.value) return { success: false, error: error.value }
     const provider = providers.value.find((p) => p.id === providerId)
     if (!provider) {
       return { success: false, error: 'Provider not found' }
@@ -385,14 +358,8 @@ export const useProvidersStore = defineStore('providers', () => {
 
     try {
       const result = await testProviderConnection(provider.type, provider.apiHost, provider.apiKey)
-
-      // Update models if returned
-      if (result.success && result.models && result.models.length > 0) {
-        provider.models = result.models
-        provider.updatedAt = new Date().toISOString()
-        await persist()
-      }
-
+      // 注意：不再用测试返回的模型覆盖 provider.models，
+      // 模型的增删由「管理模型」弹窗显式操作，避免清掉用户编辑过的模型
       return result
     } catch (e) {
       return {
@@ -403,24 +370,62 @@ export const useProvidersStore = defineStore('providers', () => {
   }
 
   /**
-   * Fetch available models from provider
+   * Fetch available models from provider API (no side effects).
+   * Returns the normalized list for the manage-models popup to pick from.
    */
-  async function refreshModels(providerId: string): Promise<LLMModel[]> {
+  async function fetchAvailableModels(providerId: string): Promise<LLMModel[]> {
+    await writes
+    if (error.value) throw new Error(error.value)
     const provider = providers.value.find((p) => p.id === providerId)
     if (!provider) return []
 
-    try {
-      const models = await fetchProviderModels(provider.type, provider.apiHost, provider.apiKey)
-      if (models.length > 0) {
-        provider.models = models
-        provider.updatedAt = new Date().toISOString()
-        await persist()
-      }
-      return models
-    } catch (e) {
-      console.error('Failed to fetch models:', e)
-      return []
+    const models = await fetchProviderModels(provider.type, provider.apiHost, provider.apiKey)
+    return models.map((m) => normalizeFetchedModel(m as unknown as Record<string, unknown>, providerId))
+  }
+
+  /**
+   * Bulk add models to a provider (skips ids that already exist)
+   */
+  async function addModels(providerId: string, models: LLMModel[]) {
+    const provider = providers.value.find((p) => p.id === providerId)
+    if (!provider || models.length === 0) return
+
+    const existing = new Set(provider.models.map((m) => m.id))
+    const fresh = models.filter((m) => !existing.has(m.id))
+    if (fresh.length === 0) return
+
+    provider.models.push(...fresh.map((m) => ({ ...m, providerId })))
+    provider.updatedAt = new Date().toISOString()
+    await persist()
+  }
+
+  /**
+   * Update an existing model's editable fields (name/group/endpointType/contextLength/capabilities...)
+   * Model id itself is immutable — remove and re-add to change id.
+   */
+  async function updateModel(providerId: string, modelId: string, patch: Partial<LLMModel>) {
+    const provider = providers.value.find((p) => p.id === providerId)
+    if (!provider) return
+
+    const index = provider.models.findIndex((m) => m.id === modelId)
+    if (index === -1) return
+
+    // 与 addCustomModel 保持同一重名约束（列表隐藏 id 时重名无法区分）
+    if (patch.name && provider.models.some((m) => m.id !== modelId && m.name === patch.name)) {
+      throw new Error(`Model with name "${patch.name}" already exists`)
     }
+
+    const current = provider.models[index]
+    provider.models[index] = {
+      ...current,
+      ...patch,
+      // id/providerId 不可通过 patch 修改
+      id: current.id,
+      providerId: current.providerId || providerId,
+      capabilities: { ...current.capabilities, ...(patch.capabilities || {}) },
+    }
+    provider.updatedAt = new Date().toISOString()
+    await persist()
   }
 
   /**
@@ -450,39 +455,27 @@ export const useProvidersStore = defineStore('providers', () => {
   }
 
   /**
-   * Clear all models from built-in providers (reset to empty)
-   */
-  async function clearBuiltInProviderModels() {
-    for (const provider of providers.value) {
-      if (provider.isBuiltIn) {
-        provider.models = []
-        provider.updatedAt = new Date().toISOString()
-      }
-    }
-    await persist()
-  }
-
-  /**
    * Remove a model from a provider
    */
   async function removeModel(providerId: string, modelId: string) {
-    const provider = providers.value.find((p) => p.id === providerId)
-    if (provider) {
-      provider.models = provider.models.filter((m) => m.id !== modelId)
-      provider.updatedAt = new Date().toISOString()
-      await persist()
+    await removeModels(providerId, [modelId])
+  }
 
-      // Clear active model if it was this one
-      if (activeModel.value?.providerId === providerId && activeModel.value?.modelId === modelId) {
-        activeModel.value = null
-        localStorage.removeItem(ACTIVE_MODEL_KEY)
-        try {
-          await llmProvidersApi.clearActiveModel()
-        } catch (e) {
-          console.warn('Failed to clear active model in backend:', e)
-        }
-      }
-    }
+  /**
+   * Bulk remove models from a provider (single persist round-trip)
+   */
+  async function removeModels(providerId: string, modelIds: string[]) {
+    const provider = providers.value.find((p) => p.id === providerId)
+    if (!provider || modelIds.length === 0) return
+
+    const toRemove = new Set(modelIds)
+    const before = provider.models.length
+    provider.models = provider.models.filter((m) => !toRemove.has(m.id))
+    if (provider.models.length === before) return
+
+    provider.updatedAt = new Date().toISOString()
+    await persist()
+
   }
 
   return {
@@ -492,13 +485,12 @@ export const useProvidersStore = defineStore('providers', () => {
     isLoading,
     error,
     isSynced,
+    saving,
 
     // Getters
     enabledProviders,
     currentProvider,
     currentModel,
-    allModels,
-    getProviderById,
 
     // Actions
     initialize,
@@ -507,15 +499,13 @@ export const useProvidersStore = defineStore('providers', () => {
     toggleProvider,
     updateApiKey,
     updateApiHost,
-    updateAnthropicApiHost,
-    updateApiOptions,
-    updateCustomHeaders,
-    reorderProviders,
     setActiveModel,
     testConnection,
-    refreshModels,
+    fetchAvailableModels,
+    addModels,
+    updateModel,
     addCustomModel,
     removeModel,
-    clearBuiltInProviderModels,
+    removeModels,
   }
 })

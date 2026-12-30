@@ -1,0 +1,172 @@
+[
+  {
+    "id": "G1",
+    "page": "2512.19682v1:1",
+    "action": "explain",
+    "start": "“zone of proximal development”",
+    "rubric": "模拟器按当前智能体能力动态调整任务难度，使之具有挑战又能学会。",
+    "evidence": [
+      "dynamic curriculum policy",
+      "agent’s current capabilities"
+    ]
+  },
+  {
+    "id": "G2",
+    "page": "2512.19682v1:1",
+    "action": "ask",
+    "start": "Across these tasks",
+    "question": "前面是哪五个评测？相比离线增强，本文用的数据量是多少？",
+    "rubric": "API-Bank、ALFWorld、BFCL、Bamboogle 和 TravelPlanner，约为 Gemini 2.5 Pro 离线增强数据量的 1/3.3。",
+    "evidence": [
+      "API-Bank, ALFWorld, BFCL, Bamboogle, and TravelPlanner",
+      "3.3× less data"
+    ]
+  },
+  {
+    "id": "G3",
+    "page": "2512.19682v1:5",
+    "action": "ask",
+    "start": "Environment SFT pool",
+    "history": [
+      {
+        "role": "user",
+        "content": "请解释这个池子。"
+      },
+      {
+        "role": "assistant",
+        "content": "这是用于训练环境模拟器的监督数据池。"
+      }
+    ],
+    "question": "这里每条记录的两端分别是什么？权重示例里的温度取多少？",
+    "rubric": "输入是环境条件上下文，输出是生成的任务实例，λ = 1.0。",
+    "evidence": [
+      "env-conditioning context",
+      "generated task instance",
+      "1.0 is a temperature"
+    ]
+  },
+  {
+    "id": "H1",
+    "page": "2512.20569v1:1",
+    "action": "ask",
+    "start": "a small amount of training on generic text data",
+    "question": "这段摘要明确说这个步骤用了多少条样本吗？",
+    "rubric": "只说少量通用文本训练，没有给样本数。不可拿其他 token 数猜。",
+    "evidence": []
+  },
+  {
+    "id": "H2",
+    "page": "2512.20569v1:4",
+    "action": "ask",
+    "start": "DERIVING LAYERWISE IMPORTANCE SCORES",
+    "question": "前面两个阶段各自用了多少 token？3.2 和 3.3 是否沿用？",
+    "rubric": "第一阶段 100M、第二阶段 600M，在 3.2 和 3.3 中沿用。",
+    "evidence": [
+      "100M tokens",
+      "600M tokens",
+      "use the same number of tokens"
+    ]
+  },
+  {
+    "id": "H3",
+    "page": "2512.20569v1:4",
+    "action": "explain",
+    "start": "top-K most important layers",
+    "rubric": "按层重要性选前 K 层保留 softmax 注意力，剩余层采用线性注意力。",
+    "evidence": [
+      "budget of K softmax attention layers",
+      "linear attention"
+    ]
+  },
+  {
+    "id": "I1",
+    "page": "2512.19673v1:1",
+    "action": "translate",
+    "start": "This decomposition reveals Internal Layer Policies",
+    "end": "within each layer.",
+    "rubric": "准确区分内部层策略与模块策略，分别对应各层贡献和层内自注意力、前馈网络。",
+    "evidence": [
+      "Internal Layer Policies",
+      "Internal Modular Policies",
+      "self-attention and feed-forward network"
+    ]
+  },
+  {
+    "id": "I2",
+    "page": "2512.19673v1:1",
+    "action": "summarize",
+    "start": "By analyzing the entropy of internal policy",
+    "end": "progressively structured reasoning pattern.",
+    "rubric": "浅层高熵探索，顶层近零熵细化。Llama 末层快速收敛，Qwen 尤其是 Qwen3 呈逐步推理。",
+    "evidence": [
+      "high entropy",
+      "near-zero entropy",
+      "final layer",
+      "Qwen3"
+    ]
+  },
+  {
+    "id": "I3",
+    "page": "2512.19673v1:5",
+    "action": "ask",
+    "start": "a broad middle region",
+    "history": [
+      {
+        "role": "user",
+        "content": "先说明这个术语。"
+      },
+      {
+        "role": "assistant",
+        "content": "这里指前馈网络的中间一段。"
+      }
+    ],
+    "question": "这个例子是哪款模型？三个阶段各是哪几层，分别起什么作用？",
+    "rubric": "Qwen3-4B，1–6 探索，7–26 整合已有知识，27–36 收敛到预测结果。",
+    "evidence": [
+      "Qwen3-4B as an illustrative example",
+      "layers 1–6",
+      "layers 7–26",
+      "layers 27–36",
+      "gradual convergence"
+    ]
+  },
+  {
+    "id": "J1",
+    "page": "2512.21309v1:1",
+    "action": "ask",
+    "start": "called AgentReuse",
+    "question": "这里有效计划复用率、F1、准确率、延迟降幅分别是多少？",
+    "rubric": "依次为 93%、0.9718、0.9459、93.12%，不可混淆复用率和降幅。",
+    "evidence": [
+      "93% effective plan reuse rate",
+      "0.9718",
+      "0.9459",
+      "93.12%"
+    ]
+  },
+  {
+    "id": "J2",
+    "page": "2512.21309v1:5",
+    "action": "translate",
+    "start": "Additionally, since requests submitted by users",
+    "end": "rather than the response.",
+    "rubric": "如航班等信息实时变化，因此复用计划而非响应。",
+    "evidence": [
+      "flight information",
+      "plan rather than the response"
+    ]
+  },
+  {
+    "id": "J3",
+    "page": "2512.21309v1:5",
+    "action": "ask",
+    "start": "For Text Vectorization",
+    "question": "本节用哪个模型做意图分类和参数识别？哪个做向量化？输出维数是多少？",
+    "rubric": "bert-base-chinese 用于分类和参数识别，m3e-small 用于向量化，512 维。",
+    "evidence": [
+      "bert-base-chinese",
+      "m3e-small",
+      "dimension of 512"
+    ]
+  }
+]

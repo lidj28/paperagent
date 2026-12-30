@@ -21,6 +21,11 @@ export interface SessionInfo {
   message_count: number
   last_message_at?: string
   created_at: string
+  // 文档库分级分类（后端持久化，见 api/documentLibrary.ts）
+  folder_id?: string | null
+  tags?: string[]
+  pinned?: boolean
+  archived?: boolean
 }
 
 export interface SessionDetail {
@@ -53,6 +58,16 @@ export interface ChatMessage {
     result?: string
     status?: string
   }>
+  versions?: Array<{ content: string; blocks?: unknown[]; timestamp?: string }>
+  activeVersion?: number
+  /** 知识库引用（后端落库，刷新后恢复"参考来源"面板） */
+  kbCitations?: Array<{
+    source: string
+    kb_name?: string
+    page?: number | null
+    score: number
+    snippet: string
+  }>
 }
 
 export interface HighlightRect {
@@ -66,6 +81,8 @@ export interface SelectionContext {
   text: string
   type?: 'text' | 'bbox' | 'table_cell' | 'element'
   page?: number
+  /** 同一页上紧邻选区的文本，不包含选区。只用于当前提问。 */
+  context?: { before: string; after: string }
   bbox?: number[]
   /** Persistent highlight rects relative to the page element (px at capture scale) */
   highlightRects?: HighlightRect[]
@@ -77,9 +94,21 @@ export interface SelectionContext {
   elementType?: string
 }
 
+const QUOTE_RADIUS = 360
+
+/** 正式引用及旧版速答接口的同页范围。 */
+export function quoteWindow(context: SelectionContext['context']) {
+  return context && {
+    before: Array.from(context.before).slice(-QUOTE_RADIUS).join(''),
+    after: Array.from(context.after).slice(0, QUOTE_RADIUS).join(''),
+  }
+}
+
 export interface ChatEvent {
-  type: 'chunk' | 'citations' | 'kb_citations' | 'intent' | 'done' | 'error' | 'tool_call' | 'tool_result' | 'pending_approval' | 'notice' | 'thinking_start' | 'thinking_delta' | 'thinking_complete'
+  type: 'chunk' | 'citations' | 'kb_citations' | 'intent' | 'done' | 'error' | 'tool_call' | 'tool_result' | 'pending_approval' | 'notice' | 'thinking_start' | 'thinking_delta' | 'thinking_complete' | 'thread_updated' | 'user_message'
   content?: string
+  /** 速答 done 事件，按 Unicode 字符计数，不回传论文文本。 */
+  context_used?: { before: number; after: number }
   data?: unknown
   message_id?: string
   tool?: string
@@ -89,6 +118,12 @@ export interface ChatEvent {
   call_id?: string
   /** Request ID for pending approval */
   request_id?: string
+  /** thread_updated 事件：后端自动命名后的对话线程标题 */
+  thread_id?: string
+  title?: string
+  /** done 事件：该消息的版本总数与当前版本下标（重新生成） */
+  versions?: number
+  active_version?: number
   /** KB citation results */
   kb_citations?: Array<{
     source: string
@@ -115,8 +150,15 @@ export interface ThreadInfo {
 
 /**
  * Upload a PDF file and create a chat session
+ *
+ * @param onUploadProgress 网络上传进度回调（0-100）；到 100 后服务端仍需解析/索引，
+ *                         响应返回前调用方应展示"解析中"状态
  */
-export async function uploadPdf(file: File, title?: string): Promise<UploadResponse> {
+export async function uploadPdf(
+  file: File,
+  title?: string,
+  onUploadProgress?: (percent: number) => void,
+): Promise<UploadResponse> {
   const formData = new FormData()
   formData.append('file', file)
   if (title) {
@@ -125,7 +167,17 @@ export async function uploadPdf(file: File, title?: string): Promise<UploadRespo
 
   // Let Axios auto-detect FormData and set Content-Type with correct boundary
   // (Cherry Studio pattern: never manually set multipart/form-data header)
-  const response = await api.post('/pdf-chat/upload', formData)
+  const response = await api.post('/pdf-chat/upload', formData, {
+    // 大文件上传 + 服务端解析可远超默认 30s 超时
+    timeout: 0,
+    // 上传非幂等：超时/网络错误重试会创建重复会话
+    _noRetry: true,
+    onUploadProgress: (e) => {
+      if (onUploadProgress && e.total) {
+        onUploadProgress(Math.round((e.loaded / e.total) * 100))
+      }
+    },
+  } as Parameters<typeof api.post>[2])
   return response.data
 }
 
@@ -155,21 +207,6 @@ export async function getSession(sessionId: string): Promise<{
 }
 
 /**
- * Get session PDF text content
- */
-export async function getSessionText(sessionId: string, maxLength = 50000): Promise<{
-  success: boolean
-  text: string
-  truncated: boolean
-  total_length: number
-}> {
-  const response = await api.get(`/pdf-chat/sessions/${sessionId}/text`, {
-    params: { max_length: maxLength },
-  })
-  return response.data
-}
-
-/**
  * Delete a session
  */
 export async function deleteSession(sessionId: string): Promise<{
@@ -188,31 +225,6 @@ export async function renameSession(sessionId: string, title: string): Promise<{
   message: string
 }> {
   const response = await api.patch(`/pdf-chat/sessions/${sessionId}`, { title })
-  return response.data
-}
-
-/**
- * Get message history for a session
- */
-export async function getMessages(sessionId: string, limit = 50, offset = 0): Promise<{
-  success: boolean
-  messages: ChatMessage[]
-  total: number
-}> {
-  const response = await api.get(`/pdf-chat/sessions/${sessionId}/messages`, {
-    params: { limit, offset },
-  })
-  return response.data
-}
-
-/**
- * Clear all messages in a session
- */
-export async function clearMessages(sessionId: string): Promise<{
-  success: boolean
-  message: string
-}> {
-  const response = await api.delete(`/pdf-chat/sessions/${sessionId}/messages`)
   return response.data
 }
 
@@ -247,6 +259,8 @@ export interface ProviderConfig {
  * @param systemPrompt - Optional system prompt override
  * @param regenerate - Whether this is a regenerate request (skip creating user message)
  * @param reasoningEffort - Optional thinking effort: 'off' | 'low' | 'medium' | 'high'
+ * @param skillsEnabled - 技能包加载工具开关（省略 = 后端默认全部常驻）
+ * @param skillNames - 限定技能目录范围（省略 = 全部）
  */
 export async function* streamChat(
   sessionId: string,
@@ -260,14 +274,19 @@ export async function* streamChat(
   systemPrompt?: string,
   regenerate?: boolean,
   reasoningEffort?: string,
-  skillId?: string,
-  assistantId?: string,
   contextCount?: number,
   enablePdfContext?: boolean,
   attachments?: Array<{ name: string; type: string; mimeType: string; base64?: string; serverPath?: string; size?: number }>,
   selections?: SelectionContext[],
   contextRange?: number,
   knowledgeBaseIds?: string[],
+  webSearchEnabled?: boolean,
+  regenerateMessageId?: string,
+  /** 启用的助手 ID：其人格/模型/记忆/能力由后端应用 */
+  assistantId?: string | null,
+  /** 技能包（.claude/skills/）范围控制 */
+  skillsEnabled?: boolean,
+  skillNames?: string[],
 ): AsyncGenerator<ChatEvent> {
   const response = await fetch(`/api/pdf-chat/sessions/${sessionId}/chat`, {
     method: 'POST',
@@ -285,11 +304,10 @@ export async function* streamChat(
       model_id: providerConfig?.modelId,
       system_prompt: systemPrompt,
       regenerate: regenerate || false,
+      regenerate_message_id: regenerateMessageId,
       // Thinking/reasoning support
-      reasoning_effort: reasoningEffort && reasoningEffort !== 'off' ? reasoningEffort : undefined,
+      reasoning_effort: reasoningEffort,
       // Assistant context management
-      skill_id: skillId,
-      assistant_id: assistantId,
       context_count: contextCount,
       // PDF context control
       enable_pdf_context: enablePdfContext ?? true,
@@ -315,6 +333,13 @@ export async function* streamChat(
       context_range: contextRange,
       // Knowledge base IDs
       knowledge_base_ids: knowledgeBaseIds,
+      // Built-in web search tool
+      web_search_enabled: webSearchEnabled || false,
+      // 助手（人格/模型/记忆/能力）
+      assistant_id: assistantId || undefined,
+      // 技能包（.claude/skills/）：undefined 时后端默认全部常驻
+      skills_enabled: skillsEnabled,
+      skill_names: skillNames,
     }),
     signal,
   })
@@ -323,6 +348,14 @@ export async function* streamChat(
     throw new Error(`Chat request failed: ${response.status}`)
   }
 
+  yield* readSseStream<ChatEvent>(response, signal)
+}
+
+/** SSE 响应体 → 事件流（streamChat / streamQuickAsk 共用） */
+async function* readSseStream<T>(
+  response: Response,
+  signal?: AbortSignal,
+): AsyncGenerator<T> {
   const reader = response.body?.getReader()
   if (!reader) {
     throw new Error('Response body is not readable')
@@ -352,8 +385,7 @@ export async function* streamChat(
           const data = line.slice(6)
           if (data.trim()) {
             try {
-              const event = JSON.parse(data) as ChatEvent
-              yield event
+              yield JSON.parse(data) as T
             } catch {
               // Skip malformed JSON
             }
@@ -364,6 +396,107 @@ export async function* streamChat(
   } finally {
     reader.releaseLock()
   }
+}
+
+// ==================== 选区速答（伴随窗口） ====================
+
+/** 伴随窗口支持的动作 */
+export type QuickAskAction = 'explain' | 'translate' | 'summarize' | 'search' | 'ask'
+
+export interface QuickAskParams {
+  action: QuickAskAction
+  text: string
+  page?: number
+  context?: SelectionContext['context']
+  /** 追问内容（action='ask'） */
+  message?: string
+  /** 浮窗内多轮上下文 */
+  history?: Array<{ role: string; content: string }>
+  providerConfig?: ProviderConfig
+  reasoningEffort?: string
+  webSearch?: boolean
+}
+
+/**
+ * 选区速答在阅读器浮窗显示，临时消息不存档。自动方向可在本机保留主题词指纹。
+ * 事件与 streamChat 同构（chunk / thinking_* / tool_* / done / error）。
+ */
+export async function* streamQuickAsk(
+  sessionId: string,
+  params: QuickAskParams,
+  signal?: AbortSignal,
+): AsyncGenerator<ChatEvent> {
+  const response = await fetch(`/api/pdf-chat/sessions/${sessionId}/quick-ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: params.action,
+      text: params.text,
+      page: params.page,
+      context: params.context,
+      message: params.message,
+      history: params.history,
+      provider_type: params.providerConfig?.providerType,
+      api_host: params.providerConfig?.apiHost,
+      api_key: params.providerConfig?.apiKey,
+      model_id: params.providerConfig?.modelId,
+      reasoning_effort: params.reasoningEffort && params.reasoningEffort !== 'off'
+        ? params.reasoningEffort
+        : undefined,
+      web_search: params.webSearch || false,
+    }),
+    signal,
+  })
+
+  if (!response.ok) {
+    const detail = (await response.json().catch(() => null))?.detail
+    // 旧后端会在生成开始前拒绝 360 字以上的候选。只为这类校验错误
+    // 缩短上下文并重发一次，避免在网络错误或已开始推理后重复计费。
+    if (response.status === 422 && params.context && Array.isArray(detail) && detail.length &&
+        detail.every(d => d?.type === 'string_too_long' && d.ctx?.max_length === QUOTE_RADIUS &&
+          d.loc?.[1] === 'context' && ['before', 'after'].includes(d.loc[2]))) {
+      const context = quoteWindow(params.context)
+      if (context && (context.before !== params.context.before || context.after !== params.context.after)) {
+        yield* streamQuickAsk(sessionId, { ...params, context }, signal)
+        return
+      }
+    }
+    throw new Error(typeof detail === 'string' ? detail : `速答请求失败（${response.status}）`)
+  }
+
+  yield* readSseStream<ChatEvent>(response, signal)
+}
+
+/** 把伴随窗口的问答转入正式对话（thread_id 为空则新建对话） */
+export async function attachQuickAsk(
+  sessionId: string,
+  payload: {
+    question: string
+    answer: string
+    blocks?: unknown[]
+    followups?: Array<{ question: string; answer: string; blocks?: unknown[] }>
+    selection?: SelectionContext | null
+    threadId?: string | null
+    title?: string
+  },
+): Promise<{
+  success: boolean
+  thread_id: string
+  title?: string
+  created: boolean
+  user_message_id: string
+  assistant_message_id: string
+}> {
+  const response = await api.post(`/pdf-chat/sessions/${sessionId}/quick-ask/attach`, {
+    question: payload.question,
+    answer: payload.answer,
+    blocks: payload.blocks,
+    followups: payload.followups,
+    selection: payload.selection ? { ...payload.selection, context: undefined } : undefined,
+    thread_id: payload.threadId || undefined,
+    title: payload.title,
+  })
+  return response.data
 }
 
 // ==================== Thread API Functions ====================
@@ -387,17 +520,6 @@ export async function createThread(sessionId: string, title = '新对话'): Prom
   thread: ThreadInfo
 }> {
   const response = await api.post(`/pdf-chat/sessions/${sessionId}/threads`, { title })
-  return response.data
-}
-
-/**
- * Get a single thread
- */
-export async function getThread(threadId: string): Promise<{
-  success: boolean
-  thread: ThreadInfo
-}> {
-  const response = await api.get(`/pdf-chat/threads/${threadId}`)
   return response.data
 }
 
@@ -469,6 +591,17 @@ export async function deleteMessagesFrom(threadId: string, messageId: string): P
   const response = await api.post(`/pdf-chat/threads/${threadId}/messages/delete-from`, {
     message_id: messageId,
   })
+  return response.data
+}
+
+/**
+ * 切换某条助手回答展示的版本（重新生成产生的多版本）
+ */
+export async function setMessageVersion(messageId: string, index: number): Promise<{
+  success: boolean
+  message: ChatMessage & { versions?: unknown[]; activeVersion?: number }
+}> {
+  const response = await api.post(`/pdf-chat/messages/${messageId}/version`, { index })
   return response.data
 }
 
@@ -565,53 +698,4 @@ export interface ParseMethod {
   name: string
   description: string
   available: boolean
-}
-
-/**
- * Get structured elements for a session (cached)
- */
-export async function getStructuredElements(
-  sessionId: string,
-  page?: number,
-): Promise<{ regions: StructuredRegion[] }> {
-  const params: Record<string, unknown> = {}
-  if (page !== undefined) params.page = page
-  const response = await api.get(`/pdf-chat/sessions/${sessionId}/structure`, { params })
-  return response.data
-}
-
-/**
- * Get Markdown text for a session
- */
-export async function getSessionMarkdown(sessionId: string): Promise<{
-  success: boolean
-  markdown: string
-}> {
-  const response = await api.get(`/pdf-chat/sessions/${sessionId}/markdown`)
-  return response.data
-}
-
-/**
- * Re-parse PDF structure with a specific method
- */
-export async function reparseStructure(
-  sessionId: string,
-  method: string = 'auto',
-): Promise<{
-  success: boolean
-  method?: string
-  element_count?: number
-  page_count?: number
-  error?: string
-}> {
-  const response = await api.post(`/pdf-chat/sessions/${sessionId}/reparse`, { method })
-  return response.data
-}
-
-/**
- * Get available parse methods
- */
-export async function getParseMethods(): Promise<{ methods: ParseMethod[] }> {
-  const response = await api.get('/pdf-chat/parse-methods')
-  return response.data
 }

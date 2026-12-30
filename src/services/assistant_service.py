@@ -7,10 +7,6 @@ from datetime import datetime
 from typing import Optional
 
 from src.models.assistant import (
-    Assistant,
-    AssistantSettings,
-    Topic,
-    TopicMessage,
     generate_assistant_id,
     generate_topic_id,
     generate_topic_message_id,
@@ -19,8 +15,7 @@ from src.services.database import get_database
 
 
 # ==================== 内置助手定义 ====================
-# 只保留一个默认助手，其余功能由 Skill 模板提供
-# 用户可从对应 Skill 一键创建新 Assistant
+# 只保留一个默认助手；其余助手由用户自行创建。
 
 BUILT_IN_ASSISTANTS = [
     {
@@ -28,8 +23,10 @@ BUILT_IN_ASSISTANTS = [
         'name': '默认助手',
         'emoji': '🤖',
         'description': '通用对话助手，适用于各种场景',
-        'skillId': 'skill_default',
-        'systemPrompt': '',  # 从关联的 Skill 继承
+        'systemPrompt': (
+            "You are a helpful AI assistant. "
+            "Respond concisely and accurately in the user's language."
+        ),
         'isBuiltIn': True,
         'isDefault': True,
         'sortOrder': 0,
@@ -63,11 +60,6 @@ class AssistantService:
             if asst['id'] in deprecated_built_in_ids and asst.get('isBuiltIn'):
                 self.db.update_assistant(asst['id'], {'isBuiltIn': False})
 
-        # 确保默认助手关联 skill_default（兼容旧数据库）
-        default_asst = next((a for a in existing if a['id'] == 'asst_default'), None)
-        if default_asst and not default_asst.get('skillId'):
-            self.db.update_assistant('asst_default', {'skillId': 'skill_default'})
-
     # ==================== Assistant CRUD ====================
 
     def create_assistant(self, data: dict) -> dict:
@@ -80,7 +72,6 @@ class AssistantService:
             'name': data['name'],
             'emoji': data.get('emoji', '🤖'),
             'description': data.get('description', ''),
-            'skillId': data.get('skillId', data.get('skill_id')),
             'systemPrompt': data.get('systemPrompt', ''),
             'modelProviderId': data.get('modelProviderId'),
             'modelId': data.get('modelId'),
@@ -103,34 +94,13 @@ class AssistantService:
         return self.db.get_assistant(assistant_id)
 
     def get_resolved_config(self, assistant_id: str) -> Optional[dict]:
-        """获取助手的合并配置（Assistant 自身 + 关联 Skill 的 fallback）"""
-        assistant = self.db.get_assistant(assistant_id)
-        if not assistant:
-            return None
+        """获取助手的完整配置
 
-        skill_id = assistant.get('skillId')
-        if not skill_id:
-            return assistant
-
-        from src.services.skill_service import get_skill_service
-        skill = get_skill_service().get_skill(skill_id)
-        if not skill:
-            return assistant
-
-        # 合并：Assistant 非空值优先，空值 fallback 到 Skill
-        resolved = {**assistant}
-        if not resolved.get('systemPrompt') and skill.get('systemPrompt'):
-            resolved['systemPrompt'] = skill['systemPrompt']
-        if not resolved.get('modelProviderId') and skill.get('defaultProviderId'):
-            resolved['modelProviderId'] = skill['defaultProviderId']
-        if not resolved.get('modelId') and skill.get('defaultModelId'):
-            resolved['modelId'] = skill['defaultModelId']
-        if resolved.get('mcpMode', 'off') == 'off' and skill.get('mcpMode', 'off') != 'off':
-            resolved['mcpMode'] = skill['mcpMode']
-            resolved['mcpServers'] = skill.get('mcpServerIds', [])
-        # 附带 Skill 的独有配置
-        resolved['_skill'] = skill
-        return resolved
+        历史上这里会把关联 Skill 的配置作为 fallback 合并进来；
+        数据库侧 Skill 移除后助手配置已自成一体，保留此方法只为
+        调用方语义清晰（"拿可直接使用的配置"）。
+        """
+        return self.db.get_assistant(assistant_id)
 
     def list_assistants(self) -> list[dict]:
         """获取所有助手"""
@@ -151,14 +121,6 @@ class AssistantService:
         if assistant.get('isBuiltIn'):
             return False
         return self.db.delete_assistant(assistant_id)
-
-    def get_default_assistant(self) -> Optional[dict]:
-        """获取默认助手"""
-        assistants = self.db.get_assistants()
-        for a in assistants:
-            if a.get('isDefault'):
-                return a
-        return assistants[0] if assistants else None
 
     def set_default_assistant(self, assistant_id: str) -> bool:
         """设置默认助手"""
@@ -234,10 +196,6 @@ class AssistantService:
     def get_messages(self, topic_id: str, limit: int = 50, offset: int = 0) -> list[dict]:
         """获取话题消息"""
         return self.db.get_topic_messages(topic_id, limit, offset)
-
-    def get_context_messages(self, topic_id: str, context_count: int) -> list[dict]:
-        """获取上下文消息（支持 CONTEXT_CLEAR 标记和 context_count 限制）"""
-        return self.db.get_topic_context_messages(topic_id, context_count)
 
     def clear_messages(self, topic_id: str) -> bool:
         """清除话题消息"""

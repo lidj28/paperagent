@@ -18,10 +18,21 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from src.config import get_settings
+
 logger = logging.getLogger(__name__)
 
-# 默认配置文件路径
-DEFAULT_PERMISSIONS_FILE = Path("data/mcp_permissions.json")
+#: 内置工具的伪服务器名。
+#: 内置工具（execute_code 等）不属于任何 MCP server，但审批链路整套都是围绕
+#: (server_name, tool_name) 建的 —— 给它们一个固定的伪 server 名，就能复用
+#: 现成的 request_approval / wait_for_approval / /mcp/approvals 路由 / 前端弹窗，
+#: 不必再造一套平行的审批设施。
+BUILTIN_SERVER = "builtin"
+
+#: 内置工具的默认权限：**必须先问**。
+#: 刻意不跟随 MCP 的 trustMode —— 用户把 MCP 设成「总是信任」，指的是那些
+#: 自己装的 MCP server，不该顺带把「在本机跑任意 Python」也一起放行。
+BUILTIN_DEFAULT_PERMISSION_NAME = "ask"
 
 
 class ToolPermission(Enum):
@@ -177,7 +188,7 @@ class MCPPermissionManager:
         # 审批回调（用于通知前端）
         self._on_approval_request: Optional[Callable[[ToolApprovalRequest], None]] = None
         # 配置文件路径
-        self._config_path = config_path or DEFAULT_PERMISSIONS_FILE
+        self._config_path = config_path or get_settings().data_dir / "mcp_permissions.json"
         # 自动加载配置
         self._load_from_file()
         # 从 MCPSettings 同步 trustMode 作为默认权限
@@ -244,6 +255,11 @@ class MCPPermissionManager:
         if server_name in self._permissions:
             if tool_name in self._permissions[server_name]:
                 return self._permissions[server_name][tool_name]
+
+        # 内置工具没有显式配置时走自己的默认值（ASK_FIRST），不跟随 MCP trustMode。
+        # 见 BUILTIN_DEFAULT_PERMISSION_NAME 处的说明。
+        if server_name == BUILTIN_SERVER:
+            return ToolPermission(BUILTIN_DEFAULT_PERMISSION_NAME)
 
         return self._default_permission
 

@@ -14,6 +14,7 @@ export interface SourceHealth {
   is_available: boolean
   circuit_state: 'closed' | 'open' | 'half_open'
   consecutive_failures: number
+  retry_after_seconds?: number
   request_count: number
   error_count: number
   error_rate: number
@@ -27,6 +28,8 @@ export interface Subscription {
   name: string
   description: string
   keywords: string[]
+  exclude: string[]
+  pdfOnly: boolean
   sources: string[]
   arxivCategories: string[]
   crawlFrequency: string
@@ -45,6 +48,8 @@ export interface CrawlResult {
   papers_fetched: number
   papers_stored: number
   papers_duplicated: number
+  paper_ids: string[]
+  papers_filtered: number
   sources_used: string[]
   errors: string[]
   duration_seconds: number
@@ -56,56 +61,47 @@ export async function getSubscriptions(): Promise<{ subscriptions: Subscription[
   return response.data
 }
 
-// 获取单个订阅
-export async function getSubscription(id: string): Promise<{ subscription: Subscription }> {
-  const response = await api.get(`/subscriptions/${id}`)
-  return response.data
-}
-
 // 创建订阅
-export async function createSubscription(data: {
+export interface SubscriptionInput {
   name: string
   description?: string
   keywords?: string[]
+  exclude?: string[]
+  pdfOnly?: boolean
   sources?: string[]
   arxivCategories?: string[]
   crawlFrequency?: string
   maxResultsPerSource?: number
   enabled?: boolean
-}): Promise<{ subscription: Subscription }> {
-  const response = await api.post('/subscriptions', data)
+}
+
+const mutationOptions = { timeout: 30000, _noRetry: true }
+
+export async function createSubscription(data: SubscriptionInput): Promise<{ subscription: Subscription }> {
+  const response = await api.post('/subscriptions', data, mutationOptions)
   return response.data
 }
 
 // 更新订阅
-export async function updateSubscription(id: string, data: {
-  name?: string
-  description?: string
-  keywords?: string[]
-  sources?: string[]
-  arxivCategories?: string[]
-  crawlFrequency?: string
-  maxResultsPerSource?: number
-  enabled?: boolean
-}): Promise<{ subscription: Subscription }> {
-  const response = await api.put(`/subscriptions/${id}`, data)
+export async function updateSubscription(id: string, data: Partial<SubscriptionInput>): Promise<{ subscription: Subscription }> {
+  const response = await api.put(`/subscriptions/${id}`, data, mutationOptions)
   return response.data
 }
 
 // 删除订阅
 export async function deleteSubscription(id: string): Promise<{ success: boolean }> {
-  const response = await api.delete(`/subscriptions/${id}`)
+  const response = await api.delete(`/subscriptions/${id}`, mutationOptions)
   return response.data
 }
 
 // 立即爬取订阅
 export async function crawlSubscription(id: string): Promise<{ success: boolean; result: CrawlResult }> {
-  const response = await api.post(`/subscriptions/${id}/crawl`)
+  const response = await api.post(`/subscriptions/${id}/crawl`, {}, { ...mutationOptions, timeout: 600000 })
   return response.data
 }
 
 // 获取可用数据源列表
-export async function getSources(): Promise<{ sources: SourceInfo[]; defaultSources: string[] }> {
+export async function getSources(): Promise<{ sources: SourceInfo[]; defaultSources: string[]; autoTriage?: boolean }> {
   const response = await api.get('/sources')
   return response.data
 }

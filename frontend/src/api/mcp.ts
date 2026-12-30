@@ -83,14 +83,6 @@ export async function listServers(): Promise<{
 }
 
 /**
- * Get a specific server's status
- */
-export async function getServer(name: string): Promise<MCPServer> {
-  const response = await api.get(`/mcp/servers/${name}`)
-  return response.data
-}
-
-/**
  * Add a new MCP server
  */
 export async function addServer(config: AddServerRequest): Promise<{
@@ -171,26 +163,6 @@ export async function listTools(): Promise<{
 }
 
 /**
- * Get tools schema in Claude API format
- */
-export async function getToolsSchema(): Promise<{
-  tools: unknown[]
-}> {
-  const response = await api.get('/mcp/tools/schema')
-  return response.data
-}
-
-/**
- * List tools for a specific server
- */
-export async function listServerTools(serverName: string): Promise<{
-  tools: MCPTool[]
-}> {
-  const response = await api.get(`/mcp/servers/${serverName}/tools`)
-  return response.data
-}
-
-/**
  * Call an MCP tool
  */
 export async function callTool(toolName: string, args: Record<string, unknown> = {}): Promise<unknown> {
@@ -266,91 +238,6 @@ export async function clearServerLogs(serverName: string): Promise<{
   return response.data
 }
 
-// ==================== Resources ====================
-
-export interface MCPResource {
-  uri: string
-  name: string
-  description: string
-  mime_type: string
-}
-
-/**
- * List server resources
- */
-export async function listServerResources(serverName: string): Promise<{
-  resources: MCPResource[]
-  count: number
-}> {
-  const response = await api.get(`/mcp/servers/${serverName}/resources`)
-  return response.data
-}
-
-/**
- * Read a server resource
- */
-export async function readServerResource(serverName: string, uri: string): Promise<{
-  content: unknown
-}> {
-  const response = await api.post(`/mcp/servers/${serverName}/resources/read`, { uri })
-  return response.data
-}
-
-// ==================== Health ====================
-
-export interface MCPHealthStatus {
-  status: 'running' | 'stopped' | 'disconnected' | 'timeout' | 'error'
-  healthy: boolean
-  error?: string
-}
-
-/**
- * Check server health
- */
-export async function checkServerHealth(serverName: string): Promise<MCPHealthStatus> {
-  const response = await api.get(`/mcp/servers/${serverName}/health`)
-  return response.data
-}
-
-// ==================== Tool Disabling ====================
-
-/**
- * Get disabled tools for a server
- */
-export async function getDisabledTools(serverName: string): Promise<{
-  server: string
-  disabled_tools: string[]
-}> {
-  const response = await api.get(`/mcp/servers/${serverName}/disabled-tools`)
-  return response.data
-}
-
-/**
- * Disable a tool
- */
-export async function disableTool(serverName: string, toolName: string): Promise<{
-  success: boolean
-  server: string
-  tool: string
-  status: string
-}> {
-  const response = await api.post(`/mcp/servers/${serverName}/tools/${toolName}/disable`)
-  return response.data
-}
-
-/**
- * Enable a tool
- */
-export async function enableTool(serverName: string, toolName: string): Promise<{
-  success: boolean
-  server: string
-  tool: string
-  status: string
-}> {
-  const response = await api.post(`/mcp/servers/${serverName}/tools/${toolName}/enable`)
-  return response.data
-}
-
 // ==================== Registry ====================
 
 export interface RegistryEntry {
@@ -404,14 +291,6 @@ export async function listRegistryCategories(): Promise<{
   count: number
 }> {
   const response = await api.get('/mcp/registry/categories')
-  return response.data
-}
-
-/**
- * Get a registry entry
- */
-export async function getRegistryEntry(entryId: string): Promise<RegistryEntry> {
-  const response = await api.get(`/mcp/registry/${entryId}`)
   return response.data
 }
 
@@ -578,21 +457,6 @@ export async function listTelemetrySpans(options: {
 }
 
 /**
- * Get tool telemetry
- */
-export async function getToolTelemetry(
-  serverName: string,
-  toolName: string,
-  since?: number
-): Promise<ToolStats> {
-  const params = new URLSearchParams()
-  if (since) params.set('since', since.toString())
-
-  const response = await api.get(`/mcp/telemetry/tool/${serverName}/${toolName}?${params.toString()}`)
-  return response.data
-}
-
-/**
  * Clear telemetry data
  */
 export async function clearTelemetry(): Promise<{
@@ -621,18 +485,6 @@ export async function getPermissionsConfig(): Promise<PermissionsConfig> {
 }
 
 /**
- * Get tool permission
- */
-export async function getToolPermission(serverName: string, toolName: string): Promise<{
-  server: string
-  tool: string
-  permission: ToolPermission
-}> {
-  const response = await api.get(`/mcp/permissions/${serverName}/${toolName}`)
-  return response.data
-}
-
-/**
  * Set tool permission
  */
 export async function setToolPermission(
@@ -646,19 +498,6 @@ export async function setToolPermission(
   permission: ToolPermission
 }> {
   const response = await api.put(`/mcp/permissions/${serverName}/${toolName}`, { permission })
-  return response.data
-}
-
-/**
- * Remove tool permission (reset to default)
- */
-export async function removeToolPermission(serverName: string, toolName: string): Promise<{
-  success: boolean
-  server: string
-  tool: string
-  status: string
-}> {
-  const response = await api.delete(`/mcp/permissions/${serverName}/${toolName}`)
   return response.data
 }
 
@@ -769,17 +608,6 @@ export async function listTasks(options: {
 }
 
 /**
- * List active tasks
- */
-export async function listActiveTasks(): Promise<{
-  tasks: MCPTask[]
-  count: number
-}> {
-  const response = await api.get('/mcp/tasks/active')
-  return response.data
-}
-
-/**
  * Cancel a task
  */
 export async function cancelTask(taskId: string, reason?: string): Promise<{
@@ -807,28 +635,8 @@ export async function cancelAllTasks(reason?: string): Promise<{
 // ==================== Settings ====================
 
 export interface MCPSettings {
-  // Connection settings
-  defaultTimeout: number
-  maxRetries: number
-  retryDelay: number
-
-  // Trust settings
   trustMode: 'always' | 'prompt' | 'never'
-  trustedServers: string[]
-
-  // Logging settings
-  logLevel: 'debug' | 'info' | 'warn' | 'error'
-  maxLogEntries: number
-  persistLogs: boolean
-
-  // Performance settings
-  maxConcurrentCalls: number
-  cacheToolResults: boolean
-  cacheTTL: number
-
-  // Auto-start settings
   autoStartEnabled: boolean
-  autoStartServers: string[]
 }
 
 export type MCPSettingsUpdate = Partial<MCPSettings>

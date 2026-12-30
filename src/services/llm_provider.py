@@ -4,23 +4,19 @@
 - text: 文本生成（sync/stream）
 - tools: 工具调用
 - vision: 图像分析
-- 预算控制: context_budget_tokens, max_images, image_max_px
+- 预算控制: 上下文长度、工具轮次和时长
 - 审计: 记录所有调用，3天保留
 - 降级: provider 不支持某功能时可控降级
 """
 
 import asyncio
-import json
 import logging
-import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from pathlib import Path
-from typing import Any, AsyncIterator, Optional, Literal
+from typing import AsyncIterator, Optional, Literal
 
-from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
@@ -52,12 +48,6 @@ class BudgetConfig:
     context_budget_tokens: int = 128000  # 默认 128K
     max_output_tokens: int = 8192
 
-    # Vision 预算
-    max_images: int = 10
-    image_max_width: int = 1024
-    image_max_height: int = 1024
-    image_max_bytes: int = 5 * 1024 * 1024  # 5MB per image
-
     # 工具调用预算
     max_tool_rounds: int = 5
     max_total_tool_time: float = 60.0  # 秒
@@ -69,7 +59,6 @@ class BudgetConfig:
         return cls(
             context_budget_tokens=32000,
             max_output_tokens=2048,
-            max_images=3,
             max_tool_rounds=2,
         )
 
@@ -84,19 +73,9 @@ class BudgetConfig:
         return cls(
             context_budget_tokens=200000,
             max_output_tokens=16384,
-            max_images=20,
             max_tool_rounds=10,
             max_total_tool_time=120.0,
         )
-
-
-class BudgetExceededError(Exception):
-    """预算超限错误"""
-    def __init__(self, budget_type: str, limit: int, actual: int):
-        self.budget_type = budget_type
-        self.limit = limit
-        self.actual = actual
-        super().__init__(f"{budget_type} 预算超限: {actual} > {limit}")
 
 
 @dataclass
@@ -104,7 +83,6 @@ class BudgetUsage:
     """预算使用情况"""
     input_tokens: int = 0
     output_tokens: int = 0
-    images: int = 0
     tool_rounds: int = 0
     tool_time: float = 0.0
 
@@ -115,7 +93,7 @@ class BudgetUsage:
 class BudgetManager:
     """预算管理器
 
-    跟踪和强制执行 token/image/tool 预算限制。
+    记录 token 消耗，检查上下文和工具调用预算。
     """
 
     def __init__(self, config: Optional[BudgetConfig] = None):
@@ -140,31 +118,6 @@ class BudgetManager:
                 f"Context tokens ({total}) 超过预算 ({self.config.context_budget_tokens})"
             )
             return False
-        return True
-
-    def check_image_budget(self, image_count: int = 1, image_bytes: int = 0) -> bool:
-        """检查图片预算
-
-        Args:
-            image_count: 图片数量
-            image_bytes: 单张图片字节数
-
-        Returns:
-            True 如果在预算内
-        """
-        total_images = self.usage.images + image_count
-        if total_images > self.config.max_images:
-            self._warnings.append(
-                f"图片数量 ({total_images}) 超过预算 ({self.config.max_images})"
-            )
-            return False
-
-        if image_bytes > self.config.image_max_bytes:
-            self._warnings.append(
-                f"图片大小 ({image_bytes // 1024}KB) 超过限制 ({self.config.image_max_bytes // 1024}KB)"
-            )
-            return False
-
         return True
 
     def check_tool_budget(self, round_num: int, elapsed_time: float = 0.0) -> bool:
@@ -199,10 +152,6 @@ class BudgetManager:
         """记录输出 token"""
         self.usage.output_tokens += tokens
 
-    def record_images(self, count: int) -> None:
-        """记录图片使用"""
-        self.usage.images += count
-
     def record_tool_round(self, duration: float = 0.0) -> None:
         """记录工具调用轮次"""
         self.usage.tool_rounds += 1
@@ -215,10 +164,6 @@ class BudgetManager:
     def get_remaining_output(self) -> int:
         """获取剩余 output token 预算"""
         return max(0, self.config.max_output_tokens - self.usage.output_tokens)
-
-    def get_remaining_images(self) -> int:
-        """获取剩余图片预算"""
-        return max(0, self.config.max_images - self.usage.images)
 
     def get_remaining_tool_rounds(self) -> int:
         """获取剩余工具调用轮次"""
@@ -234,20 +179,17 @@ class BudgetManager:
             "config": {
                 "context_budget_tokens": self.config.context_budget_tokens,
                 "max_output_tokens": self.config.max_output_tokens,
-                "max_images": self.config.max_images,
                 "max_tool_rounds": self.config.max_tool_rounds,
             },
             "usage": {
                 "input_tokens": self.usage.input_tokens,
                 "output_tokens": self.usage.output_tokens,
-                "images": self.usage.images,
                 "tool_rounds": self.usage.tool_rounds,
                 "tool_time": self.usage.tool_time,
             },
             "remaining": {
                 "context_tokens": self.get_remaining_context(),
                 "output_tokens": self.get_remaining_output(),
-                "images": self.get_remaining_images(),
                 "tool_rounds": self.get_remaining_tool_rounds(),
             },
             "warnings": self._warnings,
@@ -267,7 +209,6 @@ def estimate_tokens(text: str) -> int:
     if total_chars == 0:
         return 0
 
-    chinese_ratio = chinese_chars / total_chars
     # 混合估算
     tokens_from_chinese = chinese_chars / 1.5
     tokens_from_other = (total_chars - chinese_chars) / 4
@@ -562,8 +503,6 @@ class AnthropicProvider(LLMProvider):
         if system_prompt:
             kwargs["system"] = system_prompt
 
-        loop = asyncio.get_event_loop()
-
         def _stream_sync():
             with client.messages.stream(**kwargs) as stream:
                 for text in stream.text_stream:
@@ -696,21 +635,6 @@ class ProviderManager:
             raise ValueError(f"Unknown provider: {name}")
         return self._providers[name]
 
-    def get_for_capability(self, capability: ProviderCapability) -> Optional[LLMProvider]:
-        """获取支持指定能力的 Provider"""
-        # 优先使用默认 provider
-        if self._default_provider:
-            provider = self._providers.get(self._default_provider)
-            if provider and provider.supports(capability):
-                return provider
-
-        # 查找其他支持的 provider
-        for provider in self._providers.values():
-            if provider.supports(capability):
-                return provider
-
-        return None
-
     @property
     def default(self) -> Optional[LLMProvider]:
         """获取默认 Provider"""
@@ -751,7 +675,6 @@ __all__ = [
     "BudgetConfig",
     "BudgetUsage",
     "BudgetManager",
-    "BudgetExceededError",
     "estimate_tokens",
     "CallContext",
     "ContentType",

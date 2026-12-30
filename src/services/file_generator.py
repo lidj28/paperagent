@@ -9,13 +9,9 @@
 4. 文件下载与清理
 """
 import logging
-import mimetypes
-import shutil
 import sqlite3
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
-from uuid import uuid4
 
 from src.config import get_settings
 
@@ -35,137 +31,6 @@ class FileGeneratorService:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         return conn
-
-    def _get_storage_path(self, session_id: str, filename: str) -> Path:
-        """获取文件存储路径（按会话分目录）"""
-        session_dir = self.storage_dir / session_id
-        session_dir.mkdir(parents=True, exist_ok=True)
-        return session_dir / filename
-
-    def _ensure_unique_filename(self, session_id: str, filename: str) -> str:
-        """确保文件名唯一"""
-        base_path = self._get_storage_path(session_id, filename)
-        if not base_path.exists():
-            return filename
-
-        stem = base_path.stem
-        suffix = base_path.suffix
-        counter = 1
-        while True:
-            new_name = f"{stem}_{counter}{suffix}"
-            if not self._get_storage_path(session_id, new_name).exists():
-                return new_name
-            counter += 1
-
-    # ===================== 文件创建 =====================
-
-    def register_file(
-        self,
-        session_id: str,
-        message_id: str,
-        filename: str,
-        content: bytes,
-        *,
-        mime_type: Optional[str] = None,
-        generator: str = "ai_generate",
-        metadata: Optional[str] = None,
-    ) -> dict:
-        """注册新生成的文件
-
-        Args:
-            session_id: 会话ID
-            message_id: 消息ID
-            filename: 文件名
-            content: 文件内容（字节）
-            mime_type: MIME 类型（自动推断）
-            generator: 生成来源 (code_exec, export, ai_generate)
-            metadata: JSON 元数据
-
-        Returns:
-            文件记录
-        """
-        # 确保文件名唯一
-        unique_filename = self._ensure_unique_filename(session_id, filename)
-        file_path = self._get_storage_path(session_id, unique_filename)
-
-        # 推断 MIME 类型
-        if not mime_type:
-            guessed_type, _ = mimetypes.guess_type(unique_filename)
-            mime_type = guessed_type or "application/octet-stream"
-
-        # 写入文件
-        file_path.write_bytes(content)
-        file_size = len(content)
-
-        # 写入数据库
-        file_id = str(uuid4())
-        now = datetime.utcnow().isoformat()
-
-        with self._connect() as conn:
-            conn.execute(
-                """INSERT INTO generated_files
-                   (id, session_id, message_id, filename, mime_type, file_path, file_size, generator, metadata, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (file_id, session_id, message_id, unique_filename, mime_type, str(file_path), file_size, generator, metadata, now),
-            )
-            conn.commit()
-
-        logger.info("Registered file %s (%s, %d bytes) for session %s", unique_filename, mime_type, file_size, session_id)
-        return self.get_file(file_id)  # type: ignore[return-value]
-
-    def register_file_from_path(
-        self,
-        session_id: str,
-        message_id: str,
-        source_path: Path,
-        *,
-        new_filename: Optional[str] = None,
-        generator: str = "code_exec",
-        metadata: Optional[str] = None,
-    ) -> dict:
-        """从现有文件注册（用于代码执行产出）
-
-        Args:
-            session_id: 会话ID
-            message_id: 消息ID
-            source_path: 源文件路径
-            new_filename: 新文件名（默认使用源文件名）
-            generator: 生成来源
-            metadata: JSON 元数据
-
-        Returns:
-            文件记录
-        """
-        if not source_path.exists():
-            raise FileNotFoundError(f"Source file not found: {source_path}")
-
-        filename = new_filename or source_path.name
-        unique_filename = self._ensure_unique_filename(session_id, filename)
-        dest_path = self._get_storage_path(session_id, unique_filename)
-
-        # 复制文件
-        shutil.copy2(source_path, dest_path)
-
-        # 获取文件信息
-        file_size = dest_path.stat().st_size
-        guessed_type, _ = mimetypes.guess_type(unique_filename)
-        mime_type = guessed_type or "application/octet-stream"
-
-        # 写入数据库
-        file_id = str(uuid4())
-        now = datetime.utcnow().isoformat()
-
-        with self._connect() as conn:
-            conn.execute(
-                """INSERT INTO generated_files
-                   (id, session_id, message_id, filename, mime_type, file_path, file_size, generator, metadata, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (file_id, session_id, message_id, unique_filename, mime_type, str(dest_path), file_size, generator, metadata, now),
-            )
-            conn.commit()
-
-        logger.info("Registered file from path %s -> %s", source_path, dest_path)
-        return self.get_file(file_id)  # type: ignore[return-value]
 
     # ===================== 查询 =====================
 

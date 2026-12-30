@@ -134,8 +134,8 @@ const resolvedRecent = computed(() => {
 })
 
 // ── Actions ──────────────────────────────────────────────────────────────────
-function selectModel(providerId: string, modelId: string) {
-  store.setActiveModel(providerId, modelId)
+async function selectModel(providerId: string, modelId: string) {
+  if (!await store.setActiveModel(providerId, modelId)) return
   addRecent(providerId, modelId)
   emit('change', providerId, modelId)
   isOpen.value = false

@@ -3,6 +3,9 @@
 提供PDF问答功能的REST API接口。
 """
 
+import asyncio
+import sqlite3
+from collections import defaultdict
 from datetime import datetime
 from threading import Lock
 from typing import Optional
@@ -15,9 +18,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 import json
 
-from src.services.pdf_chat import get_pdf_chat_service
+from src.services.pdf_chat import PDFChatService, get_pdf_chat_service
 from src.services.database import get_database
-from src.models.pdf_chat import ChatRequest
+from src.models.pdf_chat import ChatRequest, QuickAskRequest, QuickAskAttachRequest
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +51,11 @@ class SessionInfo(BaseModel):
     message_count: int = 0
     last_message_at: Optional[str] = None
     created_at: str
+    # 文档库分级分类
+    folder_id: Optional[str] = None
+    tags: list[str] = []
+    pinned: bool = False
+    archived: bool = False
 
 
 class SessionListResponse(BaseModel):
@@ -79,6 +87,9 @@ class Message(BaseModel):
     timestamp: str
     blocks: list[dict] = []
     selections: list[dict] | None = None
+    versions: list[dict] = []
+    activeVersion: int = 0
+    kbCitations: list[dict] = []
 
 
 class MessageListResponse(BaseModel):
@@ -191,6 +202,10 @@ async def list_sessions(
                 message_count=s.message_count,
                 last_message_at=s.last_message_at.isoformat() if s.last_message_at else None,
                 created_at=s.created_at.isoformat() if isinstance(s.created_at, datetime) else s.created_at,
+                folder_id=s.folder_id,
+                tags=s.tags,
+                pinned=s.pinned,
+                archived=s.archived,
             )
             for s in sessions
         ],
@@ -198,36 +213,27 @@ async def list_sessions(
     )
 
 
+async def _require_metadata(service: PDFChatService, session_id: str) -> dict:
+    """阅读和线程操作只查小字段。全文与 Markdown 由对应接口显式读取。"""
+    session = await asyncio.to_thread(service.db.get_pdf_chat_metadata, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return session
+
+
+async def _require_pdf(service: PDFChatService, session_id: str) -> dict:
+    session = await _require_metadata(service, session_id)
+    if not session.get("pdf_path") or not Path(session["pdf_path"]).is_file():
+        raise HTTPException(status_code=404, detail="PDF文件不存在")
+    return session
+
+
 @router.get("/sessions/{session_id}")
 async def get_session(session_id: str):
     """获取会话详情"""
     service = get_pdf_chat_service()
-    session = service.get_session(session_id)
-
-    if not session:
-        raise HTTPException(status_code=404, detail="会话不存在")
-
-    # 获取 paper_id（从 DB 读取，PDFChatSession model 可能没有此字段）
-    db = get_database()
-    session_data = db.get_pdf_chat_session(session_id)
-    paper_id = (session_data or {}).get("paper_id")
-
-    return {
-        "success": True,
-        "session": SessionDetail(
-            id=session.id,
-            title=session.title,
-            filename=session.filename,
-            pdf_path=session.pdf_path,
-            page_count=session.page_count,
-            text_length=session.text_length,
-            indexed_chunks=session.indexed_chunks,
-            created_at=session.created_at.isoformat() if isinstance(session.created_at, datetime) else session.created_at,
-            updated_at=session.updated_at.isoformat() if session.updated_at else None,
-            last_message_at=session.last_message_at.isoformat() if session.last_message_at else None,
-            paper_id=paper_id,
-        ),
-    }
+    session = await _require_metadata(service, session_id)
+    return {"success": True, "session": SessionDetail(**session)}
 
 
 @router.get("/sessions/{session_id}/text")
@@ -242,7 +248,7 @@ async def get_session_text(session_id: str, max_length: int = 50000):
         {"success": True, "text": "...", "truncated": bool}
     """
     service = get_pdf_chat_service()
-    session = service.get_session(session_id)
+    session = await asyncio.to_thread(service.get_session, session_id)
 
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
@@ -263,10 +269,9 @@ async def delete_session(session_id: str):
     """删除会话"""
     service = get_pdf_chat_service()
 
-    if not service.get_session(session_id):
-        raise HTTPException(status_code=404, detail="会话不存在")
+    await _require_metadata(service, session_id)
 
-    success = service.delete_session(session_id)
+    success = await asyncio.to_thread(service.delete_session, session_id)
 
     return DeleteResponse(
         success=success,
@@ -283,10 +288,7 @@ async def rename_session(session_id: str, request: RenameRequest):
     """重命名会话"""
     service = get_pdf_chat_service()
 
-    session = service.get_session(session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="会话不存在")
-
+    await _require_metadata(service, session_id)
     success = service.rename_session(session_id, request.title)
 
     return DeleteResponse(
@@ -366,8 +368,23 @@ async def chat(session_id: str, request: ChatRequest):
     """
     service = get_pdf_chat_service()
 
-    if not service.get_session(session_id):
-        raise HTTPException(status_code=404, detail="会话不存在")
+    session = await _require_metadata(service, session_id)
+    if request.thread_id:
+        thread = await asyncio.to_thread(service.get_thread, request.thread_id)
+        if not thread or thread["session_id"] != session_id:
+            raise HTTPException(status_code=404, detail="对话不存在")
+    if request.regenerate and request.regenerate_message_id:
+        target = await asyncio.to_thread(
+            service.db.get_pdf_chat_message, request.regenerate_message_id
+        )
+        if (not target or target["role"] != "assistant" or target["session_id"] != session_id
+                or target["thread_id"] != request.thread_id):
+            raise HTTPException(status_code=404, detail="找不到此对话中的原回答")
+
+    # 空消息只在"带了引用/附件"时才有意义（只引用不提问 = 让模型讲解引用内容）
+    if not request.message.strip() and not request.regenerate:
+        if not (request.selection or request.selections or request.attachments):
+            raise HTTPException(status_code=400, detail="消息不能为空")
 
     async def event_generator():
         try:
@@ -385,15 +402,19 @@ async def chat(session_id: str, request: ChatRequest):
                 mcp_mode=request.mcp_mode,
                 mcp_servers=request.mcp_servers,
                 regenerate=request.regenerate,
+                regenerate_message_id=request.regenerate_message_id,
                 reasoning_effort=request.reasoning_effort,
-                skill_id=request.skill_id,
-                assistant_id=request.assistant_id,
                 context_count=request.context_count,
                 enable_pdf_context=request.enable_pdf_context,
                 attachments=request.attachments,
                 selections=request.selections,
                 context_range=request.context_range,
                 knowledge_base_ids=request.knowledge_base_ids,
+                web_search_enabled=request.web_search_enabled,
+                assistant_id=request.assistant_id,
+                skills_enabled=request.skills_enabled,
+                skill_names=request.skill_names,
+                session_data=session,
             ):
                 # 格式化为SSE
                 data = json.dumps(chunk, ensure_ascii=False)
@@ -413,6 +434,86 @@ async def chat(session_id: str, request: ChatRequest):
     )
 
 
+@router.post("/sessions/{session_id}/quick-ask")
+async def quick_ask(session_id: str, request: QuickAskRequest):
+    """选区速答。临时问答不保存原文，成功后可在本机保留主题词指纹。
+
+    事件与 /chat 同构：chunk / thinking_* / tool_call / tool_result / notice / done / error
+    """
+    service = get_pdf_chat_service()
+
+    if not request.text.strip():
+        raise HTTPException(status_code=400, detail="选中内容不能为空")
+    if request.action == "ask" and not (request.message or "").strip():
+        raise HTTPException(status_code=400, detail="请输入追问内容")
+    session = await _require_metadata(service, session_id)
+    if request.page and session["page_count"] and request.page > session["page_count"]:
+        raise HTTPException(status_code=400, detail="选区页码超出文档范围")
+
+    async def event_generator():
+        try:
+            async for chunk in service.quick_ask(
+                session_id,
+                action=request.action,
+                text=request.text,
+                page=request.page,
+                context=request.context,
+                session_data=session,
+                message=request.message,
+                history=[turn.model_dump() for turn in (request.history or [])[-4:]],
+                provider_id=request.provider_id,
+                model_id=request.model_id,
+                provider_type=request.provider_type,
+                api_host=request.api_host,
+                api_key=request.api_key,
+                reasoning_effort=request.reasoning_effort,
+                web_search=request.web_search,
+            ):
+                data = json.dumps(chunk, ensure_ascii=False)
+                yield f"data: {data}\n\n"
+                if chunk.get("type") == "done" and request.page and request.action != "translate":
+                    # Inference and the outgoing stream never depend on memory extraction.
+                    try:
+                        from src.services.research_interests import remember_selection
+                        await asyncio.to_thread(
+                            remember_selection, service.db, session_id, request.page,
+                            request.action, request.text, request.message,
+                        )
+                    except Exception:
+                        logger.warning("选区主题提取不可用，本次速答已完成")
+        except Exception as e:
+            error_data = json.dumps({"type": "error", "content": str(e)}, ensure_ascii=False)
+            yield f"data: {error_data}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/sessions/{session_id}/quick-ask/attach")
+async def attach_quick_ask(session_id: str, request: QuickAskAttachRequest):
+    """把伴随窗口的问答转入正式对话（新建对话线程，或追加到指定线程）"""
+    service = get_pdf_chat_service()
+
+    try:
+        result = await asyncio.to_thread(
+            service.attach_quick_ask, session_id, **request.model_dump()
+        )
+    except sqlite3.Error as exc:
+        logger.exception("浮窗对话保存失败")
+        raise HTTPException(status_code=500, detail="保存失败，未转入任何消息，请重试") from exc
+    if not result:
+        raise HTTPException(status_code=404, detail="对话不存在")
+
+    return {"success": True, **result}
+
+
 @router.get("/sessions/{session_id}/messages", response_model=MessageListResponse)
 async def get_messages(
     session_id: str,
@@ -422,10 +523,9 @@ async def get_messages(
     """获取消息历史"""
     service = get_pdf_chat_service()
 
-    if not service.get_session(session_id):
-        raise HTTPException(status_code=404, detail="会话不存在")
+    await _require_metadata(service, session_id)
 
-    messages = service.get_messages(session_id, limit, offset)
+    messages = await asyncio.to_thread(service.get_messages, session_id, limit, offset)
 
     return MessageListResponse(
         success=True,
@@ -439,6 +539,9 @@ async def get_messages(
                 timestamp=m.timestamp.isoformat() if isinstance(m.timestamp, datetime) else m.timestamp,
                 blocks=m.blocks if hasattr(m, 'blocks') else [],
                 selections=m.selections if hasattr(m, 'selections') else None,
+                versions=getattr(m, 'versions', []) or [],
+                activeVersion=getattr(m, 'activeVersion', 0) or 0,
+                kbCitations=getattr(m, 'kbCitations', []) or [],
             )
             for m in messages
         ],
@@ -451,8 +554,7 @@ async def clear_messages(session_id: str):
     """清空会话消息"""
     service = get_pdf_chat_service()
 
-    if not service.get_session(session_id):
-        raise HTTPException(status_code=404, detail="会话不存在")
+    await _require_metadata(service, session_id)
 
     success = service.clear_messages(session_id)
 
@@ -481,15 +583,7 @@ async def get_region_image(
         PNG 图片
     """
     import fitz
-    import os
-
-    service = get_pdf_chat_service()
-    session = service.get_session(session_id)
-
-    if not session:
-        raise HTTPException(status_code=404, detail="会话不存在")
-    if not session.pdf_path or not os.path.exists(session.pdf_path):
-        raise HTTPException(status_code=404, detail="PDF文件不存在")
+    session = await _require_pdf(get_pdf_chat_service(), session_id)
 
     # Parse bbox
     try:
@@ -501,31 +595,42 @@ async def get_region_image(
         raise HTTPException(status_code=400, detail="bbox 格式错误，应为 x0,y0,x1,y1 (归一化 0-1)")
 
     try:
-        doc = fitz.open(session.pdf_path)
-        if page < 1 or page > len(doc):
-            doc.close()
-            raise HTTPException(status_code=400, detail=f"页码超范围 (1-{len(doc)})")
+        def _crop_region() -> tuple[bytes, str]:
+            """同步 fitz 渲染放线程池，避免阻塞事件循环。
 
-        pdf_page = doc[page - 1]
-        pw, ph = pdf_page.rect.width, pdf_page.rect.height
+            Returns: (png_bytes, error)；error 非空表示页码超范围。
+            """
+            doc = fitz.open(session["pdf_path"])
+            try:
+                if page < 1 or page > len(doc):
+                    return b"", f"页码超范围 (1-{len(doc)})"
 
-        # Convert normalized bbox to absolute coordinates
-        clip_rect = fitz.Rect(x0 * pw, y0 * ph, x1 * pw, y1 * ph)
+                pdf_page = doc[page - 1]
+                pw, ph = pdf_page.rect.width, pdf_page.rect.height
 
-        # Add small padding (2% of dimensions)
-        pad_x = pw * 0.01
-        pad_y = ph * 0.01
-        clip_rect = fitz.Rect(
-            max(0, clip_rect.x0 - pad_x),
-            max(0, clip_rect.y0 - pad_y),
-            min(pw, clip_rect.x1 + pad_x),
-            min(ph, clip_rect.y1 + pad_y),
-        )
+                # Convert normalized bbox to absolute coordinates
+                clip_rect = fitz.Rect(x0 * pw, y0 * ph, x1 * pw, y1 * ph)
 
-        mat = fitz.Matrix(dpi / 72.0, dpi / 72.0)
-        pix = pdf_page.get_pixmap(matrix=mat, clip=clip_rect)
-        img_bytes = pix.tobytes("png")
-        doc.close()
+                # Add small padding (2% of dimensions)
+                pad_x = pw * 0.01
+                pad_y = ph * 0.01
+                clip_rect = fitz.Rect(
+                    max(0, clip_rect.x0 - pad_x),
+                    max(0, clip_rect.y0 - pad_y),
+                    min(pw, clip_rect.x1 + pad_x),
+                    min(ph, clip_rect.y1 + pad_y),
+                )
+
+                mat = fitz.Matrix(dpi / 72.0, dpi / 72.0)
+                pix = pdf_page.get_pixmap(matrix=mat, clip=clip_rect)
+                return pix.tobytes("png"), ""
+            finally:
+                doc.close()
+
+        import asyncio
+        img_bytes, err = await asyncio.to_thread(_crop_region)
+        if err:
+            raise HTTPException(status_code=400, detail=err)
 
         from fastapi.responses import Response
         return Response(
@@ -549,22 +654,12 @@ async def get_pdf_file(session_id: str):
     返回PDF文件供前端预览使用。
     """
     from fastapi.responses import FileResponse
-    import os
-
-    service = get_pdf_chat_service()
-    session = service.get_session(session_id)
-
-    if not session:
-        raise HTTPException(status_code=404, detail="会话不存在")
-
-    if not session.pdf_path or not os.path.exists(session.pdf_path):
-        raise HTTPException(status_code=404, detail="PDF文件不存在")
-
     from urllib.parse import quote
 
-    encoded_filename = quote(session.filename)
+    session = await _require_pdf(get_pdf_chat_service(), session_id)
+    encoded_filename = quote(session["filename"])
     return FileResponse(
-        session.pdf_path,
+        session["pdf_path"],
         media_type="application/pdf",
         headers={
             "Content-Disposition": f"inline; filename*=UTF-8''{encoded_filename}",
@@ -579,22 +674,10 @@ async def get_pdf_structure(session_id: str, page: int = None):
 
     返回每个元素的 id、页码、类型、标签、归一化边界框和内容。
     """
-    import os
-
     service = get_pdf_chat_service()
-    session = service.get_session(session_id)
-
-    if not session:
-        raise HTTPException(status_code=404, detail="会话不存在")
-
-    if not session.pdf_path or not os.path.exists(session.pdf_path):
-        raise HTTPException(status_code=404, detail="PDF文件不存在")
-
-    db = get_database()
-
-    # 获取当前使用的解析方法
-    session_data = db.get_pdf_chat_session(session_id)
-    current_method = (session_data or {}).get("current_parse_method", None)
+    session_data = await _require_pdf(service, session_id)
+    db = service.db
+    current_method = session_data.get("current_parse_method")
 
     # FIX: 检查结构化状态，允许 "parsing" 状态下也返回已解析的部分数据
     # 这样刷新页面时能保留中途解析的结果
@@ -604,11 +687,10 @@ async def get_pdf_structure(session_id: str, page: int = None):
     # 尝试从数据库读取缓存的元素（按当前方法过滤）
     # FIX: 即使 status 不是 completed，只要有 current_method 就尝试读取
     elements = []
-    if current_method:
-        elements = db.get_structure_elements(session_id, page=page, parse_method=current_method)
-    elif structure_enabled:
-        # 如果没有记录 current_method 但状态是已解析，尝试读取所有元素
-        elements = db.get_structure_elements(session_id, page=page, parse_method=None)
+    if current_method or structure_enabled:
+        elements = await asyncio.to_thread(
+            db.get_structure_elements, session_id, page=page, parse_method=current_method,
+        )
 
     if not elements and not structure_enabled:
         return {"regions": [], "structure_enabled": False, "current_parse_method": None}
@@ -625,13 +707,10 @@ async def get_pdf_structure(session_id: str, page: int = None):
 async def get_session_markdown(session_id: str):
     """获取 PDF 的 Markdown 转换文本"""
     service = get_pdf_chat_service()
-    session = service.get_session(session_id)
+    session = await asyncio.to_thread(service.db.get_pdf_chat_session, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
-
-    db = get_database()
-    session_data = db.get_pdf_chat_session(session_id)
-    markdown = (session_data or {}).get("markdown_text", "") or session.full_text or ""
+    markdown = session.get("markdown_text") or session.get("full_text") or ""
     return {"success": True, "markdown": markdown}
 
 
@@ -641,11 +720,7 @@ async def get_session_paper_analysis(session_id: str):
 
     如果该 session 通过 import-to-pdf 导入，则返回关联论文的分析结果。
     """
-    db = get_database()
-    session_data = db.get_pdf_chat_session(session_id)
-    if not session_data:
-        raise HTTPException(status_code=404, detail="会话不存在")
-
+    session_data = await _require_metadata(get_pdf_chat_service(), session_id)
     paper_id = session_data.get("paper_id")
     if not paper_id:
         return {"has_analysis": False, "paper_id": None}
@@ -728,8 +803,6 @@ async def get_session_paper_analysis(session_id: str):
 # =============================================================================
 # 重解析任务管理器（防止并发重入）
 # =============================================================================
-import asyncio
-from collections import defaultdict
 
 
 class ReparseTaskManager:
@@ -834,14 +907,9 @@ async def reparse_pdf_structure(session_id: str, request: Request):
     - stream: 是否使用 SSE 流式返回
     - force: 是否强制重新解析（忽略缓存）
     """
-    import os
-
     service = get_pdf_chat_service()
-    session = service.get_session(session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="会话不存在")
-    if not session.pdf_path or not os.path.exists(session.pdf_path):
-        raise HTTPException(status_code=404, detail="PDF文件不存在")
+    metadata = await _require_pdf(service, session_id)
+    session = SessionDetail(**metadata)
 
     # 解析请求体
     body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
@@ -855,7 +923,7 @@ async def reparse_pdf_structure(session_id: str, request: Request):
     if resolved_method not in CANONICAL_METHODS:
         raise HTTPException(status_code=400, detail="不支持的分区方法")
 
-    db = get_database()
+    db = service.db
     total_pages = session.page_count
 
     # 检查缓存完整性
@@ -918,12 +986,13 @@ async def reparse_pdf_structure(session_id: str, request: Request):
                 return {"success": False, "error": "模型解析失败，请改用轻量分区"}
             if result and result.elements:
                 elem_dicts = [e.model_dump() for e in result.elements]
-                db.save_structure_elements(session_id, elem_dicts, parse_method=result.parse_method)
-                db.update_pdf_chat_session(session_id, {
-                    "structure_status": "completed",
-                    "markdown_text": result.markdown_text or "",
-                    "current_parse_method": result.parse_method,
-                })
+                saved = await asyncio.to_thread(
+                    db.save_structure_elements, session_id, elem_dicts, parse_method=result.parse_method,
+                )
+                if not saved or not await service.update_parsed_document(
+                    session_id, result.parse_method, result.markdown_text or "",
+                ):
+                    raise RuntimeError("无法保存重解析结果")
                 return {
                     "success": True,
                     "method": result.parse_method,
@@ -1152,10 +1221,9 @@ async def list_threads(session_id: str):
     """获取会话的所有对话线程"""
     service = get_pdf_chat_service()
 
-    if not service.get_session(session_id):
-        raise HTTPException(status_code=404, detail="会话不存在")
+    await _require_metadata(service, session_id)
 
-    threads = service.get_threads(session_id)
+    threads = await asyncio.to_thread(service.get_threads, session_id)
 
     return ThreadListResponse(
         success=True,
@@ -1178,10 +1246,9 @@ async def create_thread(session_id: str, request: CreateThreadRequest):
     """创建新的对话线程"""
     service = get_pdf_chat_service()
 
-    if not service.get_session(session_id):
-        raise HTTPException(status_code=404, detail="会话不存在")
+    await _require_metadata(service, session_id)
 
-    thread = service.create_thread(session_id, request.title)
+    thread = await asyncio.to_thread(service.create_thread, session_id, request.title)
     if not thread:
         raise HTTPException(status_code=500, detail="创建线程失败")
 
@@ -1279,6 +1346,9 @@ async def get_thread_messages(
                 timestamp=m.timestamp.isoformat() if isinstance(m.timestamp, datetime) else m.timestamp,
                 blocks=m.blocks if hasattr(m, 'blocks') else [],
                 selections=m.selections if hasattr(m, 'selections') else None,
+                versions=getattr(m, 'versions', []) or [],
+                activeVersion=getattr(m, 'activeVersion', 0) or 0,
+                kbCitations=getattr(m, 'kbCitations', []) or [],
             )
             for m in messages
         ],
@@ -1321,6 +1391,20 @@ async def delete_message(message_id: str):
 
 class UpdateBlocksRequest(BaseModel):
     blocks: list = []
+
+
+class SetVersionRequest(BaseModel):
+    index: int
+
+
+@router.post("/messages/{message_id}/version")
+async def set_message_version(message_id: str, request: SetVersionRequest):
+    """切换某条助手回答展示的版本（重新生成产生的多版本）"""
+    service = get_pdf_chat_service()
+    msg = service.set_message_version(message_id, request.index)
+    if not msg:
+        raise HTTPException(status_code=404, detail="消息或版本不存在")
+    return {"success": True, "message": msg}
 
 
 @router.patch("/messages/{message_id}/blocks")
