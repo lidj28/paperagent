@@ -3,6 +3,7 @@
 提供调度器管理、任务 CRUD 和执行日志查询接口。
 对齐前端 SchedulerStatusResponse / SchedulerTask / SchedulerLog 接口。
 """
+import asyncio
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -94,9 +95,13 @@ async def stop_scheduler():
 async def list_tasks():
     """获取所有定时任务"""
     from src.services.scheduler import get_scheduler
-    scheduler = get_scheduler()
-    tasks = scheduler.list_tasks()
-    return {"tasks": [scheduler._format_task_for_frontend(t) for t in tasks]}
+    scheduler = await asyncio.to_thread(get_scheduler)
+
+    def load_tasks():
+        # Formatting an enabled task can also query pending screenings.
+        return [scheduler._format_task_for_frontend(t) for t in scheduler.list_tasks()]
+
+    return {"tasks": await scheduler.db.readers.run(load_tasks)}
 
 
 @router.post("/tasks")

@@ -61,6 +61,8 @@ hiddenimports = (
         "aiosqlite",
     ]
     + collect_submodules("sentence_transformers")
+    # The reranker factory resolves provider classes with importlib at runtime.
+    + collect_submodules("src.services.reranker.strategies", on_error="raise")
 )
 
 datas = (

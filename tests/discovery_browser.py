@@ -273,6 +273,8 @@ def main():
         finally:
             server.should_exit = True
             thread.join(5)
+            # This test app owns its SQLite readers outside the production lifespan.
+            database.get_database().close_readers()
             gc.collect()
 
 

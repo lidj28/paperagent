@@ -11,7 +11,7 @@ from datetime import date
 from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.services.paper_service import get_paper_service
@@ -248,52 +248,48 @@ async def list_papers(
         raise HTTPException(status_code=400, detail="无效的阅读状态")
     if published_from and published_to and published_from > published_to:
         raise HTTPException(status_code=422, detail="起始日期不能晚于结束日期")
-    papers, total = await asyncio.to_thread(
-        service.get_papers,
-        limit=limit, offset=offset, filter_type=filter_type,
-        sort=sort_key, search=search or "", source=source, min_score=min_score,
-        topic=topic, reading_status=reading_status,
-        scope=PaperScope(triage, published_from, published_to, has_pdf, job_id, subscription_id),
-    )
 
-    # 快筛结论一次批量取：卡片上「值不值得深读」那枚 chip 读的是这个，
-    # 逐篇查会把列表接口打成 N+1
-    triage_map = await asyncio.to_thread(
-        service.db.get_paper_triage_batch, [p["id"] for p in papers]
-    ) if papers else {}
+    def load_page() -> JSONResponse:
+        papers, total = service.get_papers(
+            limit=limit, offset=offset, filter_type=filter_type,
+            sort=sort_key, search=search or "", source=source, min_score=min_score,
+            topic=topic, reading_status=reading_status,
+            scope=PaperScope(
+                triage, published_from, published_to, has_pdf, job_id, subscription_id
+            ),
+        )
+        for paper in papers:
+            analysis = paper.pop("analysis", None)
+            paper["dimension_scores"] = dimension_scores(analysis) or None
+            evidence = analysis.get("substance") if isinstance(analysis, dict) else None
+            paper["evidence_short"] = (
+                isinstance(evidence, dict) and evidence.get("sufficient") is False
+            )
+            paper.pop("full_text", None)
 
-    # Extract dimension scores from analysis, then strip heavy fields
-    for p in papers:
-        p["triage"] = triage_map.get(p["id"])
-        analysis = p.get("analysis")
-        p["dimension_scores"] = dimension_scores(analysis) or None
-        evidence = analysis.get("substance") if isinstance(analysis, dict) else None
-        p["evidence_short"] = isinstance(evidence, dict) and evidence.get("sufficient") is False
-        # Strip heavy fields to reduce payload (~80KB → ~5KB per paper)
-        p.pop("analysis", None)
-        p.pop("full_text", None)
+        # Values already come from JSON and SQLite. Encode once, off the event loop.
+        return JSONResponse({
+            "papers": papers,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "filter": filter,
+            "source": source,
+            "sort": sort,
+        })
 
-    return {
-        "papers": papers,
-        "total": total,
-        "offset": offset,
-        "limit": limit,
-        "filter": filter,
-        "source": source,
-        "sort": sort,
-    }
+    return await service.db.readers.run(load_page)
 
 
 @papers_router.get("/paper/{paper_id}")
 async def get_paper(paper_id: str):
     """获取单篇论文"""
     service = get_paper_service()
-    paper = service.get_paper(paper_id)
+    paper, triage = await service.db.readers.run(service.get_paper_detail, paper_id)
     if not paper:
         raise HTTPException(status_code=404, detail="Paper not found")
-    paper.pop("full_text", None)
     paper["dimension_scores"] = dimension_scores(paper.get("analysis")) or None
-    paper["triage"] = service.db.get_paper_triage(paper_id)
+    paper["triage"] = triage
     return paper
 
 
@@ -564,7 +560,7 @@ class UserStateRequest(BaseModel):
 async def api_get_user_state(paper_id: str):
     """获取论文用户状态（阅读状态、评分、收藏等）"""
     db = get_database()
-    state = db.get_paper_user_state(paper_id)
+    state = await db.readers.run(db.get_paper_user_state, paper_id)
     if not state:
         return {
             "paper_id": paper_id,

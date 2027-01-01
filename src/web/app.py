@@ -147,6 +147,15 @@ async def shutdown_scheduler():
         pass
 
 
+@app.on_event("shutdown")
+async def shutdown_library_readers():
+    import asyncio
+
+    from src.services.database import close_database_readers
+
+    await asyncio.to_thread(close_database_readers)
+
+
 # ==================== PDF Chat 路由 ====================
 
 from src.web.pdf_chat_routes import router as pdf_chat_router

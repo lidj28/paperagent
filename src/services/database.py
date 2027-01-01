@@ -3,17 +3,22 @@ import re
 import sqlite3
 import uuid
 import logging
+import threading
+from copy import deepcopy
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+from time import perf_counter_ns
 from typing import Optional
 import json
 
 from src.config import get_settings
 # 核查类型的单一定义源在 analysis.state（纯 dataclass 模块，不反向依赖本文件）
 from src.services.analysis.state import SUBSTANTIVE_KINDS
+from src.services.library_reads import LibraryReads
+from src.services.paper_search import prepare_search_index, selective_match
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +40,9 @@ logger = logging.getLogger(__name__)
 # v16: 研究课题、论文摘录与独立的 PDF 续读页码
 # v17: 自动研究方向开关、忽略列表与选区速答关键词指纹
 # v18: 知识库后端及嵌入服务配置，通用设置
-SCHEMA_VERSION = 20
+# v20: 按入库时间和 ID 稳定分页
+# v21: 引用量分页索引和可选的 FTS5 三元组索引
+SCHEMA_VERSION = 21
 
 # 列表/去重路径的列投影：排除 full_text（单篇可达数百KB，列表读取放大的最大项）。
 # analysis 保留 —— 论文列表接口需要从中提取维度分数。
@@ -100,6 +107,12 @@ class DatabaseService:
         self.settings = get_settings()
         self.db_path = db_path or (self.settings.data_dir / "paperagent.db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.readers = LibraryReads(self.db_path)
+        self._has_search_index = False
+        self._stats_lock = threading.Lock()
+        self._stats_conn: sqlite3.Connection | None = None
+        self._stats_cache: tuple[tuple[int, str], dict] | None = None
+        self._stats_checked_at = 0
 
         self._init_database()
 
@@ -113,10 +126,19 @@ class DatabaseService:
             with conn:
                 yield conn
 
+    def _read(self):
+        """Use the worker's request snapshot, or a short-lived connection for standalone calls."""
+        conn = self.readers.current
+        return nullcontext(conn) if conn is not None else self._connect()
+
     @staticmethod
     def _create_paging_index(cursor: sqlite3.Cursor) -> None:
         # 同一时间采集的论文以 id 升序打破平局，单列时间索引不能满足整个排序。
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_newest ON papers(created_at DESC, id)")
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_papers_citations
+            ON papers(COALESCE(citation_count, 0) DESC, created_at DESC, id)
+        """)
 
     def _init_database(self):
         """初始化数据库表结构
@@ -134,8 +156,10 @@ class DatabaseService:
             cursor.execute("PRAGMA user_version")
             version = cursor.fetchone()[0]
             if version >= SCHEMA_VERSION:
+                if version == SCHEMA_VERSION:
+                    self._has_search_index = prepare_search_index(cursor)
                 return
-            if version in (15, 16, 17, 18, 19):
+            if 15 <= version <= 20:
                 # Apply only the missing migrations. Preserve user data and custom profiles.
                 cursor.execute("BEGIN IMMEDIATE")
                 if version == 15:
@@ -147,6 +171,7 @@ class DatabaseService:
                     self._create_scheduled_screenings(cursor)
                 if cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='papers'").fetchone():
                     self._create_paging_index(cursor)
+                    self._has_search_index = prepare_search_index(cursor)
                 cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 return
 
@@ -1298,6 +1323,7 @@ class DatabaseService:
             self._create_research_tables(cursor)
             self._create_interest_tables(cursor)
 
+            self._has_search_index = prepare_search_index(cursor)
             # 打上 schema 版本标记，下次启动跳过上面全部 DDL/迁移
             cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
@@ -1416,6 +1442,8 @@ class DatabaseService:
             with self._connect() as conn:
                 cursor = conn.cursor()
 
+                # REPLACE deletes the previous row. Fire its search-index delete trigger too.
+                cursor.execute("PRAGMA recursive_triggers=ON")
                 cursor.execute("""
                     INSERT OR REPLACE INTO papers (
                         id, title, authors, abstract, source, url, pdf_url,
@@ -1465,13 +1493,43 @@ class DatabaseService:
     def store_discoveries(self, rows: list[dict], subscription_id: str | None) -> tuple[int, int, list[str]]:
         """Deduplicate and link in one write transaction, preserving prior analysis and notes."""
         added = []
+        links = []
         now = datetime.now().isoformat()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            pending: list[tuple] = []
+            identities: set[tuple[str, str]] = set()
+            # Each row binds 19 values, including two uses of created_at.
+            batch_limit = min(250, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 19)
+
+            def flush() -> None:
+                if not pending:
+                    return
+                # FTS5 flushes pending index data at statement boundaries inside triggers.
+                # One multi-row INSERT avoids a separate index segment per discovery.
+                placeholders = "(" + ",".join("?" for _ in pending[0]) + ")"
+                conn.execute(
+                    """INSERT INTO papers (id, title, authors, abstract, source, url, pdf_url,
+                           published_date, topics, has_code, code_url, citation_count, created_at,
+                           updated_at, venue, source_id, status, title_normalized, arxiv_key)
+                       VALUES """ + ",".join([placeholders] * len(pending)),
+                    [value for row in pending for value in row],
+                )
+                pending.clear()
+                identities.clear()
+
             for p in rows:
                 pid = p["id"]
                 key = _arxiv_key(pid, p["source_id"], p["pdf_url"], p["url"])
                 title = _normalize_title(p["title"])
+                # Keep the original SQL authoritative for all possible duplicate matches.
+                keys = {("id", pid)}
+                if key:
+                    keys.add(("arxiv", key))
+                if len(title) >= 16:
+                    keys.add(("title", title))
+                if len(pending) >= batch_limit or not identities.isdisjoint(keys):
+                    flush()
                 found = conn.execute("SELECT id FROM papers WHERE id = ?", (pid,)).fetchone()
                 if not found and key:
                     found = conn.execute(
@@ -1492,27 +1550,30 @@ class DatabaseService:
                         (p["pdf_url"], key, pid),
                     )
                 else:
-                    conn.execute(
-                        """INSERT INTO papers (id, title, authors, abstract, source, url, pdf_url,
-                               published_date, topics, has_code, code_url, citation_count, created_at,
-                               updated_at, venue, source_id, status, title_normalized, arxiv_key)
-                           VALUES (:id, :title, :authors, :abstract, :source, :url, :pdf_url,
-                               :published_date, :topics, :has_code, :code_url, :citation_count, :created_at,
-                               :created_at, :venue, :source_id, :status, :normalized, :key)""",
-                        dict(p, normalized=title, key=key, authors=json.dumps(p["authors"], ensure_ascii=False),
-                             topics=json.dumps(p["topics"], ensure_ascii=False)),
-                    )
+                    pending.append((
+                        pid, p["title"], json.dumps(p["authors"], ensure_ascii=False),
+                        p["abstract"], p["source"], p["url"], p["pdf_url"], p["published_date"],
+                        json.dumps(p["topics"], ensure_ascii=False), p["has_code"], p["code_url"],
+                        p["citation_count"], p["created_at"], p["created_at"], p["venue"],
+                        p["source_id"], p["status"], title, key,
+                    ))
+                    identities.update(keys)
                     added.append(pid)
                 if subscription_id:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO subscription_papers(subscription_id,paper_id,crawled_at) VALUES (?,?,?)",
-                        (subscription_id, pid, now),
-                    )
+                    links.append((subscription_id, pid, now))
+            flush()
+            if links:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO subscription_papers"
+                    """(subscription_id,paper_id,crawled_at)
+                       VALUES (?,?,?)""",
+                    links,
+                )
         return len(added), len(rows) - len(added), added
 
     def get_paper(self, paper_id: str) -> Optional[dict]:
         """获取论文"""
-        with self._connect() as conn:
+        with self._read() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
@@ -1539,9 +1600,9 @@ class DatabaseService:
         """
         return self.find_paper_by_normalized_title(title, threshold)
 
-    @staticmethod
     def _paper_filters(
-        filter_type: str, search: str, source: str | None, min_score: float,
+        self, conn: sqlite3.Connection, filter_type: str, search: str,
+        source: str | None, min_score: float,
         topic: str | None, reading_status: str | None, only_unanalyzed: bool = False,
         scope: PaperScope = PaperScope(),
     ) -> tuple[str, list]:
@@ -1558,8 +1619,15 @@ class DatabaseService:
         if only_unanalyzed:
             clauses.append("is_analyzed = 0")
         if search and search.strip():
+            term = search.strip().lower()
+            match = selective_match(conn, term) if self._has_search_index else None
+            if match:
+                clauses.append(
+                    "papers.rowid IN (SELECT rowid FROM paper_search WHERE paper_search MATCH ?)"
+                )
+                params.append(match)
             clauses.append("(instr(lower(title), ?) OR instr(lower(authors), ?) OR instr(lower(abstract), ?))")
-            params.extend([search.strip().lower()] * 3)
+            params.extend([term] * 3)
         if scope.triage == "pending":
             clauses.append("papers.is_analyzed = 0")
             clauses.append("NOT EXISTS (SELECT 1 FROM paper_triage t WHERE t.paper_id = papers.id)")
@@ -1607,11 +1675,12 @@ class DatabaseService:
                    topic: str | None = None, reading_status: str | None = None,
                    include_status: bool = False, scope: PaperScope = PaperScope()) -> list[dict]:
         """获取论文列表，卡片视图通过状态表主键取阅读状态。"""
-        with self._connect() as conn:
+        with self._read() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             where_sql, params = self._paper_filters(
-                filter_type, search, source, min_score, topic, reading_status, only_unanalyzed, scope,
+                conn, filter_type, search, source, min_score, topic, reading_status,
+                only_unanalyzed, scope,
             )
             join = _PAPER_STATE_JOIN if include_status or reading_status else ""
             if include_status:
@@ -1715,72 +1784,93 @@ class DatabaseService:
         topic: str | None = None, reading_status: str | None = None,
         scope: PaperScope = PaperScope(),
     ) -> int:
-        where_sql, params = self._paper_filters(
-            filter_type, search, source, min_score, topic, reading_status, scope=scope,
-        )
         join = _PAPER_STATE_JOIN if reading_status else ""
-        with self._connect() as conn:
+        with self._read() as conn:
+            where_sql, params = self._paper_filters(
+                conn, filter_type, search, source, min_score, topic, reading_status, scope=scope,
+            )
             return conn.execute(
                 f"SELECT COUNT(*) FROM papers {join} {where_sql}", params,
             ).fetchone()[0]
 
     def get_stats(self) -> dict:
-        """获取统计数据"""
-        with self._connect() as conn:
-            cursor = conn.cursor()
-
-            # 总数
-            cursor.execute("SELECT COUNT(*) FROM papers")
-            total = cursor.fetchone()[0]
-
-            # 今日新增
+        """Share an aggregate only while its SQLite snapshot and local date are current."""
+        # data_version 只能在同一连接上比较。这个连接只读，所以包括其他进程
+        # 在内的所有提交都能触发失效。锁还避免并发刷新重复扫描全表。
+        requested_at = perf_counter_ns()
+        with self._stats_lock:
             today = datetime.now().date().isoformat()
-            cursor.execute("SELECT COUNT(*) FROM papers WHERE created_at LIKE ?", (f"{today}%",))
-            today_count = cursor.fetchone()[0]
+            # Only share a validation that started *after* this request arrived.
+            # Calls arriving during a scan must still see any intervening commit.
+            if (self._stats_cache is not None and self._stats_checked_at > requested_at
+                    and self._stats_cache[0][1] == today):
+                return deepcopy(self._stats_cache[1])
+            if self._stats_conn is None:
+                self._stats_conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+                self._stats_conn.execute("PRAGMA query_only=ON")
+            checked_at = perf_counter_ns()
+            with self._stats_conn as conn:
+                conn.execute("BEGIN")
+                revision = conn.execute("PRAGMA data_version").fetchone()[0]
+                key = (revision, today)
+                if self._stats_cache is None or self._stats_cache[0] != key:
+                    self._stats_cache = (key, self._compute_stats(conn, today))
+            self._stats_checked_at = checked_at
+            return deepcopy(self._stats_cache[1])
 
-            # 已分析
-            cursor.execute("SELECT COUNT(*) FROM papers WHERE is_analyzed = 1")
-            analyzed = cursor.fetchone()[0]
+    def close_readers(self) -> None:
+        self.readers.close()
+        with self._stats_lock:
+            if self._stats_conn is not None:
+                self._stats_conn.close()
+                self._stats_conn = None
+                self._stats_cache = None
 
-            # 平均评分
-            cursor.execute("SELECT AVG(score) FROM papers WHERE score > 0")
-            avg_score = cursor.fetchone()[0] or 0.0
+    @staticmethod
+    def _compute_stats(conn: sqlite3.Connection, today: str) -> dict:
+        cursor = conn.cursor()
+        total, today_count, analyzed, avg_score = cursor.execute("""
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE created_at LIKE ?),
+                   COUNT(*) FILTER (WHERE is_analyzed = 1), AVG(score) FILTER (WHERE score > 0)
+            FROM papers
+        """, (f"{today}%",)).fetchone()
+        avg_score = avg_score or 0.0
 
-            # 热门主题
-            cursor.execute("""
-                SELECT topics FROM papers WHERE topics IS NOT NULL AND topics != '[]'
-            """)
-            topic_count = {}
-            for row in cursor.fetchall():
-                topics = json.loads(row[0])
-                for topic in topics:
-                    topic_count[topic] = topic_count.get(topic, 0) + 1
+        # 相同主题组合只解码一次，保留重复主题的计数和同分时首次出现的顺序。
+        topic_count = {}
+        for encoded, occurrences in cursor.execute("""
+            SELECT topics, COUNT(*) FROM papers
+            WHERE topics IS NOT NULL AND topics != '[]'
+            GROUP BY topics ORDER BY MIN(rowid)
+        """):
+            for topic in json.loads(encoded):
+                topic_count[topic] = topic_count.get(topic, 0) + occurrences
 
-            trending_topics = sorted(topic_count.items(), key=lambda x: x[1], reverse=True)[:5]
-            sources = dict(cursor.execute("SELECT source, COUNT(*) FROM papers GROUP BY source"))
-            pending, worth, later = cursor.execute("""
-                SELECT COUNT(*) FILTER (WHERE t.paper_id IS NULL AND p.is_analyzed = 0),
-                       COUNT(*) FILTER (WHERE t.worth_reading = 1 AND p.is_analyzed = 0),
-                       COUNT(*) FILTER (WHERE s.reading_status = 'read-later' AND s.is_favorited = 0)
-                FROM papers p LEFT JOIN paper_triage t ON t.paper_id = p.id
-                LEFT JOIN paper_user_state s ON s.paper_id = p.id
-            """).fetchone()
+        trending_topics = sorted(topic_count.items(), key=lambda x: x[1], reverse=True)[:5]
+        sources = dict(cursor.execute("SELECT source, COUNT(*) FROM papers GROUP BY source"))
+        pending, worth, later = cursor.execute("""
+            SELECT COUNT(*) FILTER (WHERE t.paper_id IS NULL AND p.is_analyzed = 0),
+                   COUNT(*) FILTER (WHERE t.worth_reading = 1 AND p.is_analyzed = 0),
+                   COUNT(*) FILTER (WHERE s.reading_status = 'read-later' AND s.is_favorited = 0)
+            FROM papers p LEFT JOIN paper_triage t ON t.paper_id = p.id
+            LEFT JOIN paper_user_state s ON s.paper_id = p.id
+        """).fetchone()
 
-            return {
-                "sources": sources,
-                "triage_pending": pending,
-                "worth_pending": worth,
-                "read_later": later,
-                "total_papers": total,
-                "today_papers": today_count,
-                "analyzed_papers": analyzed,
-                "unanalyzed_papers": total - analyzed,
-                "avg_score": round(avg_score, 2),
-                "trending_topics": [
-                    {"name": name, "count": count}
-                    for name, count in trending_topics
-                ],
-            }
+        return {
+            "sources": sources,
+            "triage_pending": pending,
+            "worth_pending": worth,
+            "read_later": later,
+            "total_papers": total,
+            "today_papers": today_count,
+            "analyzed_papers": analyzed,
+            "unanalyzed_papers": total - analyzed,
+            "avg_score": round(avg_score, 2),
+            "trending_topics": [
+                {"name": name, "count": count}
+                for name, count in trending_topics
+            ],
+        }
 
     def _row_to_dict(self, row: sqlite3.Row) -> dict:
         """将数据库行转换为字典"""
@@ -3034,7 +3124,7 @@ class DatabaseService:
 
     def get_paper_user_state(self, paper_id: str) -> Optional[dict]:
         """获取论文用户状态"""
-        with self._connect() as conn:
+        with self._read() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM paper_user_state WHERE paper_id = ?", (paper_id,))
@@ -4879,7 +4969,7 @@ class DatabaseService:
             """, ((pid, sid) for sid, pid in rows))
 
     def pending_screenings(self, task_id: str, limit: int) -> tuple[list[str], int]:
-        with self._connect() as conn:
+        with self._read() as conn:
             rows = conn.execute("""
                 SELECT q.paper_id, count(*) OVER ()
                 FROM scheduled_screenings q JOIN papers p ON p.id=q.paper_id
@@ -4941,7 +5031,7 @@ class DatabaseService:
 
     def get_scheduler_tasks(self) -> list[dict]:
         """获取所有调度器任务"""
-        with self._connect() as conn:
+        with self._read() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM scheduler_tasks ORDER BY created_at")
@@ -5717,7 +5807,7 @@ class DatabaseService:
         if not paper_ids:
             return {}
         try:
-            with self._connect() as conn:
+            with self._read() as conn:
                 conn.row_factory = sqlite3.Row
                 out: dict[str, dict] = {}
                 # SQLite 变量上限 999，分批查
@@ -5758,11 +5848,20 @@ class DatabaseService:
 
 # 全局数据库实例
 _database: Optional[DatabaseService] = None
+_database_lock = threading.Lock()
 
 
 def get_database() -> DatabaseService:
     """获取全局数据库服务"""
     global _database
     if _database is None:
-        _database = DatabaseService()
+        with _database_lock:
+            if _database is None:
+                _database = DatabaseService()
     return _database
+
+
+def close_database_readers() -> None:
+    """Release the existing library on shutdown without creating a new database."""
+    if _database is not None:
+        _database.close_readers()

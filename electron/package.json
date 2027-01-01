@@ -1,6 +1,6 @@
 {
   "name": "paperagent-desktop",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "PaperAgent Windows Desktop Client (Electron shell)",
   "main": "main.js",
   "private": true,

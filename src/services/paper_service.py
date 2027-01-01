@@ -5,6 +5,7 @@
 """
 import asyncio
 import logging
+import threading
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
@@ -341,7 +342,17 @@ class PaperService:
         papers = self.db.get_papers(limit=limit, offset=offset, sort=sort, **filters,
                                     columns=PAPER_LIST_COLUMNS, include_status=True)
         total = self.db.get_paper_count(**filters)
+        triage = self.db.get_paper_triage_batch([p["id"] for p in papers])
+        for paper in papers:
+            paper["triage"] = triage.get(paper["id"])
         return papers, total
+
+    def get_paper_detail(self, paper_id: str) -> tuple[dict | None, dict | None]:
+        paper = self.db.get_paper(paper_id)
+        if not paper:
+            return None, None
+        paper.pop("full_text", None)
+        return paper, self.db.get_paper_triage(paper_id)
 
     def get_paper(self, paper_id: str) -> Optional[dict]:
         """获取单篇论文"""
@@ -389,11 +400,14 @@ class PaperService:
 
 # 全局单例
 _paper_service: Optional[PaperService] = None
+_paper_service_lock = threading.Lock()
 
 
 def get_paper_service() -> PaperService:
     """获取全局 PaperService 实例"""
     global _paper_service
     if _paper_service is None:
-        _paper_service = PaperService()
+        with _paper_service_lock:
+            if _paper_service is None:
+                _paper_service = PaperService()
     return _paper_service
