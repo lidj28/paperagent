@@ -61,14 +61,16 @@ function readFileAsDataURL(file: File): Promise<string> {
   })
 }
 
+/** Previews keep the data URL. The attachment API takes just its base64 payload. */
+export function attachmentBase64(value: string): string {
+  return value.replace(/^data:[^,]*;base64,/i, '')
+}
+
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => {
-      const result = reader.result as string
-      // Strip data URL prefix to get pure base64
-      const base64 = result.split(',')[1] || result
-      resolve(base64)
+      resolve(attachmentBase64(reader.result as string))
     }
     reader.onerror = reject
     reader.readAsDataURL(file)

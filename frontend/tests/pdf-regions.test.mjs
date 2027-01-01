@@ -5,6 +5,15 @@ import { test } from 'node:test'
 import { createSSRApp, ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { usePdfRegions } from '../src/composables/usePdfRegions.ts'
+import { attachmentBase64 } from '../src/composables/useAttachments.ts'
+
+test('PDF crops and regular attachments send raw base64 without changing the preview', () => {
+  const raw = 'iVBORw0KGgoAAA=='
+  const preview = 'data:image/png;base64,' + raw
+  assert.equal(attachmentBase64(preview), raw)
+  assert.equal(attachmentBase64(raw), raw)
+  assert.equal(attachmentBase64('data:text/plain;charset=utf-8;base64,SGk='), 'SGk=')
+})
 
 test('removed PDF panels reopen as the document library without losing session and split', async () => {
   const { createPinia, setActivePinia } = await import('pinia')

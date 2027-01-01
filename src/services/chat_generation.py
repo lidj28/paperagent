@@ -33,9 +33,9 @@ LLM_FAILURE_MARKER = "[错误: LLM 调用失败"
 # Thinking / Reasoning helpers (align with Cherry Studio)
 # =============================================================================
 
+_OPENAI_REASONING_MODEL = re.compile(r"^(?:openai/)?(?:o[134]|gpt-[56])(?:[.-]|$)", re.I)
 _REASONING_MODEL_PATTERNS = [
-    # OpenAI
-    r"^o1", r"^o3", r"^gpt-5",
+    _OPENAI_REASONING_MODEL,
     # Claude
     r"claude-3[.-]7-sonnet", r"claude-sonnet-4", r"claude-opus-4", r"claude-haiku-4",
     # Gemini
@@ -82,7 +82,7 @@ def _build_chat_completions_reasoning_params(
     model_id: Optional[str],
     reasoning_effort: Optional[str],
 ) -> dict:
-    """Build reasoning params for OpenAI-compatible Chat Completions (Cherry Studio alignment)."""
+    """Map the UI effort setting to the provider's Chat Completions request body."""
     effort = _normalize_reasoning_effort(reasoning_effort)
     if not effort:
         return {}
@@ -95,8 +95,10 @@ def _build_chat_completions_reasoning_params(
     if pt == "openrouter":
         return {"reasoning": {"effort": effort}}
 
-    # OpenAI-compatible providers use camelCase reasoningEffort (Cherry Studio)
-    if pt and is_openai_compatible(pt):
+    # This is the HTTP body, not the camelCase setting used by the frontend.
+    if pt in {"openai-chat", "openai-compatible", "openai-responses"} or is_openai_compatible(pt):
+        if _OPENAI_REASONING_MODEL.match(model_id or ""):
+            return {"reasoning_effort": effort}
         return {"reasoningEffort": effort}
 
     return {}
@@ -1387,10 +1389,8 @@ class ChatGenerationMixin:
             return wrap_newapi_params({"reasoningEffort": effort})
 
         if pt in ("openai", "openai-chat", "openai-compatible", "newapi"):
-            # OpenAI o1/o3/gpt-5 style reasoning models
-            if re.match(r"^(o1|o3|gpt-5)", model_lower):
-                effort_map = {"low": "low", "medium": "medium", "high": "high"}
-                return wrap_newapi_params({"reasoning_effort": effort_map.get(effort, "medium")})
+            if _OPENAI_REASONING_MODEL.match(model_lower):
+                return {"reasoning_effort": effort}
             # Gemini OpenAI-compatible endpoints (Gemini 3 thinking models)
             if "gemini" in model_lower:
                 if "gemini-3" in model_lower:
@@ -1785,7 +1785,7 @@ class ChatGenerationMixin:
             else:
                 sdk_messages.append({"role": "user", "content": user_text})
 
-            # Chat Completions 用 reasoning_effort 顶层参数（Cherry Studio 格式）
+            # Chat Completions 的推理参数直接发送给网关。
             body = {
                 "model": model_id,
                 "messages": sdk_messages,

@@ -382,3 +382,86 @@ async def test_cancelled_read_does_not_block_feedback_or_keep_a_snapshot(library
         await asyncio.to_thread(db.close_readers)
     with db._connect() as conn:
         assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("sort", ["date", "citations"])
+def test_deep_library_pages_only_resolve_visible_reading_states(library, sort):
+    db, _, _ = library
+    with db._connect() as conn:
+        conn.executemany(
+            "INSERT INTO papers(id,title,created_at,citation_count) VALUES(?,?,?,?)",
+            [(f"p{i}", f"paper {i}", f"{i:04}", i) for i in range(1000)],
+        )
+        conn.executemany(
+            "INSERT INTO paper_user_state(paper_id,is_favorited,reading_status,updated_at) "
+            "VALUES (?,?,?,?)",
+            [(f"p{i}", int(i == 97), "read", "today") for i in range(0, 1000) if i % 2],
+        )
+
+    def page(include_status):
+        steps = 0
+
+        def count_steps():
+            nonlocal steps
+            steps += 1
+
+        conn = db.readers.current
+        conn.set_progress_handler(count_steps, 1)
+        try:
+            rows = db.get_papers(
+                limit=4, offset=900, sort=sort, columns=database.PAPER_LIST_COLUMNS,
+                include_status=include_status,
+            )
+            return rows, steps
+        finally:
+            conn.set_progress_handler(None, 0)
+
+    async def fetch():
+        return await db.readers.run(page, False), await db.readers.run(page, True)
+
+    try:
+        (plain, bare_steps), (cards, card_steps) = asyncio.run(fetch())
+    finally:
+        db.close_readers()
+    assert [r["id"] for r in plain] == [r["id"] for r in cards] == ["p99", "p98", "p97", "p96"]
+    assert [r["reading_status"] for r in cards] == ["read", "unread", "favorite", "unread"]
+    # Even one extra SQLite VM instruction per skipped row would exceed this budget.
+    assert card_steps - bare_steps < 900
+    assert db.get_papers(
+        columns=database.PAPER_LIST_COLUMNS, include_status=True, reading_status="favorite"
+    )[0]["id"] == "p97"
+
+
+@pytest.mark.parametrize("order", ["newest", "citations"])
+def test_selective_search_checks_each_candidate_once_for_page_and_total(library, monkeypatch, order):
+    db, _, client = library
+    if not db._has_search_index:
+        pytest.skip("SQLite trigram index unavailable")
+    with db._connect() as conn:
+        conn.executemany(
+            "INSERT INTO papers(id,title,abstract,created_at,citation_count) VALUES(?,?,?,?,?)",
+            [
+                (f"q{i}", f"record {i}", "abcdef" if i < 4 else "", f"{i:03d}", 90 - i)
+                for i in range(100)
+            ],
+        )
+        # Matches every indexed trigram, but not the full literal.
+        conn.execute("UPDATE papers SET abstract='abc bcd cde def' WHERE id='q4'")
+        conn.executemany(
+            "INSERT INTO paper_user_state(paper_id,reading_status,updated_at) VALUES(?,'read','today')",
+            [(f"q{i}",) for i in (0, 1, 3, 4)],
+        )
+    _, statements = record_connections(monkeypatch, db)
+    url = f"/api/papers?search=AbCdEf&reading_status=read&sort={order}&limit=1"
+    result = client.get(url + "&offset=1").json()
+    assert result["total"] == 3
+    assert [row["id"] for row in result["papers"]] == ["q1"]
+    assert result["papers"][0]["reading_status"] == "read"
+    assert any("paper_search MATCH" in sql for _, sql in statements)
+    checks = sum(sql.count("instr(lower(title)") for _, sql in statements if not sql.startswith("--"))
+    assert checks == 1
+    assert client.get(url + "&offset=20").json()["total"] == 3
+    first = client.get(url).json()
+    assert [p["id"] for p in first["papers"]] == ["q3" if order == "newest" else "q0"]
+    db._has_search_index = False
+    assert client.get(url + "&offset=1").json() == result

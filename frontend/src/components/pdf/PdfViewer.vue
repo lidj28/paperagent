@@ -338,11 +338,61 @@ function handlePageInput() {
   pageInput.value = ''
 }
 
+// In a mixed-width PDF the shared scrollbar can be past this page's right edge.
+function panStartLeft(container: HTMLElement, target: EventTarget | null) {
+  const sheet = target instanceof Element && target.closest<HTMLElement>('.page-wrapper')
+  if (!sheet || sheet.offsetWidth <= container.clientWidth) return null
+  return Math.min(sheet.offsetWidth - container.clientWidth, container.scrollLeft)
+}
+
+// Let PDF.js handle text selection and the browser handle touch, wheels and scrollbars.
+// Capture only after a real drag so an ordinary click still selects a figure.
+let pan: { id: number; x: number; left: number } | null = null
+const panning = ref(false)
+function startPan(event: PointerEvent) {
+  const container = viewerContainer.value
+  if (!container || event.pointerType !== 'mouse' || container.scrollWidth <= container.clientWidth) return
+  const target = event.target
+  if (event.button !== 0 && event.button !== 1) return
+  if (event.button === 0 && target instanceof Element && target.closest('.textLayer span')) return
+  const left = panStartLeft(container, target)
+  if (left === null) return
+  event.preventDefault()
+  pan = { id: event.pointerId, x: event.clientX, left }
+}
+
+function movePan(event: PointerEvent) {
+  const container = viewerContainer.value
+  if (!container || pan?.id !== event.pointerId) return
+  const dx = pan.x - event.clientX
+  if (!panning.value) {
+    if (Math.abs(dx) < 4) return
+    container.setPointerCapture(event.pointerId)
+    panning.value = true
+  }
+  container.scrollLeft = pan.left + dx
+}
+
+function endPan(event: PointerEvent) {
+  if (pan?.id !== event.pointerId) return
+  pan = null
+  panning.value = false
+}
+
 /**
  * Ctrl+scroll wheel zoom
  */
 function handleWheel(event: WheelEvent) {
-  if (!event.ctrlKey && !event.metaKey) return
+  if (!event.ctrlKey && !event.metaKey) {
+    // When scrolling back, skip any extra width belonging to a different page.
+    const dx = event.deltaX || (event.shiftKey ? event.deltaY : 0)
+    const container = viewerContainer.value
+    if (dx < 0 && container) {
+      const left = panStartLeft(container, event.target)
+      if (left !== null && left < container.scrollLeft) container.scrollLeft = left
+    }
+    return
+  }
   event.preventDefault()
   if (event.deltaY < 0) {
     zoomIn()
@@ -822,7 +872,12 @@ function scrollToHighlight(page: number, rects?: { left: number; top: number; wi
         const highlightCenter = (minTop + maxBottom) / 2
         // Scroll so the highlight center is vertically centered in the viewport
         const targetScroll = pageEl.offsetTop + highlightCenter - container.clientHeight / 2
-        container.scrollTo({ top: Math.max(0, targetScroll), behavior: 'smooth' })
+        const minLeft = Math.min(...rects.map(r => r.left)) * ratio
+        const maxRight = Math.max(...rects.map(r => r.left + r.width)) * ratio
+        const targetLeft = pageEl.offsetWidth > container.clientWidth
+          ? (minLeft + maxRight - container.clientWidth) / 2
+          : container.scrollLeft
+        container.scrollTo({ top: Math.max(0, targetScroll), left: Math.max(0, targetLeft), behavior: 'smooth' })
       } else {
         pageEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
       }
@@ -941,6 +996,16 @@ function handleContainerClick(event: MouseEvent) {
       <div
         ref="viewerContainer"
         class="pages-container"
+        :class="{ panning }"
+        tabindex="0"
+        role="region"
+        aria-label="PDF 页面，可拖动空白处或按住 Shift 滚动以横向移动"
+        @pointerdown="startPan"
+        @pointermove="movePan"
+        @pointerup="endPan"
+        @pointercancel="endPan"
+        @pointerleave="endPan"
+        @lostpointercapture="endPan"
         @scroll="handleScroll"
         @mouseup="handleMouseUp"
         @wheel="handleWheel"
@@ -956,7 +1021,7 @@ function handleContainerClick(event: MouseEvent) {
           @mousemove="hoveredRegion = hitRegion(pageInfo.pageNumber, $event) || null"
           @mouseleave="hoveredRegion = null"
           :style="{
-            width: `${pageInfo.width * scale}px`,
+            '--page-width': `${pageInfo.width * scale}px`,
             height: `${pageInfo.height * scale}px`,
           }"
         >
@@ -1178,7 +1243,7 @@ function handleContainerClick(event: MouseEvent) {
         <button class="nav-btn" title="缩小 (Ctrl+-)" @click="zoomOut">
           <span class="material-symbols-outlined">remove</span>
         </button>
-        <span class="zoom-label" @click="resetZoom">{{ scalePercent }}%</span>
+        <span class="zoom-label" title="点击恢复 100%，拖动页面空白处或按住 Shift 滚轮可左右移动" @click="resetZoom">{{ scalePercent }}%</span>
         <button class="nav-btn" title="放大 (Ctrl++)" @click="zoomIn">
           <span class="material-symbols-outlined">add</span>
         </button>
@@ -1392,14 +1457,34 @@ function handleContainerClick(event: MouseEvent) {
 
 /* Pages scrollable container */
 .pages-container {
+  position: relative;
   flex: 1;
+  min-width: 0;
   overflow: auto;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
+  /* One shared scroll range, as wide as the widest sheet. */
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr);
+  grid-auto-rows: max-content;
+  align-content: start;
+  justify-items: start;
   gap: 8px;
   padding: 12px 0;
   background: #525659;
+}
+
+.pages-container::-webkit-scrollbar {
+  height: 12px;
+}
+
+.pages-container::-webkit-scrollbar-thumb:horizontal {
+  background: #85898d;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.pages-container.panning {
+  cursor: grabbing;
+  user-select: none;
 }
 
 [data-theme="light"] .pages-container {
@@ -1408,10 +1493,13 @@ function handleContainerClick(event: MouseEvent) {
 
 /* Page wrapper */
 .page-wrapper {
-  position: relative;
+  /* Center a sheet that fits. Otherwise stop at its own right edge when a wider sheet scrolls. */
+  --space: calc(100% - var(--page-width));
+  position: sticky;
+  inset-inline-start: min(var(--space) / 2, var(--space));
+  width: var(--page-width);
   background: white;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
-  flex-shrink: 0;
   /* Contain text selection within each page — prevents cross-page selection */
   user-select: contain;
   /* Layout containment to prevent text layer overflow affecting other pages */

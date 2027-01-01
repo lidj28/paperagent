@@ -4,7 +4,7 @@
 
 PaperAgent is a local research library with an AI assistant built into the PDF reader. Ask about a figure or equation as you read, collect evidence across papers, and discover related work through the questions you ask.
 
-[Download PaperAgent 1.0.2 for Windows x64](https://github.com/lidj28/paperagent/releases/tag/v1.0.2) · [Get started with PaperAgent](docs/GETTING_STARTED.md)
+[Download PaperAgent 1.0.3 for Windows x64](https://github.com/lidj28/paperagent/releases/tag/v1.0.3) · [Get started with PaperAgent](docs/GETTING_STARTED.md)
 
 ![A highlighted result on page 4 beside a discussion of what a syntax probe can establish.](docs/images/paperagent-reader.png)
 

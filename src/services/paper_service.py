@@ -336,12 +336,10 @@ class PaperService:
                    topic: str | None = None, reading_status: str | None = None,
                    scope: PaperScope = PaperScope()) -> tuple[list[dict], int]:
         """获取论文列表 + 总数（列裁剪，不拖 full_text）"""
-        from src.services.database import PAPER_LIST_COLUMNS
-        filters = dict(filter_type=filter_type, search=search, source=source, min_score=min_score,
-                       topic=topic, reading_status=reading_status, scope=scope)
-        papers = self.db.get_papers(limit=limit, offset=offset, sort=sort, **filters,
-                                    columns=PAPER_LIST_COLUMNS, include_status=True)
-        total = self.db.get_paper_count(**filters)
+        papers, total = self.db.get_paper_page(
+            limit, offset, sort, filter_type=filter_type, search=search, source=source,
+            min_score=min_score, topic=topic, reading_status=reading_status, scope=scope,
+        )
         triage = self.db.get_paper_triage_batch([p["id"] for p in papers])
         for paper in papers:
             paper["triage"] = triage.get(paper["id"])

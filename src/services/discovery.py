@@ -74,6 +74,8 @@ class CollectionPlan(BaseModel):
                 self.published_to and day > self.published_to
             ):
                 return False
+        if not self.keywords and not self.exclude:
+            return True
         haystack = " ".join(
             f"{paper.title} {getattr(paper, 'abstract', '') or ''}".casefold().split()
         )
@@ -110,8 +112,12 @@ async def collect_source(service, name: str, plan: CollectionPlan, subscription_
         source=name, fetched=0, filtered=0, duplicated=0, stored=0, paper_ids=[], error=None
     )
     adapter = service._adapters.get(name)
-    if (not adapter or not getattr(adapter, "is_available", True)
-            or (hasattr(service, "source_enabled") and not service.source_enabled(name))):
+    if (
+        not adapter
+        or not getattr(adapter, "is_available", True)
+        or (hasattr(service, "source_enabled")
+            and not await service.db.readers.run(service.source_enabled, name))
+    ):
         result["error"] = "来源未启用或不可用"
         return result
     try:

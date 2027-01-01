@@ -6,7 +6,7 @@
  */
 import { ref, computed, onMounted, onUnmounted, nextTick, watch, shallowRef, toRef } from 'vue'
 import type { ReasoningEffort } from '@/types/llm'
-import { useAttachments } from '@/composables/useAttachments'
+import { attachmentBase64, useAttachments } from '@/composables/useAttachments'
 import { usePdfChatSystemPrompt } from '@/composables/usePdfChatSystemPrompt'
 import { createChatStream } from '@/composables/useChatStream'
 import type { ChatStreamEvent } from '@/composables/useChatStream'
@@ -1065,15 +1065,11 @@ async function handleSend(opts?: { selections?: SelectionContext[] }) {
       for (let i = 0; i < quotedSelections.length; i++) {
         const ctx = quotedSelections[i]
         if (ctx.regionImageBase64) {
-          // Strip data URL prefix for the base64 payload
-          const base64Data = ctx.regionImageBase64.includes(',')
-            ? ctx.regionImageBase64
-            : `data:image/png;base64,${ctx.regionImageBase64}`
           selectionImageAttachments.push({
             name: `figure_p${(ctx.page ?? 0) + 1}.png`,
             type: 'image',
             mimeType: 'image/png',
-            base64: base64Data,
+            base64: attachmentBase64(ctx.regionImageBase64),
             size: 0,
           })
         }

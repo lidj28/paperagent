@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -55,6 +56,26 @@ from src.services.pdf_selection import (
     locate_selection, quick_ask_prompts, quote_page_ranges, select_context, selection_excerpt,
     standalone_passage,
 )
+
+
+def _image_data_url(data: str | None, mime: str, path: str | None = None) -> str:
+    """Accept raw uploads and older PDF previews, then emit one canonical image URL."""
+    if data:
+        data = data.strip()
+        if data[:5].lower() == "data:":
+            header, _, data = data.partition(",")
+            if not header.lower().endswith(";base64"):
+                raise ValueError("Expected a base64 image")
+            mime = header[5:].split(";", 1)[0]
+        data = "".join(data.split())
+        base64.b64decode(data, validate=True)
+    elif path:
+        data = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+
+    mime = (mime or "image/png").split(";", 1)[0].strip().lower()
+    if not data or not re.fullmatch(r"image/[\w.+-]+", mime, re.ASCII):
+        raise ValueError("Invalid image attachment")
+    return f"data:{mime};base64,{data}"
 
 
 # 单机阅读场景下限制两类大对象的常驻数量。淘汰的文档下次使用时按需重建。
@@ -635,7 +656,11 @@ class PDFChatService(ChatGenerationMixin):
         attachment_image_urls = []  # 图片附件的 data URL 列表
         attachment_blocks = []  # 附件文件块（用于前端展示）
         if attachments:
-            att_result = self._process_attachments(attachments)
+            try:
+                att_result = await asyncio.to_thread(self._process_attachments, attachments)
+            except ValueError as exc:
+                yield {"type": "error", "content": str(exc)}
+                return
             attachment_context = att_result["text_context"]
             attachment_image_urls = att_result["image_urls"]
             # 构建文件块元数据供前端展示
@@ -657,6 +682,16 @@ class PDFChatService(ChatGenerationMixin):
                 })
         elif previous_question:
             attachment_context = previous_question.get("attachment_context") or ""
+            # Regeneration sends only the original message ID. Reuse its saved PDF crops.
+            for item in selections or ():
+                preview = item.get("regionImageBase64")
+                if preview:
+                    try:
+                        url = _image_data_url(preview, "image/png")
+                    except ValueError:
+                        yield {"type": "error", "content": "原图片无效，请重新框选后再试。"}
+                        return
+                    attachment_image_urls.append({"url": url, "name": "figure.png"})
 
         # 保存用户消息 (regenerate 时跳过，避免重复)
         if not regenerate:
@@ -1349,7 +1384,6 @@ class PDFChatService(ChatGenerationMixin):
               - text_context: str  (文本/PDF 附件的提取内容)
               - image_urls: list[dict]  (图片附件的 data URL，每项 {url, name})
         """
-        import base64 as b64mod
         text_parts = []
         image_urls = []
 
@@ -1372,23 +1406,12 @@ class PDFChatService(ChatGenerationMixin):
                         text_parts.append(f"[PDF文件: {att_name}]\n{content[:20000]}")
 
                 elif att_type == 'image':
-                    # 构建 data URL 用于 vision API
-                    image_data_url = None
-                    if att_base64:
-                        mime = att_mime or 'image/png'
-                        image_data_url = f"data:{mime};base64,{att_base64}"
-                    elif att_server_path and Path(att_server_path).exists():
-                        raw = Path(att_server_path).read_bytes()
-                        encoded = b64mod.b64encode(raw).decode('utf-8')
-                        mime = att_mime or 'image/png'
-                        image_data_url = f"data:{mime};base64,{encoded}"
-
-                    if image_data_url:
-                        image_urls.append({"url": image_data_url, "name": att_name})
-                    else:
-                        text_parts.append(f"[图片附件: {att_name}] (无法读取图片数据)")
+                    url = _image_data_url(att_base64, att_mime, att_server_path)
+                    image_urls.append({"url": url, "name": att_name})
 
             except Exception as e:
+                if att_type == 'image':
+                    raise ValueError("图片附件无效，请重新选择图片或重新框选后再试。") from e
                 logger.warning(f"处理附件 {att_name} 失败: {e}")
                 text_parts.append(f"[附件: {att_name}] (处理失败)")
 
@@ -1399,7 +1422,6 @@ class PDFChatService(ChatGenerationMixin):
 
     def _read_attachment_text(self, base64_data: Optional[str], server_path: Optional[str]) -> Optional[str]:
         """读取文本附件内容"""
-        import base64
         if base64_data:
             try:
                 return base64.b64decode(base64_data).decode('utf-8', errors='replace')
@@ -1414,7 +1436,6 @@ class PDFChatService(ChatGenerationMixin):
 
     def _read_attachment_pdf(self, base64_data: Optional[str], server_path: Optional[str]) -> Optional[str]:
         """读取 PDF 附件文本"""
-        import base64
         import tempfile
 
         pdf_path = None

@@ -76,6 +76,109 @@ def stream(reader, body, path=QUICK):
     return reader.calls[-1]
 
 
+# A PDF crop is a preview data URL. Ordinary attachment uploads contain raw base64.
+PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+    "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+PREVIEW = "data:image/png;base64," + PNG
+
+
+@pytest.mark.parametrize("effort", ["high", "off"])
+@pytest.mark.parametrize("responses", [False, True])
+def test_pdf_crop_reaches_vision_once_including_regeneration(reader, monkeypatch, effort, responses):
+    import base64
+
+    import httpx
+
+    sent = []
+
+    def capture(request):
+        sent.append((request.url.path, json.loads(request.content)))
+        event = (
+            {"type": "response.output_text.delta", "delta": "figure"}
+            if responses else {"choices": [{"delta": {"content": "figure"}}]}
+        )
+        return httpx.Response(200, text=f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n")
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(capture), **kw)
+    )
+
+    # Exercise the real no-tools streaming branch independently of optional local plugins.
+    async def vision(prompt, provider_id, model_id, provider_type, host, key, tools, mode, **kwargs):
+        async for event in pdf_chat.PDFChatService._generate_response_with_tools(
+            reader.service, prompt, provider_id, model_id, provider_type, host, key, [], mode, **kwargs
+        ):
+            yield event
+
+    reader.service._generate_response_with_tools = vision
+    config = {
+        "message": "explain", "enable_pdf_context": False, "skills_enabled": False,
+        "api_host": "https://api.openai.com" if responses else "https://proxy.invalid",
+        "provider_type": "openai-response" if responses else "openai",
+        "api_key": "mock", "model_id": "gpt-6-luna", "reasoning_effort": effort,
+    }
+    original = dict(
+        config,
+        attachments=[{"type": "image", "name": "figure.png", "mime_type": "image/png",
+                      "base64": PREVIEW}],
+        selections=[{"text": "figure", "type": "text", "page": 1, "regionImageBase64": PREVIEW}],
+    )
+    for attempt in (1, 2):
+        response = reader.client.post(CHAT, json=original)
+        events = [json.loads(s[6:]) for s in response.iter_lines() if s.startswith("data: ")]
+        assert events[-1]["type"] == "done", events
+        assert len(sent) == attempt
+        path, payload = sent[-1]
+        assert path == ("/v1/responses" if responses else "/v1/chat/completions")
+        assert "reasoningEffort" not in payload
+        if effort == "high":
+            if responses:
+                assert payload["reasoning"]["effort"] == "high"
+            else:
+                assert payload["reasoning_effort"] == "high"
+        else:
+            assert "reasoning" not in payload and "reasoning_effort" not in payload
+        parts = payload["input" if responses else "messages"][-1]["content"]
+        images = [p["image_url"] for p in parts if "image_url" in p]
+        assert len(images) == 1
+        url = images[0] if responses else images[0]["url"]
+        header, data = url.split(",", 1)
+        assert header == "data:image/png;base64"
+        assert base64.b64decode(data, validate=True) == base64.b64decode(PNG)
+        assert [e["content"] for e in events if e["type"] == "chunk"] == ["figure"]
+        original = dict(config, regenerate=True, regenerate_message_id=events[-1]["message_id"])
+
+
+def test_images_accept_uploads_and_raw_or_wrapped_base64(reader, tmp_path):
+    import base64
+
+    path = tmp_path / "upload.png"
+    path.write_bytes(base64.b64decode(PNG))
+    image = {"name": "figure.png", "type": "image", "mime_type": "image/png"}
+    images = reader.service._process_attachments([
+        dict(image, base64=PNG),
+        dict(image, base64=PREVIEW, mime_type="image/jpeg"),
+        dict(image, base64=PNG[:20] + "\r\n" + PNG[20:]),
+        dict(image, server_path=str(path)),
+    ])["image_urls"]
+    assert [item["url"] for item in images] == [PREVIEW] * 4
+
+
+@pytest.mark.parametrize("data", ["data:image/png;base64,", "not$base64", "data:text/html;base64,QQ=="])
+def test_broken_picture_stops_before_model_or_history(reader, data):
+    result = reader.client.post(CHAT, json={
+        "message": "explain",
+        "attachments": [{"name": "crop.png", "type": "image", "mime_type": "image/png",
+                         "base64": data}],
+    })
+    assert "图片" in result.text and '"error"' in result.text
+    assert data not in result.text and not reader.calls
+    assert not reader.db.get_pdf_chat_history("test", None, 10)
+
+
 def test_reader_assistant_explicit_off_and_generation_options(reader, monkeypatch):
     from src.services import assistant_service
 

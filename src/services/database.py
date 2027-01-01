@@ -1,5 +1,4 @@
 """Database Service - SQLite数据库服务"""
-import re
 import sqlite3
 import uuid
 import logging
@@ -17,6 +16,9 @@ import json
 from src.config import get_settings
 # 核查类型的单一定义源在 analysis.state（纯 dataclass 模块，不反向依赖本文件）
 from src.services.analysis.state import SUBSTANTIVE_KINDS
+from src.services.discovery_store import arxiv_key as _arxiv_key
+from src.services.discovery_store import insert_discoveries
+from src.services.discovery_store import normalize_title as _normalize_title
 from src.services.library_reads import LibraryReads
 from src.services.paper_search import prepare_search_index, selective_match
 
@@ -69,35 +71,6 @@ class PaperScope:
     has_pdf: bool = False
     job_id: str | None = None
     subscription_id: str | None = None
-
-
-def _arxiv_key(paper_id, source_id, pdf_url, url) -> str:
-    """Canonicalize only explicit arXiv identifiers and arXiv URLs, never a DOI substring."""
-    for raw in (paper_id, source_id, pdf_url, url):
-        match = re.fullmatch(
-            r"(?:arxiv:|https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf)/)?"
-            r"(\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?(?:[?#].*)?",
-            str(raw or "").strip(), re.I,
-        )
-        if match:
-            return match[1]
-    return ""
-
-
-def _normalize_title(title: str) -> str:
-    """标题归一化：小写 + 标点替换为空格 + 合并空格
-
-    标点替换为空格（而非删除）使连字符/空格变体归一化结果一致：
-    "Self-Attention" 与 "Self Attention" 均 → "self attention"，
-    跨源爬取（arXiv/DBLP）与 camera-ready 版本的连字符差异可被去重命中。
-    改动此函数必须 bump SCHEMA_VERSION 触发 title_normalized 全列重算。
-    """
-    if not title:
-        return ''
-    t = title.lower()
-    t = re.sub(r'[^\w\s]', ' ', t)  # 标点→空格
-    t = re.sub(r'\s+', ' ', t).strip()  # 合并空格
-    return t
 
 
 class DatabaseService:
@@ -1346,7 +1319,7 @@ class DatabaseService:
 
     def general_settings(self) -> dict:
         """仅读取旧库保留的来源、通知、模型和调度偏好，禁止原样返回给客户端。"""
-        with self._connect() as conn:
+        with self._read() as conn:
             row = conn.execute("SELECT payload FROM general_settings WHERE id=1").fetchone()
             return json.loads(row[0]) if row else {}
 
@@ -1492,84 +1465,11 @@ class DatabaseService:
 
     def store_discoveries(self, rows: list[dict], subscription_id: str | None) -> tuple[int, int, list[str]]:
         """Deduplicate and link in one write transaction, preserving prior analysis and notes."""
-        added = []
-        links = []
-        now = datetime.now().isoformat()
+        if not rows:
+            return 0, 0, []
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            pending: list[tuple] = []
-            identities: set[tuple[str, str]] = set()
-            # Each row binds 19 values, including two uses of created_at.
-            batch_limit = min(250, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 19)
-
-            def flush() -> None:
-                if not pending:
-                    return
-                # FTS5 flushes pending index data at statement boundaries inside triggers.
-                # One multi-row INSERT avoids a separate index segment per discovery.
-                placeholders = "(" + ",".join("?" for _ in pending[0]) + ")"
-                conn.execute(
-                    """INSERT INTO papers (id, title, authors, abstract, source, url, pdf_url,
-                           published_date, topics, has_code, code_url, citation_count, created_at,
-                           updated_at, venue, source_id, status, title_normalized, arxiv_key)
-                       VALUES """ + ",".join([placeholders] * len(pending)),
-                    [value for row in pending for value in row],
-                )
-                pending.clear()
-                identities.clear()
-
-            for p in rows:
-                pid = p["id"]
-                key = _arxiv_key(pid, p["source_id"], p["pdf_url"], p["url"])
-                title = _normalize_title(p["title"])
-                # Keep the original SQL authoritative for all possible duplicate matches.
-                keys = {("id", pid)}
-                if key:
-                    keys.add(("arxiv", key))
-                if len(title) >= 16:
-                    keys.add(("title", title))
-                if len(pending) >= batch_limit or not identities.isdisjoint(keys):
-                    flush()
-                found = conn.execute("SELECT id FROM papers WHERE id = ?", (pid,)).fetchone()
-                if not found and key:
-                    found = conn.execute(
-                        "SELECT id FROM papers WHERE arxiv_key = ? ORDER BY is_analyzed DESC, created_at LIMIT 1",
-                        (key,),
-                    ).fetchone()
-                if not found and len(title) >= 16:
-                    found = conn.execute(
-                        "SELECT id FROM papers WHERE title_normalized = ? "
-                        "AND (? = '' OR arxiv_key = '') ORDER BY is_analyzed DESC, created_at LIMIT 1",
-                        (title, key),
-                    ).fetchone()
-                if found:
-                    pid = found[0]
-                    conn.execute(
-                        "UPDATE papers SET pdf_url = COALESCE(NULLIF(pdf_url,''), ?), "
-                        "arxiv_key = COALESCE(NULLIF(arxiv_key,''), ?) WHERE id = ?",
-                        (p["pdf_url"], key, pid),
-                    )
-                else:
-                    pending.append((
-                        pid, p["title"], json.dumps(p["authors"], ensure_ascii=False),
-                        p["abstract"], p["source"], p["url"], p["pdf_url"], p["published_date"],
-                        json.dumps(p["topics"], ensure_ascii=False), p["has_code"], p["code_url"],
-                        p["citation_count"], p["created_at"], p["created_at"], p["venue"],
-                        p["source_id"], p["status"], title, key,
-                    ))
-                    identities.update(keys)
-                    added.append(pid)
-                if subscription_id:
-                    links.append((subscription_id, pid, now))
-            flush()
-            if links:
-                conn.executemany(
-                    "INSERT OR IGNORE INTO subscription_papers"
-                    """(subscription_id,paper_id,crawled_at)
-                       VALUES (?,?,?)""",
-                    links,
-                )
-        return len(added), len(rows) - len(added), added
+            return insert_discoveries(conn, rows, subscription_id)
 
     def get_paper(self, paper_id: str) -> Optional[dict]:
         """获取论文"""
@@ -1601,11 +1501,11 @@ class DatabaseService:
         return self.find_paper_by_normalized_title(title, threshold)
 
     def _paper_filters(
-        self, conn: sqlite3.Connection, filter_type: str, search: str,
-        source: str | None, min_score: float,
-        topic: str | None, reading_status: str | None, only_unanalyzed: bool = False,
+        self, conn: sqlite3.Connection, filter_type: str = "all", search: str = "",
+        source: str | None = None, min_score: float = 0,
+        topic: str | None = None, reading_status: str | None = None, only_unanalyzed: bool = False,
         scope: PaperScope = PaperScope(),
-    ) -> tuple[str, list]:
+    ) -> tuple[str, list, bool]:
         """列表和总数复用同一组参数化条件，过滤先于排序及分页。"""
         filters = {
             "must_read": "recommendation = 'must_read'",
@@ -1618,6 +1518,7 @@ class DatabaseService:
         params = []
         if only_unanalyzed:
             clauses.append("is_analyzed = 0")
+        match = None
         if search and search.strip():
             term = search.strip().lower()
             match = selective_match(conn, term) if self._has_search_index else None
@@ -1663,7 +1564,7 @@ class DatabaseService:
         if reading_status:
             clauses.append(f"{_PAPER_VISIBLE_STATUS} = ?")
             params.append(reading_status)
-        return ("WHERE " + " AND ".join(clauses) if clauses else ""), params
+        return ("WHERE " + " AND ".join(clauses) if clauses else ""), params, bool(match)
 
     def get_papers(self, limit: int = 50, offset: int = 0,
                    filter_type: str = "all",
@@ -1676,38 +1577,87 @@ class DatabaseService:
                    include_status: bool = False, scope: PaperScope = PaperScope()) -> list[dict]:
         """获取论文列表，卡片视图通过状态表主键取阅读状态。"""
         with self._read() as conn:
-            conn.row_factory = sqlite3.Row
-            cursor = conn.cursor()
-            where_sql, params = self._paper_filters(
+            where, params, _ = self._paper_filters(
                 conn, filter_type, search, source, min_score, topic, reading_status,
                 only_unanalyzed, scope,
             )
-            join = _PAPER_STATE_JOIN if include_status or reading_status else ""
-            if include_status:
-                columns += f", {_PAPER_VISIBLE_STATUS} AS reading_status"
+            return self._paper_rows(
+                conn, where, params, limit, offset, sort, columns, include_status, reading_status,
+            )
 
-            # Sort clause
-            order_sql = "ORDER BY created_at DESC"
-            if sort == "score_desc":
-                order_sql = "ORDER BY COALESCE(score, 0) DESC, created_at DESC"
-            elif sort == "score_asc":
-                order_sql = "ORDER BY COALESCE(score, 0) ASC, created_at DESC"
-            elif sort == "citations":
-                order_sql = "ORDER BY COALESCE(citation_count, 0) DESC, created_at DESC"
-            elif sort == "published":
-                order_sql = "ORDER BY published_date DESC, created_at DESC"
+    @staticmethod
+    def _paper_order(sort: str) -> str:
+        primary = {
+            "score_desc": "COALESCE(score, 0) DESC, ",
+            "score_asc": "COALESCE(score, 0) ASC, ",
+            "citations": "COALESCE(citation_count, 0) DESC, ",
+            "published": "published_date DESC, ",
+        }.get(sort, "")
+        return f"ORDER BY {primary}created_at DESC, id"
 
-            query = f"""
-                SELECT {columns} FROM papers {join}
-                {where_sql}
-                {order_sql}, id
-                LIMIT ? OFFSET ?
-            """
+    def _paper_rows(
+        self, conn: sqlite3.Connection, where: str, params: list, limit: int, offset: int,
+        sort: str, columns: str, include_status: bool, reading_status: str | None,
+    ) -> list[dict]:
+        conn.row_factory = sqlite3.Row
+        join = _PAPER_STATE_JOIN if include_status or reading_status else ""
+        if include_status and offset and not reading_status and columns == PAPER_LIST_COLUMNS:
+            # A join probes the state table for skipped rows too. With no status filter,
+            # resolve only the returned cards and keep the same default for missing rows.
+            join = ""
+            columns += (
+                f", COALESCE((SELECT {_PAPER_VISIBLE_STATUS} FROM paper_user_state AS state "
+                "WHERE state.paper_id = papers.id), 'unread') AS reading_status"
+            )
+        elif include_status:
+            columns += f", {_PAPER_VISIBLE_STATUS} AS reading_status"
 
-            params.extend([limit, offset])
-            cursor.execute(query, params)
+        rows = conn.execute(
+            f"SELECT {columns} FROM papers {join} {where} "
+            f"{self._paper_order(sort)} LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+        return [self._row_to_dict(row) for row in rows]
 
-            return [self._row_to_dict(row) for row in cursor.fetchall()]
+    def get_paper_page(self, limit: int, offset: int, sort: str, **filters) -> tuple[list[dict], int]:
+        """Fetch library cards and their filtered count from the same query conditions."""
+        with self._read() as conn:
+            where, params, sparse = self._paper_filters(conn, **filters)
+            status = filters.get("reading_status")
+            join = _PAPER_STATE_JOIN if status else ""
+            if sparse:
+                # Count literal matches before pagination. Only IDs and sort keys pass
+                # through the window, so discarded abstracts never enter the sorter.
+                conn.row_factory = sqlite3.Row
+                order = self._paper_order(sort)
+                rows = conn.execute(
+                    f"""
+                    WITH page AS (
+                        SELECT papers.rowid AS rid, COUNT(*) OVER () AS total
+                        FROM papers {join} {where}
+                        {order} LIMIT ? OFFSET ?
+                    )
+                    SELECT {PAPER_LIST_COLUMNS}, {_PAPER_VISIBLE_STATUS} AS reading_status, page.total
+                    FROM page JOIN papers ON papers.rowid = page.rid {_PAPER_STATE_JOIN}
+                    {order}
+                    """,
+                    [*params, limit, offset],
+                ).fetchall()
+                cards = [self._row_to_dict(row) for row in rows]
+                if cards:
+                    total = rows[0]["total"]
+                    for card in cards:
+                        del card["total"]
+                    return cards, total
+                if offset == 0 and limit > 0:
+                    return [], 0
+                # A page past the last result carries no window count.
+            else:
+                cards = self._paper_rows(
+                    conn, where, params, limit, offset, sort, PAPER_LIST_COLUMNS, True, status,
+                )
+            total = conn.execute(f"SELECT COUNT(*) FROM papers {join} {where}", params).fetchone()[0]
+            return cards, total
 
     def update_paper_analysis(self, paper_id: str, analysis: dict,
                              score: float, recommendation: str) -> bool:
@@ -1786,7 +1736,7 @@ class DatabaseService:
     ) -> int:
         join = _PAPER_STATE_JOIN if reading_status else ""
         with self._read() as conn:
-            where_sql, params = self._paper_filters(
+            where_sql, params, _ = self._paper_filters(
                 conn, filter_type, search, source, min_score, topic, reading_status, scope=scope,
             )
             return conn.execute(

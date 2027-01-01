@@ -1,17 +1,42 @@
+import pytest
+
 from src.services.chat_generation import (
+    ChatGenerationMixin,
     _build_chat_completions_reasoning_params,
     _should_use_responses_api,
 )
 
 
-def test_build_chat_completions_reasoning_params_openai_response_uses_camel_case():
+def test_openai_response_fallback_uses_chat_completions_wire_format():
     params = _build_chat_completions_reasoning_params(
         provider_type="openai-response",
         model_id="gpt-5.2",
         reasoning_effort="high",
     )
 
-    assert params == {"reasoningEffort": "high"}
+    assert params == {"reasoning_effort": "high"}
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "effort", "expected"),
+    [
+        ("newapi", "gpt-6-luna", "high", "high"),
+        ("openai", "gpt-6.3-astra", "low", "low"),
+        ("openai-compatible", "gpt-5.5", "auto", "medium"),
+        ("openai-chat", "o4-mini", "high", "high"),
+        ("newapi", "GPT-6", "very_high", "high"),
+    ],
+)
+def test_reasoning_effort_agrees_between_plain_pdf_and_tool_calls(provider, model, effort, expected):
+    params = {"reasoning_effort": expected}
+    assert _build_chat_completions_reasoning_params(provider, model, effort) == params
+    assert ChatGenerationMixin()._build_reasoning_params(effort, provider, model) == params
+
+
+@pytest.mark.parametrize("model", ["gpt-4o", "gpt-60-example", "ordinary"])
+def test_non_reasoning_models_do_not_get_speculative_parameters(model):
+    assert _build_chat_completions_reasoning_params("newapi", model, "high") == {}
+    assert ChatGenerationMixin()._build_reasoning_params("high", "newapi", model) == {}
 
 
 def test_build_chat_completions_reasoning_params_openrouter_uses_reasoning_object():
