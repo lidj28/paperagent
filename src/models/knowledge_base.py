@@ -153,6 +153,7 @@ class KnowledgeItemResponse(BaseModel):
     file_size: int = 0
     mime_type: Optional[str] = None
     status: str = "pending"
+    can_resume: bool = False
     progress: float = 0
     error: Optional[str] = None
     chunk_count: int = 0

@@ -47,6 +47,7 @@ export interface KBItemResponse {
   mime_type?: string
   content?: string
   status: string
+  can_resume?: boolean
   progress?: number
   error?: string
   chunk_count?: number

@@ -1,6 +1,7 @@
 """Database Service - SQLite数据库服务"""
 import re
 import sqlite3
+import uuid
 import logging
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 # v16: 研究课题、论文摘录与独立的 PDF 续读页码
 # v17: 自动研究方向开关、忽略列表与选区速答关键词指纹
 # v18: 知识库后端及嵌入服务配置，通用设置
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 # 列表/去重路径的列投影：排除 full_text（单篇可达数百KB，列表读取放大的最大项）。
 # analysis 保留 —— 论文列表接口需要从中提取维度分数。
@@ -112,6 +113,11 @@ class DatabaseService:
             with conn:
                 yield conn
 
+    @staticmethod
+    def _create_paging_index(cursor: sqlite3.Cursor) -> None:
+        # 同一时间采集的论文以 id 升序打破平局，单列时间索引不能满足整个排序。
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_newest ON papers(created_at DESC, id)")
+
     def _init_database(self):
         """初始化数据库表结构
 
@@ -129,15 +135,18 @@ class DatabaseService:
             version = cursor.fetchone()[0]
             if version >= SCHEMA_VERSION:
                 return
-            if version in (15, 16, 17, 18):
-                # Only additive changes. Avoid re-seeding profiles or re-indexing old papers.
+            if version in (15, 16, 17, 18, 19):
+                # Apply only the missing migrations. Preserve user data and custom profiles.
                 cursor.execute("BEGIN IMMEDIATE")
                 if version == 15:
                     self._create_research_tables(cursor)
                 if version <= 16:
                     self._create_interest_tables(cursor)
-                self._migrate_settings(cursor)
-                self._create_scheduled_screenings(cursor)
+                if version <= 18:
+                    self._migrate_settings(cursor)
+                    self._create_scheduled_screenings(cursor)
+                if cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='papers'").fetchone():
+                    self._create_paging_index(cursor)
                 cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 return
 
@@ -296,7 +305,7 @@ class DatabaseService:
             # 索引
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_source ON papers(source)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_is_analyzed ON papers(is_analyzed)")
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_created_at ON papers(created_at DESC)")
+            self._create_paging_index(cursor)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_recommendation ON papers(recommendation)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_papers_pdf_downloaded ON papers(pdf_downloaded)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_lectures_paper_id ON lectures(paper_id)")
@@ -2935,6 +2944,52 @@ class DatabaseService:
                 elements.append(d)
             return elements
 
+    def save_paper_feedback(
+        self, paper_id: str, user_rating: float | None, notes: str | None,
+    ) -> bool:
+        """Commit the visible state and its learning events together. False means no paper."""
+        with self._connect() as conn:
+            # Reserve the writer before comparing values, including across processes.
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute(
+                """SELECT s.user_rating, s.notes
+                   FROM papers p LEFT JOIN paper_user_state s ON s.paper_id = p.id
+                   WHERE p.id = ?""",
+                (paper_id,),
+            ).fetchone()
+            if previous is None:
+                return False
+
+            old_rating, old_notes = previous
+            rating = old_rating if user_rating is None else user_rating
+            text = old_notes if notes is None else notes
+            if (rating, text) == previous:
+                return True
+
+            now = datetime.now().isoformat()
+            conn.execute(
+                """INSERT INTO paper_user_state (paper_id, user_rating, notes, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(paper_id) DO UPDATE SET
+                       user_rating=excluded.user_rating, notes=excluded.notes,
+                       updated_at=excluded.updated_at""",
+                (paper_id, rating, text, now),
+            )
+            # Clearing a field or replaying a save must not add a positive signal.
+            events = []
+            if rating and rating != old_rating:
+                events.append((str(uuid.uuid4()), paper_id, "rate", str(rating), now))
+            if text and text != old_notes:
+                events.append((str(uuid.uuid4()), paper_id, "note", text, now))
+            if events:
+                conn.executemany(
+                    """INSERT INTO paper_interactions
+                       (id, paper_id, interaction_type, value, created_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    events,
+                )
+        return True
+
     def update_paper_user_state(self, paper_id: str, update_data: dict) -> bool:
         """更新论文用户状态"""
         try:
@@ -4219,6 +4274,14 @@ class DatabaseService:
             conn.commit()
         return data
 
+    def get_unfinished_knowledge_items(self) -> list[tuple[str, str]]:
+        """启动时只读取队列所需的标识，不加载正文和向量。"""
+        with self._connect() as conn:
+            return conn.execute("""
+                SELECT base_id, id FROM knowledge_items
+                WHERE status IN ('pending', 'processing') ORDER BY created_at, id
+            """).fetchall()
+
     def get_knowledge_items(self, base_id: str) -> list[dict]:
         """获取知识库下所有文档条目"""
         with self._connect() as conn:
@@ -4290,23 +4353,50 @@ class DatabaseService:
         if not chunks:
             return
         with self._connect() as conn:
-            cursor = conn.cursor()
-            cursor.executemany("""
-                INSERT INTO knowledge_chunks (
-                    id, item_id, base_id, chunk_index, content,
-                    embedding, page, metadata_json, created_at, content_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, [
-                (
-                    c['id'], c['item_id'], c['base_id'], c['chunk_index'],
-                    c['content'], c.get('embedding'), c.get('page'),
-                    c.get('metadata_json', '{}'),
-                    c.get('created_at', datetime.now().isoformat()),
-                    c.get('content_hash'),
-                )
-                for c in chunks
-            ])
-            conn.commit()
+            self._insert_knowledge_chunks(conn, chunks)
+
+    @staticmethod
+    def _insert_knowledge_chunks(conn: sqlite3.Connection, chunks: list[dict]) -> None:
+        conn.executemany("""
+            INSERT INTO knowledge_chunks (
+                id, item_id, base_id, chunk_index, content,
+                embedding, page, metadata_json, created_at, content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [
+            (
+                c['id'], c['item_id'], c['base_id'], c['chunk_index'],
+                c['content'], c.get('embedding'), c.get('page'),
+                c.get('metadata_json', '{}'),
+                c.get('created_at', datetime.now().isoformat()),
+                c.get('content_hash'),
+            )
+            for c in chunks
+        ])
+
+    def complete_knowledge_item(
+        self, base_id: str, item_id: str, chunks: list[dict], metadata_json: str,
+    ) -> bool:
+        """以一次事务替换索引和统计。删除或中断时不留下半份分块。"""
+        now = datetime.now().isoformat()
+        with self._connect() as conn:
+            updated = conn.execute("""
+                UPDATE knowledge_items
+                SET status='completed', progress=1, error=NULL, chunk_count=?,
+                    metadata_json=?, updated_at=?
+                WHERE id=? AND base_id=?
+            """, (len(chunks), metadata_json, now, item_id, base_id))
+            if not updated.rowcount:
+                return False
+            conn.execute("DELETE FROM knowledge_chunks WHERE item_id=?", (item_id,))
+            self._insert_knowledge_chunks(conn, chunks)
+            conn.execute("""
+                UPDATE knowledge_bases SET
+                    document_count=(SELECT COUNT(*) FROM knowledge_items WHERE base_id=?),
+                    total_chunks=(SELECT COUNT(*) FROM knowledge_chunks WHERE base_id=?),
+                    updated_at=?
+                WHERE id=?
+            """, (base_id, base_id, now, base_id))
+        return True
 
     def get_knowledge_chunks(self, base_id: str) -> list[dict]:
         """获取知识库的所有文本块"""
@@ -4562,10 +4652,14 @@ class DatabaseService:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
+            sql = """
+                SELECT s.*, (SELECT COUNT(*) FROM subscription_papers p
+                             WHERE p.subscription_id = s.id) AS paper_count
+                FROM subscriptions s
+            """
             if enabled_only:
-                cursor.execute("SELECT * FROM subscriptions WHERE enabled = 1 ORDER BY created_at DESC")
-            else:
-                cursor.execute("SELECT * FROM subscriptions ORDER BY created_at DESC")
+                sql += " WHERE s.enabled = 1"
+            cursor.execute(sql + " ORDER BY s.created_at DESC")
             return [self._row_to_subscription(dict(row)) for row in cursor.fetchall()]
 
     def update_subscription(self, sub_id: str, updates: dict) -> bool:
@@ -4723,6 +4817,8 @@ class DatabaseService:
             'created_at': row.get('created_at', ''),
             'updated_at': row.get('updated_at'),
         }
+        if "paper_count" in row:
+            sub["paper_count"] = row["paper_count"]
         # Parse JSON fields
         for json_col in [
             'keywords',

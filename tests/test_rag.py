@@ -53,6 +53,8 @@ class TestEmbeddingService:
     def test_fallback_dimension(self, embedding_service, monkeypatch):
         import sys
 
+        # The legacy fallback is only needed when both local backends are unavailable.
+        monkeypatch.setitem(sys.modules, "onnxruntime", None)
         monkeypatch.setitem(sys.modules, "sentence_transformers", None)
         assert embedding_service.dimension == 384
 

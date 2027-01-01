@@ -540,7 +540,7 @@ function formatDate(timestamp: number | string): string {
               <div class="item-tags">
                 <span class="item-tag type">{{ getItemTypeLabel(item) }}</span>
                 <span class="item-tag status" :class="item.status">
-                  {{ getStatusLabel(item.status) }}
+                  {{ item.canResume ? '已中断' : getStatusLabel(item.status) }}
                 </span>
                 <span v-if="item.fileSize" class="item-tag">{{ formatSize(item.fileSize) }}</span>
                 <span v-if="item.chunkCount" class="item-tag">{{ item.chunkCount }} 块</span>
@@ -563,7 +563,8 @@ function formatDate(timestamp: number | string): string {
               </div>
             </div>
             <div class="item-actions">
-              <button v-if="item.status === 'completed'" class="icon-btn sm" @click="reprocessItem(item.id)" title="重新处理（增量更新）">
+              <button v-if="item.status === 'completed' || item.canResume" class="icon-btn sm"
+                @click="reprocessItem(item.id)" :title="item.canResume ? '继续处理' : '重新处理（增量更新）'">
                 <span class="material-symbols-outlined">sync</span>
               </button>
               <button v-if="item.status === 'failed'" class="icon-btn sm" @click="retryItem(item.id)" title="重试">

@@ -30,9 +30,12 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def _lifespan(app):
+    service = get_knowledge_base_service()
     try:
+        await service.resume_pending()
         yield
     finally:
+        await service.stop_processing()
         close_knowledge_base_service()
 
 

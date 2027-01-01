@@ -68,6 +68,7 @@ function mapItem(i: KBItemResponse): KnowledgeItem {
     fileSize: i.file_size,
     mimeType: i.mime_type,
     status: (i.status as ProcessingStatus) || 'pending',
+    canResume: i.can_resume ?? false,
     progress: i.progress,
     error: i.error,
     chunkCount: i.chunk_count,
@@ -99,7 +100,7 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
   const activeJobs = computed(() => {
     const jobs: KnowledgeItem[] = []
     for (const base of bases.value.values()) {
-      jobs.push(...base.items.filter(i => i.status === 'processing' || i.status === 'pending'))
+      jobs.push(...base.items.filter(i => !i.canResume && (i.status === 'processing' || i.status === 'pending')))
     }
     return jobs
   })
@@ -225,6 +226,7 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
       base.documentCount++
       base.updatedAt = new Date().toISOString()
     }
+    startWatching(baseId)
     return item
   }
 
@@ -248,6 +250,7 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
       const item = base.items.find(i => i.id === itemId)
       if (item) {
         item.status = 'pending'
+        item.canResume = false
         item.progress = 0
         item.error = undefined
       }
@@ -262,6 +265,7 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
       const item = base.items.find(i => i.id === itemId)
       if (item) {
         item.status = 'pending'
+        item.canResume = false
         item.progress = 0
         item.error = undefined
       }
@@ -271,17 +275,16 @@ export const useKnowledgeStore = defineStore('knowledge', () => {
 
   // ==================== SSE Progress Watching ====================
 
-  /** 为知识库中所有 pending/processing 条目启动 SSE 监听 */
+  /** HTTP/1.1 的连接数有限，给列表刷新与用户操作留出连接。 */
   function startWatching(baseId: string) {
-    const base = bases.value.get(baseId)
-    if (!base) return
-
-    const processingItems = base.items.filter(
-      i => i.status === 'processing' || i.status === 'pending'
+    const jobs = [...activeJobs.value].sort((a, b) =>
+      Number(b.status === 'processing') - Number(a.status === 'processing')
+      || Number(b.baseId === baseId) - Number(a.baseId === baseId)
+      || a.createdAt - b.createdAt
     )
-
-    for (const item of processingItems) {
-      watchItem(baseId, item.id)
+    for (const item of jobs) {
+      if (sseCleanups.value.size >= 3) break
+      watchItem(item.baseId, item.id)
     }
   }
 

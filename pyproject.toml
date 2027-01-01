@@ -1,6 +1,6 @@
 [project]
 name = "paperagent"
-version = "1.0.0"
+version = "1.0.1"
 description = "Multi-Agent System for AI Paper Tracking and Analysis"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -39,6 +39,8 @@ dependencies = [
     # 知识库混合检索（BM25 关键词通道 + 中文分词）
     "rank-bm25>=0.2.2",
     "jieba>=0.42.1",
+    "onnxruntime>=1.20.0",
+    "tokenizers>=0.21.0",
 ]
 
 [project.optional-dependencies]

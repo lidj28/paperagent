@@ -6,10 +6,10 @@ PaperAgent runs on your computer. You can start with a PDF you already have. The
 
 ## Install on Windows x64
 
-Download `PaperAgent-Setup-1.0.0-x64.exe` from the [v1.0.0 release](https://github.com/lidj28/paperagent/releases/tag/v1.0.0). The installer includes the desktop app, Python runtimes and a local embedding model. You can compare the output of the following command with `SHA256SUMS.txt` on the release page.
+Download `PaperAgent-Setup-1.0.1-x64.exe` from the [v1.0.1 release](https://github.com/lidj28/paperagent/releases/tag/v1.0.1). The installer includes the desktop app, Python runtimes and a local embedding model. You can compare the output of the following command with `SHA256SUMS.txt` on the release page.
 
 ```powershell
-Get-FileHash .\PaperAgent-Setup-1.0.0-x64.exe -Algorithm SHA256
+Get-FileHash .\PaperAgent-Setup-1.0.1-x64.exe -Algorithm SHA256
 ```
 
 Run the installer and start **PaperAgent** from the Start menu. The desktop app chooses a local port automatically. Use its sidebar to open the library, PDF reader and settings. The localhost links below are for the source installation on port 8200.
@@ -21,7 +21,7 @@ The installed app uses `%APPDATA%\PaperAgent\data` by default. The source instal
 You’ll need Git, Python 3.11 or newer, Node.js, and npm. Python 3.12 and Node.js 22 are a good starting point.
 
 ```sh
-git clone --branch v1.0.0 --single-branch https://github.com/lidj28/paperagent.git
+git clone --branch v1.0.1 --single-branch https://github.com/lidj28/paperagent.git
 cd paperagent
 ```
 
@@ -46,6 +46,12 @@ npm run build --prefix frontend
 ```
 
 Keep the terminal open and visit [your library](http://127.0.0.1:8200/papers). Press **Ctrl+C** to stop PaperAgent. To start it again, run only the last command for your platform from the project folder.
+
+## Upgrading a knowledge base
+
+Close the previous version before starting the new one. Back up your data directory and original documents. The first launch indexes the library for faster pagination and resumes unfinished imports. Keep the original files available. If an item fails, restore its file and choose **重试**. An interrupted item with no active task has a **继续处理** button.
+
+The desktop app and source install use the same local BGE weights for CPU search. Existing vectors are compatible. The small ONNX graph beside `model.safetensors` references that exact file, so keep both files together.
 
 ## Read your first paper
 

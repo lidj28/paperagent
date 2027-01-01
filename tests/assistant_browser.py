@@ -50,7 +50,8 @@ def add_chat_fixtures(app, db, root):
     isolated = db.settings.model_copy(update={"data_dir": root})
     knowledge_base.get_settings = qdrant_index.get_settings = lambda: isolated
     knowledge_base.get_embedding_service = lambda: SimpleNamespace(
-        dimension=2, embed_text=lambda _: np.array([1, 0], dtype=np.float32)
+        dimension=2, embed_text=lambda _: np.array([1, 0], dtype=np.float32),
+        embed_batch=lambda texts: [np.array([1, 0], dtype=np.float32) for _ in texts],
     )
     skill_tool.get_skill_tool_definitions = lambda _: []
     sandbox.sandbox_runtime_info = lambda: {"available": False}
@@ -64,7 +65,8 @@ def add_chat_fixtures(app, db, root):
             query_rewrite_enabled=False,
         )
     )["id"]
-    db.add_knowledge_item(dict(id="doc", base_id=base_id, type="note", content="reference"))
+    db.add_knowledge_item(dict(id="doc", base_id=base_id, type="note", content="reference",
+                               status="completed", progress=1.0, chunk_count=1))
     db.add_knowledge_chunks(
         [
             dict(

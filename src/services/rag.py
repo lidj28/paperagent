@@ -9,6 +9,8 @@
 
 import json
 import hashlib
+import logging
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Literal
@@ -76,6 +78,7 @@ class EmbeddingService:
         self.cache_dir = cache_dir or get_settings().data_dir / "embeddings_cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
+        self._load_lock = threading.Lock()
         self._model = None
         self._dimension: Optional[int] = None
         self._cache: dict[str, np.ndarray] = {}
@@ -84,35 +87,40 @@ class EmbeddingService:
         self._load_cache()
 
     def _load_model(self):
-        """延迟加载嵌入模型"""
+        """Initialize once even if multiple KB searches start at the same time."""
         if self._model is not None:
             return
+        with self._load_lock:
+            if self._model is None:
+                model = self._make_model()
+                self._dimension = 384 if model == "fallback" else model.get_sentence_embedding_dimension()
+                self._model = model
+
+    def _make_model(self):
+        directory = Path(__file__).resolve().parents[2] / "models" / "bge-small-zh-v1.5"
+        snapshots = directory / "models--BAAI--bge-small-zh-v1.5" / "snapshots"
+        if snapshots.is_dir():
+            directory = next((d for d in sorted(snapshots.iterdir()) if d.is_dir()), directory)
+        if (not self.use_gpu and self.model_name == "BAAI/bge-small-zh-v1.5"
+                and (directory / "encoder.onnx").is_file()):
+            try:
+                from src.services.bge import BgeEncoder
+                return BgeEncoder(directory)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "BGE CPU graph unavailable, using the local Transformer", exc_info=True,
+                )
 
         try:
             from sentence_transformers import SentenceTransformer
-            device = "cuda" if self.use_gpu else "cpu"
-            # Use local model — 100% offline, no HuggingFace network calls
-            _local_model_dir = Path(__file__).resolve().parents[2] / "models" / "bge-small-zh-v1.5"
-            # 查找 snapshot 目录（huggingface_hub 缓存结构）
-            _snapshot_dir = _local_model_dir / "models--BAAI--bge-small-zh-v1.5" / "snapshots"
-            _model_path = self.model_name  # fallback to HF model name
-            if _snapshot_dir.exists():
-                snapshots = [d for d in _snapshot_dir.iterdir() if d.is_dir()]
-                if snapshots:
-                    _model_path = str(snapshots[0])  # 直接传本地路径
-            elif (_local_model_dir / "config.json").exists():
-                _model_path = str(_local_model_dir)
-            self._model = SentenceTransformer(
-                _model_path,
-                device=device,
+            return SentenceTransformer(
+                str(directory) if (directory / "config.json").exists() else self.model_name,
+                device="cuda" if self.use_gpu else "cpu",
                 local_files_only=True,
                 trust_remote_code=False,
             )
-            self._dimension = self._model.get_sentence_embedding_dimension()
         except ImportError:
-            # 如果没有安装sentence-transformers，使用简单的fallback
-            self._model = "fallback"
-            self._dimension = 384  # 假设维度
+            return "fallback"
 
     def _load_cache(self):
         """加载嵌入缓存（二进制格式：cache_index.json + cache_embeddings.npy）
@@ -542,6 +550,8 @@ class VectorIndex:
         self._item_data: dict[str, dict] = {}  # item_id -> data
         self._current_index_type: str = "flat"  # 实际使用的索引类型
 
+        self._matrix_lock = threading.Lock()
+        self._matrix: Optional[np.ndarray] = None
         self._init_index()
 
     def _init_index(self):
@@ -611,52 +621,24 @@ class VectorIndex:
 
     def add(self, item_id: str, embedding: np.ndarray, data: dict) -> None:
         """添加项到索引"""
-        if item_id in self._item_data:
-            # 更新已存在的项
-            idx = self._id_map.index(item_id)
-            if self.use_faiss:
-                # FAISS不支持单项更新，需要重建（简化处理）
-                pass
-            else:
-                self._embeddings[idx] = embedding
-            self._item_data[item_id] = data
-        else:
-            # 添加新项
-            self._id_map.append(item_id)
-            self._item_data[item_id] = data
+        self.add_batch([(item_id, embedding, data)])
 
-            if self.use_faiss:
-                self._index.add(embedding.reshape(1, -1).astype('float32'))
-            else:
-                self._embeddings.append(embedding)
-
-        # auto 模式检查是否需要升级
-        self._maybe_upgrade_index()
-
-    def add_batch(
-        self,
-        items: list[tuple[str, np.ndarray, dict]]
-    ) -> None:
-        """批量添加"""
-        for item_id, embedding, data in items:
-            # 内联添加逻辑，避免每次都检查升级
-            if item_id in self._item_data:
-                idx = self._id_map.index(item_id)
-                if self.use_faiss:
-                    pass
+    def add_batch(self, items: list[tuple[str, np.ndarray, dict]]) -> None:
+        """批量更新，一次失效 NumPy 快照或检查 FAISS 升级。"""
+        with self._matrix_lock:
+            self._matrix = None
+            for item_id, embedding, data in items:
+                if item_id in self._item_data:
+                    if not self.use_faiss:
+                        self._embeddings[self._id_map.index(item_id)] = embedding
                 else:
-                    self._embeddings[idx] = embedding
+                    self._id_map.append(item_id)
+                    if self.use_faiss:
+                        self._index.add(embedding.reshape(1, -1).astype('float32'))
+                    else:
+                        self._embeddings.append(embedding)
                 self._item_data[item_id] = data
-            else:
-                self._id_map.append(item_id)
-                self._item_data[item_id] = data
-                if self.use_faiss:
-                    self._index.add(embedding.reshape(1, -1).astype('float32'))
-                else:
-                    self._embeddings.append(embedding)
-
-        # 批量添加后统一检查一次升级
-        self._maybe_upgrade_index()
+            self._maybe_upgrade_index()
 
     def search(
         self,
@@ -682,9 +664,15 @@ class VectorIndex:
                 if idx >= 0
             ]
         else:
-            # Numpy实现
-            embeddings_matrix = np.array(self._embeddings)
-            scores = np.dot(embeddings_matrix, query_embedding)
+            # 共享只读快照，避免每次查询复制整个文档库。显式归约避免在
+            # Windows 并发检索时为每个工作线程申请 OpenBLAS 工作区。
+            with self._matrix_lock:
+                if self._matrix is None:
+                    self._matrix = np.stack(self._embeddings)
+                    self._matrix.setflags(write=False)
+                    self._embeddings = list(self._matrix)
+                matrix = self._matrix
+            scores = np.einsum("ij,j->i", matrix, query_embedding, optimize=False)
             top_indices = np.argsort(scores)[::-1][:top_k]
             results = [
                 (self._id_map[idx], float(scores[idx]))
@@ -992,6 +980,7 @@ class HybridRetriever:
 # 全局实例
 # =============================================================================
 
+_embedding_lock = threading.Lock()
 _embedding_service: Optional[EmbeddingService] = None
 _hybrid_retriever: Optional[HybridRetriever] = None
 
@@ -999,8 +988,9 @@ _hybrid_retriever: Optional[HybridRetriever] = None
 def get_embedding_service() -> EmbeddingService:
     """获取嵌入服务单例"""
     global _embedding_service
-    if _embedding_service is None:
-        _embedding_service = EmbeddingService()
+    with _embedding_lock:
+        if _embedding_service is None:
+            _embedding_service = EmbeddingService()
     return _embedding_service
 
 

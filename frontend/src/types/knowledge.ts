@@ -27,6 +27,7 @@ export interface KnowledgeItem {
   mimeType?: string
   /** Processing status */
   status: ProcessingStatus
+  canResume?: boolean
   /** Processing progress 0-100 */
   progress?: number
   /** Error message if failed */

@@ -156,6 +156,9 @@ def _build_env(runtime_dir: Path, job_dir: Path) -> dict[str, str]:
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
         "PYTHONNOUSERSITE": "1",
+        # 每个隔离任务都应在自己的内存限额内运行。
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
         # 按需导入 matplotlib 时使用无界面后端，纯文本脚本无需预加载绘图库。
         "MPLBACKEND": "Agg",
         "MPLCONFIGDIR": str(job_dir / ".mplconfig"),

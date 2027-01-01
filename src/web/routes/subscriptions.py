@@ -5,11 +5,12 @@
 import asyncio
 import json
 import logging
+import sqlite3
 from pathlib import Path
 from datetime import date
 from typing import Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -86,16 +87,10 @@ def _sub_to_camel(sub: dict) -> dict:
 @router.get("")
 async def list_subscriptions():
     """获取所有订阅"""
-    service = get_paper_service()
-    db = get_database()
-    subs = service.list_subscriptions()
-    result = []
-    for sub in subs:
-        out = _sub_to_camel(sub)
-        # Add actual paper count from subscription_papers junction table
-        out["paperCount"] = db.get_subscription_paper_count(sub["id"])
-        result.append(out)
-    return {"subscriptions": result}
+    subs = await asyncio.to_thread(get_paper_service().list_subscriptions)
+    return {"subscriptions": [
+        {**_sub_to_camel(sub), "paperCount": sub["paper_count"]} for sub in subs
+    ]}
 
 
 @router.post("")
@@ -640,41 +635,29 @@ async def api_update_reading_status(paper_id: str, req: ReadingStatusRequest):
 
 
 @papers_router.patch("/paper/{paper_id}/user-state")
-async def api_update_user_state(paper_id: str, req: UserStateRequest):
-    """更新评分 / 笔记
-
-    这两项以前只写进 paper_interactions（喂推荐用），paper_user_state 里始终是空的，
-    页面一刷新用户就看不到自己打过的分。现在两边都写：user_state 负责回显，
-    interactions 负责偏好学习。
-    """
+async def api_update_user_state(paper_id: str, req: UserStateRequest, request: Request):
+    """原子保存评分和笔记，只有提交成功才返回确认。"""
     if req.user_rating is None and req.notes is None:
         raise HTTPException(status_code=400, detail="user_rating 与 notes 至少给一个")
     if req.user_rating is not None and not (0 <= req.user_rating <= 10):
         raise HTTPException(status_code=400, detail="user_rating 取值范围 0-10")
 
-    service = get_paper_service()
-    if not service.get_paper(paper_id):
-        raise HTTPException(status_code=404, detail="Paper not found")
+    # Queue on the event loop instead of occupying a pool of workers waiting on SQLite.
+    state = request.app.state
+    if not hasattr(state, "feedback_lock"):
+        state.feedback_lock = asyncio.Lock()
 
-    db = get_database()
-    current = db.get_paper_user_state(paper_id) or {}
-    update_data: dict = {}
-    if req.user_rating is not None and (current.get("user_rating") or 0) != req.user_rating:
-        update_data["user_rating"] = req.user_rating
-    if req.notes is not None and (current.get("notes") or "") != req.notes:
-        update_data["notes"] = req.notes
-
-    if update_data and not db.update_paper_user_state(paper_id, update_data):
-        raise HTTPException(status_code=500, detail="Failed to update user state")
+    def save():
+        return get_database().save_paper_feedback(paper_id, req.user_rating, req.notes)
 
     try:
-        from src.services.preference_manager import PreferenceManager
-        pref = PreferenceManager(db)
-        if update_data.get("user_rating"):
-            await pref.record_interaction(paper_id, "rate", str(req.user_rating))
-        if update_data.get("notes"):
-            await pref.record_interaction(paper_id, "note", req.notes)
-    except Exception:
-        pass  # 偏好记录失败不影响主流程
-
+        async with state.feedback_lock:
+            saved = await asyncio.to_thread(save)
+    except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorcode", 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise HTTPException(status_code=503, detail="数据库忙，本次未保存，请稍后重试") from exc
+        logger.exception("Failed to commit feedback for paper %s", paper_id)
+        raise HTTPException(status_code=500, detail="评分与笔记保存失败") from exc
+    if not saved:
+        raise HTTPException(status_code=404, detail="Paper not found")
     return {"success": True, "user_rating": req.user_rating, "notes": req.notes}

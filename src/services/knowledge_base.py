@@ -36,40 +36,6 @@ _IMPORT_EXTENSIONS = _TEXT_EXTENSIONS | {
 }
 
 
-class ProcessingQueue:
-    """异步处理队列，限制并发数和内存占用"""
-
-    def __init__(self, max_concurrent: int = 3, max_bytes: int = 80 * 1024 * 1024):
-        self._semaphore = asyncio.Semaphore(max_concurrent)
-        self._max_bytes = max_bytes
-        self._current_bytes = 0
-        self._queue: asyncio.Queue[tuple[asyncio.coroutines, int]] = asyncio.Queue()
-        self._running = False
-
-    async def submit(self, coro, file_size: int = 0):
-        """提交协程到队列"""
-        await self._queue.put((coro, file_size))
-        if not self._running:
-            self._running = True
-            asyncio.create_task(self._worker())
-
-    async def _worker(self):
-        """消费队列，受信号量和内存限制"""
-        try:
-            while not self._queue.empty():
-                coro, size = await self._queue.get()
-                # 等待内存余量
-                while self._current_bytes + size > self._max_bytes and self._current_bytes > 0:
-                    await asyncio.sleep(1)
-                async with self._semaphore:
-                    self._current_bytes += size
-                    try:
-                        await coro
-                    finally:
-                        self._current_bytes -= size
-        finally:
-            self._running = False
-
 
 class KnowledgeBaseService:
     """知识库服务
@@ -104,12 +70,45 @@ class KnowledgeBaseService:
         # _build_locks 按 base_id 串行化索引构建，防止并发 miss 时重复构建（秒级重活在字典锁外执行）
         self._cache_lock = threading.RLock()
         self._build_locks: dict[str, threading.Lock] = {}
-        # 处理队列（限制并发 & 内存）
-        self._processing_queue = ProcessingQueue(max_concurrent=3, max_bytes=80 * 1024 * 1024)
+        # 单消费者限制峰值内存。队列只保存标识，包含正在处理的一项。
+        self._jobs: OrderedDict[str, tuple[str, bool]] = OrderedDict()
+        self._worker: asyncio.Task | None = None
 
         # SSE 进度通知: item_id -> asyncio.Event
         # _process_item 更新进度时 set()，SSE 端点 await 后 clear()
         self._progress_events: dict[str, asyncio.Event] = {}
+
+    def _enqueue(self, base_id: str, item_id: str, *, incremental: bool = False) -> None:
+        if item_id in self._jobs:
+            return
+        self._jobs[item_id] = (base_id, incremental)
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.create_task(self._drain_queue())
+
+    async def _drain_queue(self) -> None:
+        while self._jobs:
+            item_id, (base_id, incremental) = next(iter(self._jobs.items()))
+            try:
+                await self._process_item(base_id, item_id, incremental=incremental)
+            except Exception:
+                logger.exception("[KB] 处理异常，继续下一项 item=%s", item_id)
+            finally:
+                self._jobs.pop(item_id, None)
+
+    async def resume_pending(self) -> None:
+        jobs = await asyncio.to_thread(self.db.get_unfinished_knowledge_items)
+        for base_id, item_id in jobs:
+            self._enqueue(base_id, item_id)
+        if jobs:
+            logger.info("[KB] 恢复 %d 个未完成条目", len(jobs))
+
+    async def stop_processing(self) -> None:
+        """不把关闭时中断的条目标为失败，下次启动从 SQLite 恢复。"""
+        if self._worker is not None:
+            self._worker.cancel()
+            await asyncio.gather(self._worker, return_exceptions=True)
+            self._worker = None
+        self._jobs.clear()
 
     def close(self) -> None:
         """应用关闭后不再有新的查询，显式释放嵌入式向量库持有的文件。"""
@@ -317,10 +316,7 @@ class KnowledgeBaseService:
         logger.info(f"[KB] 添加文档: item={item_id}, file={filename}, base={base_id}")
 
         # 后台处理（通过队列限制并发）
-        await self._processing_queue.submit(
-            self._process_item(base_id, item_id),
-            file_size=len(file_content),
-        )
+        self._enqueue(base_id, item_id)
         return item_data
 
     async def add_directory(
@@ -423,7 +419,7 @@ class KnowledgeBaseService:
         }
         self.db.add_knowledge_item(item_data)
         logger.info(f"[KB] 添加URL: item={item_id}, url={url[:80]}, base={base_id}")
-        await self._processing_queue.submit(self._process_item(base_id, item_id))
+        self._enqueue(base_id, item_id)
         return item_data
 
     async def add_note(self, base_id: str, title: str, content: str) -> dict:
@@ -442,19 +438,23 @@ class KnowledgeBaseService:
         }
         self.db.add_knowledge_item(item_data)
         logger.info(f"[KB] 添加笔记: item={item_id}, title={title}, base={base_id}")
-        await self._processing_queue.submit(
-            self._process_item(base_id, item_id),
-            file_size=len(content.encode()),
-        )
+        self._enqueue(base_id, item_id)
         return item_data
 
+    def _item_status(self, item: dict) -> dict:
+        if item.get('status') == 'error':
+            item['status'] = 'failed'
+        item['can_resume'] = (
+            item.get('status') in ('processing', 'pending') and item['id'] not in self._jobs
+        )
+        return item
+
     def get_items(self, base_id: str) -> list[dict]:
-        """获取知识库的所有文档条目"""
-        return self.db.get_knowledge_items(base_id)
+        return [self._item_status(item) for item in self.db.get_knowledge_items(base_id)]
 
     def get_item(self, item_id: str) -> Optional[dict]:
-        """获取单个文档条目"""
-        return self.db.get_knowledge_item(item_id)
+        item = self.db.get_knowledge_item(item_id)
+        return self._item_status(item) if item else None
 
     def delete_item(self, item_id: str) -> bool:
         """删除文档条目及关联 chunks"""
@@ -978,7 +978,9 @@ class KnowledgeBaseService:
     # 内部: 文档处理 pipeline
     # ================================================================
 
-    async def _process_item(self, base_id: str, item_id: str) -> None:
+    async def _process_item(
+        self, base_id: str, item_id: str, *, incremental: bool = False, allow_retry: bool = True,
+    ) -> None:
         """后台处理文档: 解析 → 分块 → embedding → 存储"""
         try:
             self.db.update_knowledge_item(item_id, {'status': 'processing', 'progress': 0.1})
@@ -1025,43 +1027,12 @@ class KnowledgeBaseService:
             self.db.update_knowledge_item(item_id, {'progress': 0.5})
             self._notify_progress(item_id)
 
-            # Step 3: Embedding (在线程池中执行，避免阻塞 event loop)
-            texts_to_embed = [c['text'] for c in chunks]
-            loop = asyncio.get_event_loop()
-            embedding_svc = self._get_embedding_for_kb(base_id)
-            embeddings = await loop.run_in_executor(None, embedding_svc.embed_batch, texts_to_embed)
+            chunk_records, meta = await self._build_chunk_records(item, chunks, incremental)
             self.db.update_knowledge_item(item_id, {'progress': 0.8})
             self._notify_progress(item_id)
-
-            # Step 4: 存储 chunks（含丰富元数据）
-            now = datetime.now().isoformat()
-            chunk_records = []
-            for i, (chunk, emb) in enumerate(zip(chunks, embeddings)):
-                metadata = chunk.get('metadata', {})
-                content_hash = hashlib.md5(chunk['text'].encode()).hexdigest()
-                chunk_records.append({
-                    'id': f"{item_id}_c{i}",
-                    'item_id': item_id,
-                    'base_id': base_id,
-                    'chunk_index': i,
-                    'content': chunk['text'],
-                    'content_hash': content_hash,
-                    'embedding': emb.astype(np.float32).tobytes() if emb is not None else None,
-                    'page': metadata.get('page'),
-                    'metadata_json': json.dumps(metadata, ensure_ascii=False) if metadata else '{}',
-                    'created_at': now,
-                })
-
-            self.db.add_knowledge_chunks(chunk_records)
-
-            # Step 5: 更新条目和知识库统计
-            self.db.update_knowledge_item(item_id, {
-                'status': 'completed',
-                'progress': 1.0,
-                'chunk_count': len(chunk_records),
-            })
+            if not self.db.complete_knowledge_item(base_id, item_id, chunk_records, meta):
+                return  # 处理期间条目已被删除
             self._notify_progress(item_id)
-            self._refresh_base_stats(base_id)
 
             # 清除索引缓存让下次搜索重建
             self._invalidate_caches(base_id)
@@ -1084,10 +1055,11 @@ class KnowledgeBaseService:
 
         except Exception as e:
             logger.error(f"[KB] 文档处理失败: item={item_id}, error={e}", exc_info=True)
-            # Auto-retry: if retry_count < 1, increment and requeue
             item = self.db.get_knowledge_item(item_id)
-            retry_count = (item or {}).get('retry_count', 0) or 0
-            if retry_count < 1:
+            if not item:
+                return
+            retry_count = item.get('retry_count') or 0
+            if allow_retry and retry_count < 1:
                 logger.info(f"[KB] 自动重试: item={item_id}, retry_count={retry_count}")
                 self.db.update_knowledge_item(item_id, {
                     'status': 'pending',
@@ -1096,16 +1068,64 @@ class KnowledgeBaseService:
                     'retry_count': retry_count + 1,
                 })
                 self._notify_progress(item_id)
-                await self._processing_queue.submit(
-                    self._process_item(base_id, item_id),
-                    file_size=(item or {}).get('file_size', 0) or 0,
-                )
+                await self._process_item(base_id, item_id, incremental=incremental, allow_retry=False)
             else:
                 self.db.update_knowledge_item(item_id, {
                     'status': 'error',
                     'error': str(e)[:500],
                 })
                 self._notify_progress(item_id)
+
+    async def _build_chunk_records(
+        self, item: dict, chunks: list[dict], incremental: bool,
+    ) -> tuple[list[dict], str]:
+        """先准备完整替换数据。相同正文可复用向量，但必须保留每个出现位置。"""
+        item_id, base_id = item['id'], item['base_id']
+        previous = self.db.get_knowledge_chunks_by_item(item_id) if incremental else []
+        vectors = {row['content']: row['embedding'] for row in previous if row.get('embedding')}
+        old_ids: dict[str, list[str]] = {}
+        for row in reversed(previous):
+            old_ids.setdefault(row['content'], []).append(row['id'])
+
+        missing = list(dict.fromkeys(c['text'] for c in chunks if c['text'] not in vectors))
+        if missing:
+            service = self._get_embedding_for_kb(base_id)
+            embeddings = await asyncio.to_thread(service.embed_batch, missing)
+            if len(embeddings) != len(missing):
+                raise ValueError("返回的向量数量与文本数量不符")
+            for text, embedding in zip(missing, embeddings):
+                if embedding is None or not embedding.size or not np.isfinite(embedding).all():
+                    raise ValueError("返回的向量为空或包含无效数值")
+                vectors[text] = embedding.astype(np.float32).tobytes()
+
+        records = []
+        reused = 0
+        now = datetime.now().isoformat()
+        for i, chunk in enumerate(chunks):
+            text = chunk['text']
+            metadata = chunk.get('metadata', {})
+            if old_ids.get(text):
+                chunk_id = old_ids[text].pop()
+                reused += 1
+            elif previous:
+                chunk_id = f"{item_id}_ic{uuid.uuid4().hex}"
+            else:
+                chunk_id = f"{item_id}_c{i}"
+            records.append({
+                'id': chunk_id, 'item_id': item_id, 'base_id': base_id, 'chunk_index': i,
+                'content': text, 'content_hash': hashlib.md5(text.encode()).hexdigest(),
+                'embedding': vectors[text], 'page': metadata.get('page'),
+                'metadata_json': json.dumps(metadata, ensure_ascii=False), 'created_at': now,
+            })
+
+        meta = item.get('metadata_json') or '{}'
+        if incremental:
+            attrs = json.loads(meta)
+            attrs['last_incremental'] = {
+                'added': len(records) - reused, 'removed': len(previous) - reused, 'unchanged': reused,
+            }
+            meta = json.dumps(attrs, ensure_ascii=False)
+        return records, meta
 
     async def _extract_text_with_metadata(self, item: dict) -> dict:
         """提取文本，同时返回页码边界和章节标题信息
@@ -1125,7 +1145,11 @@ class KnowledgeBaseService:
             return {'text': text, 'page_boundaries': [], 'section_titles': []}
 
         if item_type == 'url':
-            text = await self._extract_url_text(item.get('content', ''))
+            # URL 提取后 content 已被正文替换。恢复时仅对原始地址执行网络请求。
+            text = item.get('content') or ''
+            if (text.lower().startswith(('https://', 'http://'))
+                    and (not item.get('hash') or item['hash'] == hashlib.sha256(text.encode()).hexdigest())):
+                text = await self._extract_url_text(text)
             return {'text': text, 'page_boundaries': [], 'section_titles': []}
 
         # 文件类型
@@ -1631,213 +1655,29 @@ class KnowledgeBaseService:
             'total_chunks': total_chunks,
         })
 
-    async def _process_item_incremental(self, base_id: str, item_id: str) -> None:
-        """增量处理文档: 只重新 embedding 变化的 chunks，保留未变化的"""
-        try:
-            self.db.update_knowledge_item(item_id, {'status': 'processing', 'progress': 0.1})
-            self._notify_progress(item_id)
-
-            item = self.db.get_knowledge_item(item_id)
-            if not item:
-                return
-
-            kb = self.db.get_knowledge_base(base_id)
-            chunk_size = kb.get('chunk_size', 500) if kb else 500
-            chunk_overlap = kb.get('chunk_overlap', 50) if kb else 50
-            chunk_method = kb.get('chunk_method', 'recursive') if kb else 'recursive'
-
-            # Step 1: 提取文本
-            extract_result = await self._extract_text_with_metadata(item)
-            text = extract_result['text']
-            page_boundaries = extract_result.get('page_boundaries', [])
-            section_titles = extract_result.get('section_titles', [])
-
-            if not text.strip():
-                self.db.update_knowledge_item(item_id, {
-                    'status': 'error', 'error': '无法提取文本内容',
-                })
-                self._notify_progress(item_id)
-                return
-
-            self.db.update_knowledge_item(item_id, {'content': text, 'progress': 0.3})
-            self._notify_progress(item_id)
-
-            # Step 2: 分块
-            embedding_svc = self._get_embedding_for_kb(base_id) if chunk_method == 'semantic' else None
-            chunks = chunk_text(text, chunk_size=chunk_size, overlap=chunk_overlap, method=chunk_method, embedding_service=embedding_svc)
-            if not chunks:
-                self.db.update_knowledge_item(item_id, {
-                    'status': 'error', 'error': '分块结果为空',
-                })
-                self._notify_progress(item_id)
-                return
-
-            chunks = self._enrich_chunks_metadata(chunks, page_boundaries, section_titles)
-
-            self.db.update_knowledge_item(item_id, {'progress': 0.4})
-            self._notify_progress(item_id)
-
-            # Step 3: 计算新 chunks 的 content_hash
-            new_hashes = {}  # hash -> chunk
-            for chunk in chunks:
-                h = hashlib.md5(chunk['text'].encode()).hexdigest()
-                new_hashes[h] = chunk
-
-            # Step 4: 获取旧 chunks 的 hash
-            old_chunks = self.db.get_knowledge_chunks_by_item(item_id)
-            old_hash_map = {}  # hash -> chunk_record
-            for oc in old_chunks:
-                h = oc.get('content_hash') or hashlib.md5(oc['content'].encode()).hexdigest()
-                old_hash_map[h] = oc
-
-            # Step 5: 差量计算
-            new_hash_set = set(new_hashes.keys())
-            old_hash_set = set(old_hash_map.keys())
-
-            to_add_hashes = new_hash_set - old_hash_set
-            to_remove_hashes = old_hash_set - new_hash_set
-            unchanged_hashes = new_hash_set & old_hash_set
-
-            logger.info(
-                f"[KB] 增量更新统计: item={item_id}, "
-                f"+{len(to_add_hashes)} -{len(to_remove_hashes)} ={len(unchanged_hashes)}"
-            )
-
-            self.db.update_knowledge_item(item_id, {'progress': 0.5})
-            self._notify_progress(item_id)
-
-            # Step 6: 删除变化的旧 chunks
-            if to_remove_hashes:
-                ids_to_remove = [old_hash_map[h]['id'] for h in to_remove_hashes]
-                self.db.delete_knowledge_chunks_by_ids(ids_to_remove)
-
-            # Step 7: Embedding 新 chunks
-            if to_add_hashes:
-                to_add_chunks = [new_hashes[h] for h in to_add_hashes]
-                texts_to_embed = [c['text'] for c in to_add_chunks]
-                loop = asyncio.get_event_loop()
-                embedding_svc = self._get_embedding_for_kb(base_id)
-                embeddings = await loop.run_in_executor(None, embedding_svc.embed_batch, texts_to_embed)
-
-                self.db.update_knowledge_item(item_id, {'progress': 0.8})
-                self._notify_progress(item_id)
-
-                # 生成新的 chunk ID（使用 uuid 避免与旧 ID 冲突）
-                now = datetime.now().isoformat()
-                chunk_records = []
-                for i, (chunk, emb) in enumerate(zip(to_add_chunks, embeddings)):
-                    metadata = chunk.get('metadata', {})
-                    content_hash = hashlib.md5(chunk['text'].encode()).hexdigest()
-                    chunk_records.append({
-                        'id': f"{item_id}_ic{uuid.uuid4().hex[:8]}",
-                        'item_id': item_id,
-                        'base_id': base_id,
-                        'chunk_index': i,
-                        'content': chunk['text'],
-                        'content_hash': content_hash,
-                        'embedding': emb.astype(np.float32).tobytes() if emb is not None else None,
-                        'page': metadata.get('page'),
-                        'metadata_json': json.dumps(metadata, ensure_ascii=False) if metadata else '{}',
-                        'created_at': now,
-                    })
-                self.db.add_knowledge_chunks(chunk_records)
-
-            # Step 8: 更新统计
-            total_chunks = len(unchanged_hashes) + len(to_add_hashes)
-            incremental_stats = {
-                'added': len(to_add_hashes),
-                'removed': len(to_remove_hashes),
-                'unchanged': len(unchanged_hashes),
-            }
-            # 将增量统计存入 item 的 metadata_json
-            existing_meta = json.loads(item.get('metadata_json', '{}') or '{}')
-            existing_meta['last_incremental'] = incremental_stats
-            self.db.update_knowledge_item(item_id, {
-                'status': 'completed',
-                'progress': 1.0,
-                'chunk_count': total_chunks,
-                'metadata_json': json.dumps(existing_meta, ensure_ascii=False),
-            })
-            self._notify_progress(item_id)
-            self._refresh_base_stats(base_id)
-
-            # 清除索引缓存
-            self._invalidate_caches(base_id)
-
-            logger.info(
-                f"[KB] 增量处理完成: item={item_id}, "
-                f"+{len(to_add_hashes)} -{len(to_remove_hashes)} ={len(unchanged_hashes)}"
-            )
-
-        except Exception as e:
-            logger.error(f"[KB] 增量处理失败: item={item_id}, error={e}", exc_info=True)
-            self.db.update_knowledge_item(item_id, {
-                'status': 'error',
-                'error': str(e)[:500],
-            })
-            self._notify_progress(item_id)
-
     async def reprocess_item(self, base_id: str, item_id: str) -> bool:
-        """重新处理文档（增量更新）：对已完成的文档重新解析分块，只更新变化部分"""
+        """已完成的条目可复用向量，中断的条目重建完整索引。"""
         item = self.db.get_knowledge_item(item_id)
         if not item or item.get('base_id') != base_id:
             return False
-
-        # 如果已有 chunks，走增量路径；否则走全量路径
-        existing_chunks = self.db.get_knowledge_chunks_by_item(item_id)
-        use_incremental = len(existing_chunks) > 0
-
-        # 重置状态
-        self.db.update_knowledge_item(item_id, {
-            'status': 'pending',
-            'progress': 0,
-            'error': None,
-        })
-
-        # 清除索引缓存
-        self._invalidate_caches(base_id)
-
-        if use_incremental:
-            coro = self._process_item_incremental(base_id, item_id)
-        else:
-            coro = self._process_item(base_id, item_id)
-
-        await self._processing_queue.submit(
-            coro,
-            file_size=item.get('file_size', 0) or 0,
-        )
-        logger.info(f"[KB] 重新处理: item={item_id}, base={base_id}, incremental={use_incremental}")
-        return True
+        if item_id in self._jobs:
+            return True
+        incremental = item.get('status') not in ('pending', 'processing')
+        return self._restart_item(base_id, item_id, incremental=incremental)
 
     async def retry_item(self, base_id: str, item_id: str) -> bool:
-        """手动重试失败的条目：重置状态、retry_count，删除旧 chunks 并重新处理"""
+        """手动重试仅重置任务；上一次的分块在新任务成功后再替换。"""
         item = self.db.get_knowledge_item(item_id)
-        if not item or item.get('base_id') != base_id:
+        if not item or item.get('base_id') != base_id or item.get('status') not in ('error', 'failed'):
             return False
-        if item.get('status') not in ('error', 'failed'):
+        return self._restart_item(base_id, item_id, incremental=False)
+
+    def _restart_item(self, base_id: str, item_id: str, *, incremental: bool) -> bool:
+        if not self.db.update_knowledge_item(item_id, {
+            'status': 'pending', 'progress': 0, 'error': None, 'retry_count': 0,
+        }):
             return False
-
-        # 删除旧的 chunks（如果有残留）
-        self.db.delete_knowledge_chunks_by_item(item_id)
-
-        # 重置状态
-        self.db.update_knowledge_item(item_id, {
-            'status': 'pending',
-            'progress': 0,
-            'error': None,
-            'retry_count': 0,
-            'chunk_count': 0,
-        })
-
-        # 清除索引缓存
-        self._invalidate_caches(base_id)
-
-        # 重新入队
-        await self._processing_queue.submit(
-            self._process_item(base_id, item_id),
-            file_size=item.get('file_size', 0) or 0,
-        )
-        logger.info(f"[KB] 手动重试: item={item_id}, base={base_id}")
+        self._enqueue(base_id, item_id, incremental=incremental)
         return True
 
 # ============================================================================

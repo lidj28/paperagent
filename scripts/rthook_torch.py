@@ -12,6 +12,9 @@ import sys
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 # 限制 OpenMP 线程数避免 CPU 版 torch 在小核机器上过度并行
 os.environ.setdefault("OMP_NUM_THREADS", "4")
+# 并发的向量查询已在线程池内执行，避免为每个请求再创建一组数值计算线程。
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 if hasattr(sys, "_MEIPASS"):
     _torch_lib = os.path.join(sys._MEIPASS, "torch", "lib")

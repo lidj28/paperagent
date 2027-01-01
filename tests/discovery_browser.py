@@ -233,7 +233,7 @@ def app_with_library(root, *, include_chat=False):
 def main():
     args = sys.argv[1:]
     script = "frontend/tests/discovery.e2e.mjs"
-    if args[:1] in (["--settings"], ["--controls"]):
+    if args[:1] in (["--settings"], ["--controls"], ["--knowledge"]):
         script = f"frontend/tests/{args[0][2:]}.e2e.mjs"
         args = args[1:]
     with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
@@ -251,6 +251,14 @@ def main():
                     break
                 time.sleep(0.05)
             assert server.started
+            if script.endswith("knowledge.e2e.mjs"):
+                # Simulate an orphan appearing after the initial startup scan.
+                db = database.get_database()
+                base_id = db.get_knowledge_item("doc")["base_id"]
+                for item_id, state in [("orphan", "processing"), ("legacy", "error")]:
+                    db.add_knowledge_item(dict(
+                        id=item_id, base_id=base_id, type="note", content=item_id, status=state,
+                    ))
             return subprocess.run(
                 [
                     "node",
